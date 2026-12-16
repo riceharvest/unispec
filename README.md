@@ -18,6 +18,10 @@
 UniSpec replaces per-model, multi-gigabyte, teacher-distilled draft heads (`Native MTP`, `DFlash2`, `DSpark`, `EAGLE`) with a single L2-resident **`unispec-v1` (`48 MB`)** universal prior that mounts blind onto any model architecture and adapts online at **`0.00 ms` extra draft latency**.
 
 <p align="center">
+  <img src="docs/assets/unispec_knockouts.png" alt="Where 48 MB UniSpec Decisively Beats Static Drafters" width="96%" />
+</p>
+
+<p align="center">
   <img src="docs/assets/qwen4_b1_showdown.png" alt="Qwen4-35B-A3B B=1 Showdown vs Native MTP" width="96%" />
 </p>
 
