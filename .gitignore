@@ -1,0 +1,31 @@
+# Virtual environments & Python caches
+.venv/
+.venv*/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Rust build artifacts & compiled native extensions
+target/
+*.so
+*.dylib
+*.dll
+
+# Model checkpoints, anchor-frame weight tensors, ring stores, and SHM files
+checkpoints/
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.ring
+*.shm
+
+# Temporary logs & editor files
+*.log
+.DS_Store

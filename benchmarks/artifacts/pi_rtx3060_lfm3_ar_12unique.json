@@ -1,0 +1,332 @@
+{
+  "label": "rtx3060_lfm3_ar_12unique",
+  "model": "LiquidAI/LFM3-1.7B",
+  "base_url": "http://127.0.0.1:8123/v1",
+  "thinking": "off",
+  "summary": {
+    "turns": 12,
+    "tasks_passed": 12,
+    "total_prompt_tokens": 39630,
+    "total_completion_tokens": 1138,
+    "agg_decode_tps": 97.42,
+    "mean_ttft_ms": 353.97,
+    "p50_ttft_ms": 214.79,
+    "p95_ttft_ms": 654.39,
+    "mean_tpot_ms": 10.27,
+    "p95_tpot_ms": 10.98,
+    "total_wall_s": 21.28
+  },
+  "context_buckets": {
+    "<4K": {
+      "turns": 12,
+      "decode_tps": 97.42,
+      "mean_ttft_ms": 354.0
+    }
+  },
+  "self_learning_progression": {
+    "first_half_turns": 6,
+    "first_half_decode_tps": 99.6,
+    "second_half_turns": 6,
+    "second_half_decode_tps": 95.72
+  },
+  "turn_type_breakdown": {
+    "tool_call_turns": 0,
+    "tool_call_decode_tps": 0.0,
+    "text_only_turns": 12,
+    "text_only_decode_tps": 97.42
+  },
+  "vllm_spec_delta": {},
+  "unispec_plugin_stats": {},
+  "tasks": [
+    {
+      "id": "01_inspect_pyproject",
+      "returncode": 0,
+      "wall_s": 2.32,
+      "turns": 1,
+      "decode_tps": 119.26,
+      "mean_tau": null,
+      "stderr_tail": ""
+    },
+    {
+      "id": "02_inspect_dockerfiles",
+      "returncode": 0,
+      "wall_s": 2.08,
+      "turns": 1,
+      "decode_tps": 96.86,
+      "mean_tau": null,
+      "stderr_tail": ""
+    },
+    {
+      "id": "03_inspect_vocab_bytes",
+      "returncode": 0,
+      "wall_s": 1.35,
+      "turns": 1,
+      "decode_tps": 103.18,
+      "mean_tau": null,
+      "stderr_tail": ""
+    },
+    {
+      "id": "04_inspect_license_split",
+      "returncode": 0,
+      "wall_s": 1.53,
+      "turns": 1,
+      "decode_tps": 99.02,
+      "mean_tau": null,
+      "stderr_tail": ""
+    },
+    {
+      "id": "05_inspect_rust_ffi",
+      "returncode": 0,
+      "wall_s": 1.45,
+      "turns": 1,
+      "decode_tps": 100.55,
+      "mean_tau": null,
+      "stderr_tail": ""
+    },
+    {
+      "id": "06_inspect_sglang_shim",
+      "returncode": 0,
+      "wall_s": 1.95,
+      "turns": 1,
+      "decode_tps": 93.8,
+      "mean_tau": null,
+      "stderr_tail": ""
+    },
+    {
+      "id": "07_inspect_llama_cpp_example",
+      "returncode": 0,
+      "wall_s": 2.48,
+      "turns": 1,
+      "decode_tps": 90.47,
+      "mean_tau": null,
+      "stderr_tail": ""
+    },
+    {
+      "id": "08_inspect_slot_table",
+      "returncode": 0,
+      "wall_s": 1.38,
+      "turns": 1,
+      "decode_tps": 102.34,
+      "mean_tau": null,
+      "stderr_tail": ""
+    },
+    {
+      "id": "09_inspect_online_trainer",
+      "returncode": 0,
+      "wall_s": 2.34,
+      "turns": 1,
+      "decode_tps": 91.09,
+      "mean_tau": null,
+      "stderr_tail": ""
+    },
+    {
+      "id": "10_inspect_prod_gates",
+      "returncode": 0,
+      "wall_s": 1.16,
+      "turns": 1,
+      "decode_tps": 110.34,
+      "mean_tau": null,
+      "stderr_tail": ""
+    },
+    {
+      "id": "11_inspect_hidden_gates",
+      "returncode": 0,
+      "wall_s": 1.44,
+      "turns": 1,
+      "decode_tps": 100.11,
+      "mean_tau": null,
+      "stderr_tail": ""
+    },
+    {
+      "id": "12_inspect_cargo_workspace",
+      "returncode": 0,
+      "wall_s": 1.65,
+      "turns": 1,
+      "decode_tps": 97.38,
+      "mean_tau": null,
+      "stderr_tail": ""
+    }
+  ],
+  "turns": [
+    {
+      "turn_idx": 0,
+      "prompt_tokens": 3299,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 47,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 1473.86,
+      "prefill_tps": 2238.3,
+      "decode_s": 0.3857,
+      "total_s": 1.8595,
+      "decode_tps": 119.28,
+      "tpot_ms": 8.38,
+      "task_id": "01_inspect_pyproject"
+    },
+    {
+      "turn_idx": 1,
+      "prompt_tokens": 3300,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 98,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 654.39,
+      "prefill_tps": 5042.9,
+      "decode_s": 1.0014,
+      "total_s": 1.6558,
+      "decode_tps": 96.86,
+      "tpot_ms": 10.32,
+      "task_id": "02_inspect_dockerfiles"
+    },
+    {
+      "turn_idx": 2,
+      "prompt_tokens": 3296,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 72,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 214.79,
+      "prefill_tps": 15345.3,
+      "decode_s": 0.6881,
+      "total_s": 0.9028,
+      "decode_tps": 103.19,
+      "tpot_ms": 9.69,
+      "task_id": "03_inspect_vocab_bytes"
+    },
+    {
+      "turn_idx": 3,
+      "prompt_tokens": 3296,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 88,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 216.84,
+      "prefill_tps": 15200.4,
+      "decode_s": 0.8786,
+      "total_s": 1.0954,
+      "decode_tps": 99.02,
+      "tpot_ms": 10.1,
+      "task_id": "04_inspect_license_split"
+    },
+    {
+      "turn_idx": 4,
+      "prompt_tokens": 3298,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 81,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 213.76,
+      "prefill_tps": 15428.4,
+      "decode_s": 0.7956,
+      "total_s": 1.0093,
+      "decode_tps": 100.56,
+      "tpot_ms": 9.94,
+      "task_id": "05_inspect_rust_ffi"
+    },
+    {
+      "turn_idx": 5,
+      "prompt_tokens": 3313,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 123,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 206.44,
+      "prefill_tps": 16048.5,
+      "decode_s": 1.3007,
+      "total_s": 1.5072,
+      "decode_tps": 93.79,
+      "tpot_ms": 10.66,
+      "task_id": "06_inspect_sglang_shim"
+    },
+    {
+      "turn_idx": 6,
+      "prompt_tokens": 3304,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 167,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 212.99,
+      "prefill_tps": 15512.4,
+      "decode_s": 1.8348,
+      "total_s": 2.0478,
+      "decode_tps": 90.47,
+      "tpot_ms": 11.05,
+      "task_id": "07_inspect_llama_cpp_example"
+    },
+    {
+      "turn_idx": 7,
+      "prompt_tokens": 3301,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 75,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 213.14,
+      "prefill_tps": 15487.3,
+      "decode_s": 0.7231,
+      "total_s": 0.9363,
+      "decode_tps": 102.34,
+      "tpot_ms": 9.77,
+      "task_id": "08_inspect_slot_table"
+    },
+    {
+      "turn_idx": 8,
+      "prompt_tokens": 3309,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 153,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 212.15,
+      "prefill_tps": 15597.2,
+      "decode_s": 1.6687,
+      "total_s": 1.8809,
+      "decode_tps": 91.09,
+      "tpot_ms": 10.98,
+      "task_id": "09_inspect_online_trainer"
+    },
+    {
+      "turn_idx": 9,
+      "prompt_tokens": 3297,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 57,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 216.01,
+      "prefill_tps": 15262.8,
+      "decode_s": 0.5075,
+      "total_s": 0.7235,
+      "decode_tps": 110.36,
+      "tpot_ms": 9.06,
+      "task_id": "10_inspect_prod_gates"
+    },
+    {
+      "turn_idx": 10,
+      "prompt_tokens": 3308,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 82,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 197.69,
+      "prefill_tps": 16732.9,
+      "decode_s": 0.8091,
+      "total_s": 1.0068,
+      "decode_tps": 100.11,
+      "tpot_ms": 9.99,
+      "task_id": "11_inspect_hidden_gates"
+    },
+    {
+      "turn_idx": 11,
+      "prompt_tokens": 3309,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 95,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 215.61,
+      "prefill_tps": 15347.5,
+      "decode_s": 0.9653,
+      "total_s": 1.1809,
+      "decode_tps": 97.38,
+      "tpot_ms": 10.27,
+      "task_id": "12_inspect_cargo_workspace"
+    }
+  ]
+}

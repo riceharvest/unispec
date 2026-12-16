@@ -1,0 +1,37 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "unispec"
+version = "1.0.0"
+description = "UniSpec: Universal 48 MB zero-weight self-learning speculative decoding for vLLM, SGLang, HuggingFace, llama.cpp, and Strata."
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.4",
+    "safetensors>=0.4",
+    "tokenizers>=0.20",
+    "huggingface_hub>=0.25",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pytest-xdist>=3.5"]
+
+[tool.pytest.ini_options]
+addopts = "-n 4 --dist=worksteal"
+
+[project.scripts]
+unispec = "unispec.cli:main"
+
+[project.entry-points."vllm.general_plugins"]
+unispec = "unispec.vllm_plugin:register_unispec_plugin"
+
+[tool.maturin]
+manifest-path = "crates/unispec-core/Cargo.toml"
+python-source = "python"
+module-name = "unispec._core"
+features = ["python", "pyo3/extension-module"]
+include = [
+    { path = "python/unispec/runtime/libunispec_batch.so", format = "wheel" },
+]

@@ -1,0 +1,80 @@
+#version 450
+
+// Fused elementwise ops for Core1DS2 (GRU gates, SwiGLU, int8 embed lookup, bridge delta, byte emb gather, copy).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer BufA { float buf_a[]; };
+layout(std430, binding = 1) buffer BufB { float buf_b[]; };
+layout(std430, binding = 2) buffer BufC { float buf_c[]; };
+layout(std430, binding = 3) buffer BufD { float buf_d[]; };
+layout(std430, binding = 4) readonly buffer EQ8Buf { int e_q8[]; };
+layout(std430, binding = 5) readonly buffer EScaleBuf { float e_scale[]; };
+layout(std430, binding = 6) buffer IntBuf { int int_buf[]; };
+
+layout(push_constant) uniform PC {
+    uint mode; // 0: gru_gates_res, 1: swiglu, 2: embed_q8, 3: add_bridge_delta, 4: gather_sub_byte, 5: copy_f32
+    uint n;
+    uint off_a;
+    uint off_b;
+    uint off_c;
+    uint off_d;
+    uint p0;
+    uint p1;
+} pc;
+
+float d_sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+float d_silu(float x) { return x / (1.0 + exp(-x)); }
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+
+    if (pc.mode == 0u) {
+        // GRU gates: buf_a=gi, buf_b=gh, buf_c=h, buf_d=x (add residual if p0!=0)
+        uint d = pc.n;
+        float r = d_sigmoid(buf_a[pc.off_a + i] + buf_b[pc.off_b + i]);
+        float z = d_sigmoid(buf_a[pc.off_a + d + i] + buf_b[pc.off_b + d + i]);
+        float nn = tanh(buf_a[pc.off_a + 2u * d + i] + r * buf_b[pc.off_b + 2u * d + i]);
+        float h_old = buf_c[pc.off_c + i];
+        float h_new = nn + z * (h_old - nn);
+        buf_c[pc.off_c + i] = h_new;
+        if (pc.p0 != 0u) {
+            buf_d[pc.off_d + i] += h_new;
+        }
+    } else if (pc.mode == 1u) {
+        // SwiGLU: buf_a=gu[2*inter], buf_b=act[inter]
+        float g = buf_a[pc.off_a + i];
+        float u = buf_a[pc.off_a + pc.n + i];
+        buf_b[pc.off_b + i] = d_silu(g) * u;
+    } else if (pc.mode == 2u) {
+        // Embed Q8 lookup: tok = int_buf[p0], vocab_size = p1, out = buf_a[off_a + i]
+        int tid = int_buf[pc.p0];
+        if (tid < 0) tid = 0;
+        if (tid >= int(pc.p1)) tid = int(pc.p1) - 1;
+        uint n4 = pc.n >> 2;
+        uint word_idx = uint(tid) * n4 + (i >> 2);
+        int pk = e_q8[word_idx];
+        int shift = int((i & 3u) << 3);
+        float q = float(bitfieldExtract(pk, shift, 8));
+        buf_a[pc.off_a + i] = q * e_scale[tid];
+    } else if (pc.mode == 3u) {
+        // Add bridge delta: buf_a=z, buf_b=deltas, buf_c=z_step, int_buf[0]=has_h, int_buf[1]=ema_ge_256
+        float v = buf_a[pc.off_a + i];
+        if (int_buf[0] != 0 && int_buf[1] != 0) {
+            v += buf_b[pc.off_b + pc.p0 * pc.n + i] * 0.0625;
+        }
+        buf_c[pc.off_c + i] = v;
+    } else if (pc.mode == 4u) {
+        // Gather sub_byte_emb: buf_a=sub_byte_emb, buf_b=z_proj, buf_c=out, int_buf[p0]=cur_b_in, p1=every_step_z
+        int b = int_buf[pc.p0];
+        if (b < 0 || b > 258) b = 258;
+        float v = buf_a[pc.off_a + uint(b) * pc.n + i];
+        if (pc.p1 != 0u) {
+            v += buf_b[pc.off_b + i];
+        }
+        buf_c[pc.off_c + i] = v;
+    } else if (pc.mode == 5u) {
+        // Copy buf_a[off_a + i] -> buf_b[off_b + i]
+        buf_b[pc.off_b + i] = buf_a[pc.off_a + i];
+    }
+}

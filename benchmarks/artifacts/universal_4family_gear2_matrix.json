@@ -1,0 +1,259 @@
+{
+  "suite": "online_multimodel",
+  "batches": "1,8,16,32",
+  "results": {
+    "LiquidAI/LFM3-1.7B": {
+      "vanilla_ar": {
+        "model": "LiquidAI/LFM3-1.7B",
+        "mode": "vanilla_ar",
+        "k_val": 0,
+        "init_s": 65.9,
+        "alloc_mb": 3697.7,
+        "online_log": {},
+        "batches": {
+          "1": {
+            "batch_size": 1,
+            "tok_s": 336.0,
+            "tau": 0.985,
+            "mean_step_ms": 2.89,
+            "p99_tpot_ms": 2.96,
+            "tot_toks": 640,
+            "tot_steps": 650,
+            "sample_texts": [
+              "{\n  \"service_id\": \"svc-1160\",\n  \"status\": \"healthy\",\n  \"replicas\": 4,\n  \"cpu_millicores\": 500,\n  \"memory_mb\": 1024,\n  \"endpoints\": [\n    {\"path\": \"/healthz\",",
+              " #1162 during the 19th century, focusing on industrialization, climate, and public squares. #1163 during the 19th century, emphasizing social changes, climate, and public squares. #1164 during the 19th century, highlighting the role of the sea, climate, and public squares.",
+              "        return {\n            'worker_id': self.worker_id,\n            'batch_size': self.batch_size,\n            'tokens_per_sec': self.tokens_per_sec,\n            'p50_tpot_ms': self.p50_tpot_ms,\n            'p99_tpot_ms': self.p",
+              " \n\nI need to write a short atmospheric story about a lighthouse keeper on island #1163 discovering an unusual radio broadcast during an autumn storm. \n\nI need to write a short atmospheric story about a lighthouse keeper on island #1163 discovering an unusual radio broadcast during an autumn storm. \n\nI need to write a"
+            ]
+          },
+          "8": {
+            "batch_size": 8,
+            "tok_s": 2376.5,
+            "tau": 0.985,
+            "mean_step_ms": 3.24,
+            "p99_tpot_ms": 3.31,
+            "tot_toks": 512,
+            "tot_steps": 65
+          },
+          "16": {
+            "batch_size": 16,
+            "tok_s": 4289.6,
+            "tau": 0.985,
+            "mean_step_ms": 3.61,
+            "p99_tpot_ms": 5.33,
+            "tot_toks": 1024,
+            "tot_steps": 65
+          },
+          "32": {
+            "batch_size": 32,
+            "tok_s": 8782.3,
+            "tau": 0.985,
+            "mean_step_ms": 3.52,
+            "p99_tpot_ms": 9.05,
+            "tot_toks": 2048,
+            "tot_steps": 65
+          }
+        }
+      },
+      "unispec_online_gear2": {
+        "model": "LiquidAI/LFM3-1.7B",
+        "mode": "unispec_online_gear2",
+        "k_val": 3,
+        "init_s": 34.1,
+        "alloc_mb": 4165.7,
+        "online_log": {
+          "online_prompts": 60,
+          "online_wall_s": 5.3,
+          "early_tau": 1.587,
+          "late_tau": 1.901,
+          "train_steps_done": 128,
+          "gear2_trained": true,
+          "swaps_applied": 8,
+          "ema_count": 1670
+        },
+        "batches": {
+          "1": {
+            "batch_size": 1,
+            "tok_s": 452.3,
+            "tau": 2.645,
+            "mean_step_ms": 5.52,
+            "p99_tpot_ms": 2.18,
+            "tot_toks": 640,
+            "tot_steps": 242,
+            "sample_texts": [
+              "{\n  \"service_id\": \"svc-1160\",\n  \"status\": \"healthy\",\n  \"replicas\": 4,\n  \"cpu_millicores\": 500,\n  \"memory_mb\": 1024,\n  \"endpoints\": [\n    {\"path\": \"/healthz\",",
+              " #1162 during the 19th century, focusing on industrialization, climate, and public squares. #1163 during the 19th century, emphasizing social changes, climate, and public squares. #1164 during the 19th century, highlighting the role of the sea, climate, and public squares.",
+              "        return {\n            'worker_id': self.worker_id,\n            'batch_size': self.batch_size,\n            'tokens_per_sec': self.tokens_per_sec,\n            'p50_tpot_ms': self.p50_tpot_ms,\n            'p99_tpot_ms': self.p",
+              " \n\nWe need to produce a short atmospheric story. The user asks: \"We need to produce a short atmospheric story. The user gave a prompt: \"Write a short atmospheric story about a lighthouse keeper on island #1163 discovering an unusual radio broadcast during an autumn storm.\" So we need to write that story."
+            ]
+          },
+          "8": {
+            "batch_size": 8,
+            "tok_s": 1871.1,
+            "tau": 1.524,
+            "mean_step_ms": 5.75,
+            "p99_tpot_ms": 7.28,
+            "tot_toks": 512,
+            "tot_steps": 42
+          },
+          "16": {
+            "batch_size": 16,
+            "tok_s": 3241.8,
+            "tau": 1.422,
+            "mean_step_ms": 5.93,
+            "p99_tpot_ms": 8.0,
+            "tot_toks": 1024,
+            "tot_steps": 45
+          },
+          "32": {
+            "batch_size": 32,
+            "tok_s": 4894.2,
+            "tau": 1.231,
+            "mean_step_ms": 6.21,
+            "p99_tpot_ms": 9.57,
+            "tot_toks": 2048,
+            "tot_steps": 52
+          }
+        }
+      },
+      "lossless_t0_exact": false
+    },
+    "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4": {
+      "vanilla_ar": {
+        "error": "exit_code=1"
+      },
+      "native_mtp": {
+        "error": "exit_code=1"
+      },
+      "unispec_online_gear2": {
+        "error": "exit_code=1"
+      },
+      "lossless_t0_exact": false
+    },
+    "Qwen/Qwen3-30B-A3B-FP8": {
+      "vanilla_ar": {
+        "error": "exit_code=1"
+      },
+      "unispec_online_gear2": {
+        "error": "exit_code=1"
+      },
+      "lossless_t0_exact": false
+    },
+    "google/gemma-4-26B-A4B-it": {
+      "vanilla_ar": {
+        "model": "google/gemma-4-26B-A4B-it",
+        "mode": "vanilla_ar",
+        "k_val": 0,
+        "init_s": 485.2,
+        "alloc_mb": 53837.7,
+        "online_log": {},
+        "batches": {
+          "1": {
+            "batch_size": 1,
+            "tok_s": 111.4,
+            "tau": 0.985,
+            "mean_step_ms": 6.56,
+            "p99_tpot_ms": 6.62,
+            "tot_toks": 640,
+            "tot_steps": 650,
+            "sample_texts": [
+              "{\n  \"service_id\": \"svc-1160\",\n  \"status\": \"healthy\",\n  \"replicas\": 4,\n  \"cpu_millicores\": 500,\n  \"memory_mb\": 1024,\n  \"endpoints",
+              "\n\nWait, I'm a bit of a... I'm a bit of a... I'm a bit of a... I'm a bit of a... I'm a bit of a... I'm a bit of a... I'm a bit of a... I'm a bit",
+              "        return {\n            \"worker_id\": self.worker_id,\n            \"batch_size\": self.batch_size,\n            \"tokens_per_sec\": self.tokens_per_sec,\n            \"p50_tpot_ms\": self.p50_",
+              " #1163 discovering an unusual radio broadcast during an autumn storm. #1163 discovering an unusual radio broadcast during an autumn storm. #1163 discovering an unusual radio broadcast during an autumn storm. #1163 discovering an unusual radio broadcast during an autumn storm. #116"
+            ]
+          },
+          "8": {
+            "batch_size": 8,
+            "tok_s": 613.1,
+            "tau": 0.985,
+            "mean_step_ms": 12.74,
+            "p99_tpot_ms": 16.58,
+            "tot_toks": 512,
+            "tot_steps": 65
+          },
+          "16": {
+            "batch_size": 16,
+            "tok_s": 771.0,
+            "tau": 0.985,
+            "mean_step_ms": 14.22,
+            "p99_tpot_ms": 20.04,
+            "tot_toks": 1024,
+            "tot_steps": 65
+          },
+          "32": {
+            "batch_size": 32,
+            "tok_s": 1742.4,
+            "tau": 0.985,
+            "mean_step_ms": 18.04,
+            "p99_tpot_ms": 32.1,
+            "tot_toks": 2048,
+            "tot_steps": 65
+          }
+        }
+      },
+      "unispec_online_gear2": {
+        "model": "google/gemma-4-26B-A4B-it",
+        "mode": "unispec_online_gear2",
+        "k_val": 3,
+        "init_s": 70.1,
+        "alloc_mb": 54678.6,
+        "online_log": {
+          "online_prompts": 60,
+          "online_wall_s": 10.0,
+          "early_tau": 1.864,
+          "late_tau": 1.92,
+          "train_steps_done": 272,
+          "gear2_trained": true,
+          "swaps_applied": 17,
+          "ema_count": 1566
+        },
+        "batches": {
+          "1": {
+            "batch_size": 1,
+            "tok_s": 158.4,
+            "tau": 2.433,
+            "mean_step_ms": 11.88,
+            "p99_tpot_ms": 5.35,
+            "tot_toks": 640,
+            "tot_steps": 263,
+            "sample_texts": [
+              "{\n  \"service_id\": \"svc-1160\",\n  \"status\": \"healthy\",\n  \"replicas\": 4,\n  \"cpu_millicores\": 500,\n  \"memory_mb\": 1024,\n  \"endpoints",
+              "\n\nWait, I'm a bit of a... I'm a bit of a... I'm a bit of a... I'm a bit of a... I'm a bit of a... I'm a bit of a... I'm a bit of a... I'm a bit",
+              "        return {\n            \"worker_id\": self.worker_id,\n            \"batch_size\": self.batch_size,\n            \"tokens_per_sec\": self.tokens_per_sec,\n            \"p50_tpot_ms\": self.p50_",
+              " #1163 discovering an unusual radio broadcast during an autumn storm. #1163 discovering an unusual radio broadcast during an autumn storm. #1163 discovering an unusual radio broadcast during an autumn storm. #1163 discovering an unusual radio broadcast during an autumn storm. #116"
+            ]
+          },
+          "8": {
+            "batch_size": 8,
+            "tok_s": 742.3,
+            "tau": 1.882,
+            "mean_step_ms": 18.59,
+            "p99_tpot_ms": 13.93,
+            "tot_toks": 512,
+            "tot_steps": 34
+          },
+          "16": {
+            "batch_size": 16,
+            "tok_s": 852.4,
+            "tau": 1.684,
+            "mean_step_ms": 19.48,
+            "p99_tpot_ms": 16.5,
+            "tot_toks": 1024,
+            "tot_steps": 38
+          },
+          "32": {
+            "batch_size": 32,
+            "tok_s": 1878.4,
+            "tau": 1.422,
+            "mean_step_ms": 21.08,
+            "p99_tpot_ms": 21.74,
+            "tot_toks": 2048,
+            "tot_steps": 45
+          }
+        }
+      },
+      "lossless_t0_exact": true
+    }
+  }
+}

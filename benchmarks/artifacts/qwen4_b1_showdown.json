@@ -1,0 +1,99 @@
+{
+  "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
+  "n_prompts": 20,
+  "max_tokens": 64,
+  "modes": {
+    "vanilla_ar": {
+      "mode": "vanilla_ar",
+      "init_s": 550.9,
+      "alloc_mb": 25461.1,
+      "json": {
+        "tau": 0.985,
+        "wall_tok_s": 143.4,
+        "decode_tok_s": 154.8,
+        "decode_step_ms": 6.36
+      },
+      "chat": {
+        "tau": 0.985,
+        "wall_tok_s": 130.8,
+        "decode_tok_s": 154.8,
+        "decode_step_ms": 6.36
+      },
+      "all": {
+        "tau": 0.985,
+        "wall_tok_s": 136.8,
+        "decode_tok_s": 154.8,
+        "decode_step_ms": 6.36
+      }
+    },
+    "native_mtp": {
+      "mode": "native_mtp",
+      "init_s": 80.2,
+      "alloc_mb": 27661.2,
+      "json": {
+        "tau": 3.556,
+        "wall_tok_s": 236.2,
+        "decode_tok_s": 400.1,
+        "decode_step_ms": 9.26
+      },
+      "chat": {
+        "tau": 2.222,
+        "wall_tok_s": 225.4,
+        "decode_tok_s": 239.9,
+        "decode_step_ms": 9.45
+      },
+      "all": {
+        "tau": 2.735,
+        "wall_tok_s": 230.7,
+        "decode_tok_s": 299.9,
+        "decode_step_ms": 9.38
+      }
+    },
+    "unispec_gear2_k5": {
+      "mode": "unispec_gear2_k5",
+      "init_s": 74.2,
+      "alloc_mb": 25994.4,
+      "json": {
+        "tau": 4.129,
+        "wall_tok_s": 314.1,
+        "decode_tok_s": 402.4,
+        "decode_step_ms": 10.8
+      },
+      "chat": {
+        "tau": 2.667,
+        "wall_tok_s": 238.4,
+        "decode_tok_s": 254.4,
+        "decode_step_ms": 10.77
+      },
+      "all": {
+        "tau": 3.241,
+        "wall_tok_s": 271.1,
+        "decode_tok_s": 311.8,
+        "decode_step_ms": 10.78
+      }
+    },
+    "unispec_gear2_k7": {
+      "mode": "unispec_gear2_k7",
+      "init_s": 77.9,
+      "alloc_mb": 25995.3,
+      "json": {
+        "tau": 4.812,
+        "wall_tok_s": 324.1,
+        "decode_tok_s": 423.8,
+        "decode_step_ms": 12.08
+      },
+      "chat": {
+        "tau": 2.471,
+        "wall_tok_s": 192.5,
+        "decode_tok_s": 206.7,
+        "decode_step_ms": 12.24
+      },
+      "all": {
+        "tau": 3.265,
+        "wall_tok_s": 241.6,
+        "decode_tok_s": 277.9,
+        "decode_step_ms": 12.19
+      }
+    }
+  }
+}

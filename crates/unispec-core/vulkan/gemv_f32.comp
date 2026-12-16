@@ -1,0 +1,44 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// FP32 GEMV for small ByteHead & OnlineAdapter matrices (w_res, byte_lora, bridge_fc1/2, z_to_gru).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WBuf { float w_in[]; };
+layout(std430, binding = 1) readonly buffer XBuf { float x_in[]; };
+layout(std430, binding = 2) readonly buffer BBuf { float bias_in[]; };
+layout(std430, binding = 3) buffer OutBuf { float out_buf[]; };
+layout(std430, binding = 4) readonly buffer StateIBuf { int state_i[]; };
+
+layout(push_constant) uniform PC {
+    uint out_dim;
+    uint in_dim;
+    uint w_off;
+    uint x_off;
+    uint b_off;
+    uint out_off;
+    uint flags; // bit 0: has_bias, bit 1: add_residual, bit 2: silu_out, bit 3: tanh_out, bit 4: add_x_eye, bit 5: skip_if_done
+} pc;
+
+void main() {
+    if ((pc.flags & 32u) != 0u && state_i[3] != 0) return;
+    uint sub_per_wg = gl_WorkGroupSize.x / gl_SubgroupSize;
+    uint row = gl_WorkGroupID.x * sub_per_wg + gl_SubgroupID;
+    if (row >= pc.out_dim) return;
+
+    uint row_w = pc.w_off + row * pc.in_dim;
+    float sum = 0.0;
+    for (uint i = gl_SubgroupInvocationID; i < pc.in_dim; i += gl_SubgroupSize) {
+        sum = fma(w_in[row_w + i], x_in[pc.x_off + i], sum);
+    }
+    sum = subgroupAdd(sum);
+    if (gl_SubgroupInvocationID == 0) {
+        float v = sum;
+        if ((pc.flags & 1u) != 0u) v += bias_in[pc.b_off + row];
+        if ((pc.flags & 2u) != 0u) v += out_buf[pc.out_off + row];
+        if ((pc.flags & 16u) != 0u) v += x_in[pc.x_off + row];
+        if ((pc.flags & 4u) != 0u) v = v / (1.0 + exp(-v));
+        if ((pc.flags & 8u) != 0u) v = tanh(v);
+        out_buf[pc.out_off + row] = v;
+    }
+}

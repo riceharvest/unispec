@@ -1,0 +1,148 @@
+{
+  "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
+  "k_val": 3,
+  "milestones": {
+    "2000": {
+      "meta": {
+        "prompts_seen": 2000,
+        "delta_s": 42.4,
+        "cum_online_s": 130.9,
+        "train_steps_done": 2054,
+        "swaps_applied": 43,
+        "ema_count": 59555
+      },
+      "batches": {
+        "1": {
+          "batch_size": 1,
+          "tok_s": 234.7,
+          "tau": 2.336,
+          "mean_step_ms": 9.44,
+          "p99_tpot_ms": 4.33,
+          "tot_toks": 640,
+          "tot_steps": 274,
+          "sample_texts": [
+            "{\"service_id\": \"svc-1160\", \"status\": \"healthy\", \"replicas\": 4, \"cpu_millicores\": 500, \"memory_mb\": 1024, \"endpoints\": [{\"path\": \"/healthz\", \"method\": \"GET\",",
+            "\n\n# The Stone and the Sea: The Evolution of Urban Architecture in Coastal City #1161 During the 19th Century\n\nIn the annals of urban development, few cities have undergone as dramatic a transformation as Coastal City #1161. Situated on a temperate, wind-swe",
+            "        return {\n            \"worker_id\": self.worker_id,\n            \"batch_size\": self.batch_size,\n            \"tokens_per_sec\": self.tokens_per_sec,\n            \"p50_tpot_ms\": self.p50_tpot_ms,\n            \"p99_tpot_ms\": self",
+            "\n\nThe autumn storm battered Island #1163 with relentless fury, throwing salt spray against the lantern room windows as Elias, the keeper, monitored the sweeping beam. Inside the cramped control room, the usual static of the maritime band was suddenly pierced by a voice\u2014not speaking coordinates or weather warnings, but reciting a"
+          ]
+        },
+        "8": {
+          "batch_size": 8,
+          "continuous": true,
+          "total_reqs": 24,
+          "tok_s": 943.1,
+          "tau": 2.338,
+          "mean_step_ms": 17.87,
+          "p99_tpot_ms": 17.81,
+          "tot_toks": 1536,
+          "tot_steps": 101
+        },
+        "16": {
+          "batch_size": 16,
+          "continuous": true,
+          "total_reqs": 48,
+          "tok_s": 1584.1,
+          "tau": 2.487,
+          "mean_step_ms": 22.42,
+          "p99_tpot_ms": 19.16,
+          "tot_toks": 3072,
+          "tot_steps": 97
+        },
+        "32": {
+          "batch_size": 32,
+          "continuous": true,
+          "total_reqs": 96,
+          "tok_s": 2367.1,
+          "tau": 2.422,
+          "mean_step_ms": 30.27,
+          "p99_tpot_ms": 26.31,
+          "tot_toks": 6144,
+          "tot_steps": 95
+        },
+        "64": {
+          "batch_size": 64,
+          "continuous": true,
+          "total_reqs": 192,
+          "tok_s": 3267.2,
+          "tau": 2.462,
+          "mean_step_ms": 44.4,
+          "p99_tpot_ms": 37.41,
+          "tot_toks": 12288,
+          "tot_steps": 100
+        }
+      }
+    },
+    "3000": {
+      "meta": {
+        "prompts_seen": 3000,
+        "delta_s": 42.5,
+        "cum_online_s": 173.5,
+        "train_steps_done": 2128,
+        "swaps_applied": 80,
+        "ema_count": 93998
+      },
+      "batches": {
+        "1": {
+          "batch_size": 1,
+          "tok_s": 235.3,
+          "tau": 2.344,
+          "mean_step_ms": 9.46,
+          "p99_tpot_ms": 4.32,
+          "tot_toks": 640,
+          "tot_steps": 273,
+          "sample_texts": [
+            "{\"service_id\": \"svc-1160\", \"status\": \"healthy\", \"replicas\": 4, \"cpu_millicores\": 500, \"memory_mb\": 1024, \"endpoints\": [{\"path\": \"/healthz\", \"method\": \"GET\",",
+            "\n\n# The Stone and the Sea: The Evolution of Urban Architecture in Coastal City #1161 During the 19th Century\n\nIn the annals of urban development, few cities have undergone as dramatic a transformation as Coastal City #1161. Situated on a temperate, wind-swe",
+            "        return {\n            \"worker_id\": self.worker_id,\n            \"batch_size\": self.batch_size,\n            \"tokens_per_sec\": self.tokens_per_sec,\n            \"p50_tpot_ms\": self.p50_tpot_ms,\n            \"p99_tpot_ms\": self",
+            "\n\nThe autumn storm battered Island #1163 with relentless fury, throwing salt spray against the lantern room windows as Elias, the keeper, monitored the sweeping beam. Inside the cramped control room, the usual static of the maritime band was suddenly pierced by a voice\u2014not speaking coordinates or weather warnings, but reciting a"
+          ]
+        },
+        "8": {
+          "batch_size": 8,
+          "continuous": true,
+          "total_reqs": 24,
+          "tok_s": 954.7,
+          "tau": 2.296,
+          "mean_step_ms": 17.55,
+          "p99_tpot_ms": 17.68,
+          "tot_toks": 1536,
+          "tot_steps": 97
+        },
+        "16": {
+          "batch_size": 16,
+          "continuous": true,
+          "total_reqs": 48,
+          "tok_s": 1462.5,
+          "tau": 2.286,
+          "mean_step_ms": 22.92,
+          "p99_tpot_ms": 21.83,
+          "tot_toks": 3072,
+          "tot_steps": 104
+        },
+        "32": {
+          "batch_size": 32,
+          "continuous": true,
+          "total_reqs": 96,
+          "tok_s": 2255.4,
+          "tau": 2.424,
+          "mean_step_ms": 30.54,
+          "p99_tpot_ms": 29.56,
+          "tot_toks": 6144,
+          "tot_steps": 106
+        },
+        "64": {
+          "batch_size": 64,
+          "continuous": true,
+          "total_reqs": 192,
+          "tok_s": 3210.6,
+          "tau": 2.459,
+          "mean_step_ms": 44.56,
+          "p99_tpot_ms": 33.51,
+          "tot_toks": 12288,
+          "tot_steps": 107
+        }
+      }
+    }
+  }
+}

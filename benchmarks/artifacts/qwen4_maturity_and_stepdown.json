@@ -1,0 +1,251 @@
+{
+  "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
+  "milestones": "0,60,300,1000",
+  "vanilla_ar": {
+    "alloc_mb": 26003.3,
+    "batches": {
+      "1": {
+        "batch_size": 1,
+        "tok_s": 146.6,
+        "tau": 0.985,
+        "mean_step_ms": 6.56,
+        "p99_tpot_ms": 6.64,
+        "tot_toks": 640,
+        "tot_steps": 650
+      },
+      "8": {
+        "batch_size": 8,
+        "tok_s": 819.6,
+        "tau": 0.985,
+        "mean_step_ms": 9.07,
+        "p99_tpot_ms": 9.44,
+        "tot_toks": 512,
+        "tot_steps": 65
+      },
+      "16": {
+        "batch_size": 16,
+        "tok_s": 1413.5,
+        "tau": 0.985,
+        "mean_step_ms": 10.53,
+        "p99_tpot_ms": 11.06,
+        "tot_toks": 1024,
+        "tot_steps": 65
+      },
+      "32": {
+        "batch_size": 32,
+        "tok_s": 2309.8,
+        "tau": 0.985,
+        "mean_step_ms": 13.19,
+        "p99_tpot_ms": 21.54,
+        "tot_toks": 2048,
+        "tot_steps": 65
+      },
+      "64": {
+        "batch_size": 64,
+        "tok_s": 3306.7,
+        "tau": 0.985,
+        "mean_step_ms": 18.39,
+        "p99_tpot_ms": 44.67,
+        "tot_toks": 4096,
+        "tot_steps": 65
+      }
+    }
+  },
+  "unispec_maturity": {
+    "alloc_mb": 26590.8,
+    "milestones": {
+      "0": {
+        "meta": {
+          "prompts_seen": 0,
+          "cum_online_s": 0.0,
+          "train_steps_done": 96,
+          "gear2_trained": false,
+          "swaps_applied": 6,
+          "ema_count": 19
+        },
+        "batches": {
+          "1": {
+            "batch_size": 1,
+            "tok_s": 165.5,
+            "tau": 1.649,
+            "mean_step_ms": 9.62,
+            "p99_tpot_ms": 6.2,
+            "tot_toks": 640,
+            "tot_steps": 388
+          }
+        }
+      },
+      "60": {
+        "meta": {
+          "prompts_seen": 60,
+          "cum_online_s": 7.0,
+          "train_steps_done": 240,
+          "gear2_trained": true,
+          "swaps_applied": 15,
+          "ema_count": 2349
+        },
+        "batches": {
+          "1": {
+            "batch_size": 1,
+            "tok_s": 222.8,
+            "tau": 2.215,
+            "mean_step_ms": 9.53,
+            "p99_tpot_ms": 4.6,
+            "tot_toks": 640,
+            "tot_steps": 289
+          },
+          "8": {
+            "batch_size": 8,
+            "tok_s": 963.5,
+            "tau": 1.778,
+            "mean_step_ms": 13.39,
+            "p99_tpot_ms": 11.01,
+            "tot_toks": 512,
+            "tot_steps": 36
+          },
+          "16": {
+            "batch_size": 16,
+            "tok_s": 1144.0,
+            "tau": 1.208,
+            "mean_step_ms": 15.33,
+            "p99_tpot_ms": 19.16,
+            "tot_toks": 1024,
+            "tot_steps": 53
+          },
+          "32": {
+            "batch_size": 32,
+            "tok_s": 2072.3,
+            "tau": 1.422,
+            "mean_step_ms": 19.03,
+            "p99_tpot_ms": 20.14,
+            "tot_toks": 2048,
+            "tot_steps": 45
+          },
+          "64": {
+            "batch_size": 64,
+            "tok_s": 2651.6,
+            "tau": 1.231,
+            "mean_step_ms": 24.5,
+            "p99_tpot_ms": 33.49,
+            "tot_toks": 4096,
+            "tot_steps": 52
+          }
+        }
+      },
+      "300": {
+        "meta": {
+          "prompts_seen": 300,
+          "cum_online_s": 29.1,
+          "train_steps_done": 656,
+          "gear2_trained": true,
+          "swaps_applied": 41,
+          "ema_count": 12176
+        },
+        "batches": {
+          "1": {
+            "batch_size": 1,
+            "tok_s": 244.2,
+            "tau": 2.433,
+            "mean_step_ms": 9.52,
+            "p99_tpot_ms": 4.19,
+            "tot_toks": 640,
+            "tot_steps": 263
+          },
+          "8": {
+            "batch_size": 8,
+            "tok_s": 1043.4,
+            "tau": 1.939,
+            "mean_step_ms": 13.36,
+            "p99_tpot_ms": 10.08,
+            "tot_toks": 512,
+            "tot_steps": 33
+          },
+          "16": {
+            "batch_size": 16,
+            "tok_s": 1315.4,
+            "tau": 1.422,
+            "mean_step_ms": 15.8,
+            "p99_tpot_ms": 15.51,
+            "tot_toks": 1024,
+            "tot_steps": 45
+          },
+          "32": {
+            "batch_size": 32,
+            "tok_s": 2320.7,
+            "tau": 1.6,
+            "mean_step_ms": 18.76,
+            "p99_tpot_ms": 18.03,
+            "tot_toks": 2048,
+            "tot_steps": 40
+          },
+          "64": {
+            "batch_size": 64,
+            "tok_s": 2940.2,
+            "tau": 1.488,
+            "mean_step_ms": 25.97,
+            "p99_tpot_ms": 28.23,
+            "tot_toks": 4096,
+            "tot_steps": 43
+          }
+        }
+      },
+      "1000": {
+        "meta": {
+          "prompts_seen": 1000,
+          "cum_online_s": 88.5,
+          "train_steps_done": 1776,
+          "gear2_trained": true,
+          "swaps_applied": 111,
+          "ema_count": 32324
+        },
+        "batches": {
+          "1": {
+            "batch_size": 1,
+            "tok_s": 250.0,
+            "tau": 2.5,
+            "mean_step_ms": 9.53,
+            "p99_tpot_ms": 4.09,
+            "tot_toks": 640,
+            "tot_steps": 256
+          },
+          "8": {
+            "batch_size": 8,
+            "tok_s": 1040.4,
+            "tau": 2.0,
+            "mean_step_ms": 13.54,
+            "p99_tpot_ms": 9.67,
+            "tot_toks": 512,
+            "tot_steps": 32
+          },
+          "16": {
+            "batch_size": 16,
+            "tok_s": 1434.8,
+            "tau": 1.6,
+            "mean_step_ms": 16.16,
+            "p99_tpot_ms": 14.46,
+            "tot_toks": 1024,
+            "tot_steps": 40
+          },
+          "32": {
+            "batch_size": 32,
+            "tok_s": 2539.9,
+            "tau": 1.939,
+            "mean_step_ms": 20.52,
+            "p99_tpot_ms": 15.3,
+            "tot_toks": 2048,
+            "tot_steps": 33
+          },
+          "64": {
+            "batch_size": 64,
+            "tok_s": 3034.5,
+            "tau": 1.524,
+            "mean_step_ms": 25.7,
+            "p99_tpot_ms": 27.02,
+            "tot_toks": 4096,
+            "tot_steps": 42
+          }
+        }
+      }
+    }
+  }
+}

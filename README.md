@@ -1,0 +1,187 @@
+<div align="center">
+
+# UniSpec
+
+**One `48 MB` universal speculative draft head. Zero target weights. Zero teacher model. Self-learns live.**
+
+[![Weights](https://img.shields.io/badge/HuggingFace-unispec--v1-ffd21e?style=flat-square)](https://huggingface.co/darioooooo0o/unispec-v1)
+[![Universal Prior](https://img.shields.io/badge/Universal%20Prior-48%20MB-3fb950?style=flat-square)](#architecture)
+[![Target Weights](https://img.shields.io/badge/Target%20Weights-Zero-58a6ff?style=flat-square)](#architecture)
+[![Engines](https://img.shields.io/badge/Engines-vLLM%20%C2%B7%20SGLang%20%C2%B7%20HF%20%C2%B7%20llama.cpp%20%C2%B7%20Strata-bc8cff?style=flat-square)](#serving)
+[![Backends](https://img.shields.io/badge/Backends-CUDA%20%C2%B7%20Vulkan%20%C2%B7%20Metal%20%C2%B7%20CPU-f0883e?style=flat-square)](#serving)
+[![License](https://img.shields.io/badge/License-Apache--2.0%20%2B%20Weights-gray?style=flat-square)](#license)
+
+</div>
+
+---
+
+UniSpec replaces per-model, multi-gigabyte, teacher-distilled draft heads (`Native MTP`, `DFlash2`, `DSpark`, `EAGLE`) with a single L2-resident **`unispec-v1` (`48 MB`)** universal prior that mounts blind onto any model architecture and adapts online at **`0.00 ms` extra draft latency**.
+
+<p align="center">
+  <img src="docs/assets/qwen4_b1_showdown.png" alt="Qwen4-35B-A3B B=1 Showdown vs Native MTP" width="96%" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/vs_mtp_dflash2_scaling.png" alt="Qwen4-35B-A3B High-Batch Scaling vs Native MTP and DFlash2" width="96%" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/online_maturity_and_multimodel.png" alt="Live Online Self-Learning Maturity & Multi-Model Speedup" width="96%" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/pi_live_learning_rtx3060.png" alt="Real Pi Coding-Agent Live Self-Learning on Consumer RTX 3060" width="96%" />
+</p>
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    T["Target Engine<br/>(vLLM · SGLang · llama.cpp · Strata)"] -->|"verified tokens + optional h_t"| O["observe()<br/>0-sync GPU state"]
+    O -->|"low-priority CUDA stream"| A["Async Online Trainer<br/>(0.00 ms merged weights)"]
+    A -.->|"2 µs swap"| C["unispec-v1 (48 MB)<br/>(0 draft KV cache)"]
+    O --> C
+    C -->|"propose(K) ~0.45 ms"| T
+```
+
+| Pillar | Design |
+|---|---|
+| **Model Agnostic** | Zero access to `embed_tokens`, `lm_head`, or internal layers. Works blind across Dense, MoE, GDN, VLM, SSM/Liquid, LoRAs, and `BF16 / FP8 / AWQ / NVFP4 / GGUF`. |
+| **Engine Agnostic** | Shared native Rust/C++/CUDA/Vulkan/Metal core (`crates/unispec-core`). `0 MB` extra VRAM on TP ranks `1..TP-1`. |
+| **Teacherless Universal Prior** | Single `48 MB` checkpoint (`unispec-v1`) covering any vocabulary up to 262k+ with zero teacher distillation. |
+| **Live Self-Learning** | Warms from 100% cold start in **~9 seconds** (60 prompts) and climbs monotonically over live traffic with automatic NaN/poisoning rollback. |
+
+---
+
+## Serving
+
+### `vLLM V1` (Zero-Fork Plugin · `TP = 1..8`)
+
+```bash
+pip install -e . --no-build-isolation --no-deps
+UNISPEC_AUTO_DOWNLOAD=1 vllm serve RadixArk/Qwen4-35B-A3B-NVFP4 \
+  --speculative-config '{"method": "unispec", "num_speculative_tokens": 5}'
+```
+
+*(Use `num_speculative_tokens: 3` for high-concurrency `B = 8..64` serving, `UNISPEC_MODEL_PATH=/path/to/unispec-v1` for air-gapped deploys, and `"adapter_cache_dir"` for warm restarts.)*
+
+### `llama.cpp` (Local AI · CUDA / Vulkan 1.1 / Metal)
+
+```bash
+cargo build --release -p unispec-core --features vulkan   # or: cuda | metal
+cmake -S examples/llama_cpp_unispec -B build/llama_unispec \
+  -DLLAMA_CPP_DIR=/path/to/llama.cpp -DLLAMA_BUILD_DIR=/path/to/llama.cpp/build -DUNISPEC_ROOT=$PWD
+cmake --build build/llama_unispec -j
+./build/llama_unispec/unispec_llama_runner /path/to/model.gguf /path/to/unispec-v1/model.safetensors
+```
+
+<details>
+<summary><b>SGLang, HuggingFace Transformers &amp; Strata / Custom C++ C-ABI</b></summary>
+
+#### `SGLang` (`SglangUniSpecShim`)
+```python
+from unispec.engines.sglang_shim import SglangUniSpecShim
+
+shim = SglangUniSpecShim()
+shim.init_worker(tokenizer=tok, hidden_dim=cfg.hidden_size, tp_group=tp_group, pretrained_ckpt="/path/to/unispec-v1")
+shim.reset_after_warmup()
+# Per step:
+shim.verify_feedback(batch.reqs, committed_toks, captured_hidden=frontier_h)
+draft_ids = shim.draft_batch(batch.reqs, K=3)
+shim.finish_or_retract(done_reqs)
+```
+
+#### `HuggingFace transformers` (`HFUniSpecShim`)
+```python
+from unispec.engines.hf_shim import HFUniSpecShim
+
+shim = HFUniSpecShim()
+shim.attach(model, tok, pretrained_ckpt="/path/to/unispec-v1")
+out_ids = shim.generate_speculative(model, input_ids, max_new_tokens=128, K=5, temperature=0.0)
+```
+
+#### `Strata` &amp; Custom C / C++ / Rust Engines (`crates/unispec-core/include/unispec.h`)
+```c
+UniSpecHandle* h = unispec_mount(ckpt_path, vocab_bytes, vocab_offsets, vocab_size, eos_ids, n_eos, hidden_dim, cache_dir, model_id);
+unispec_warmup_prompt(h, slot_id, prompt_ids, prompt_len);
+unispec_observe(h, slot_id, committed_ids, n_committed, frontier_h_fp32, alpha_step);
+int k_eff = unispec_propose(h, slot_id, 5, drafts);
+unispec_on_finish(h, slot_id);
+```
+
+See **[`docs/SERVING.md`](docs/SERVING.md)** for full Dockerfiles, `TP = 2..8`, `UNISPEC_BYPASS=1` kill-switch, and Prometheus metrics.
+
+</details>
+
+---
+
+## Production Hardening
+
+| Check | Result | Verification |
+|---|---|---|
+| **10,000-step continuous soak** (`379` live swaps) | `ΔVRAM = +0.000 MB`, `ΔRSS = +0.04 MB` | [`test_production_gates_6_7_8.py`](tests/test_production_gates_6_7_8.py) |
+| **Tight HBM (`--gpu-memory-utilization 0.94`)** | `0` OOMs on live online adaptation (`+0.0026 MB` post-`mount()`) | [`test_hidden_gates_1_4_5.py`](tests/test_hidden_gates_1_4_5.py) · [`enterprise_prod_gates.json`](benchmarks/artifacts/enterprise_prod_gates.json) |
+| **Full API & scheduler chaos** | `T=0.6 / top_p=0.95`, `0` stop leaks, `n=4`, `logprobs=5`, aborts, prefix cache | [`enterprise_prod_gates.json`](benchmarks/artifacts/enterprise_prod_gates.json) |
+| **Crash-safe, DP=8 & multi-tenant** | Atomic saves (`320` concurrent ops, `0` races), `0.0%` cross-tenant leakage, `UNISPEC_BYPASS=1` kill-switch | [`test_production_gates_6_7_8.py`](tests/test_production_gates_6_7_8.py) · [`test_hidden_gates_1_4_5.py`](tests/test_hidden_gates_1_4_5.py) |
+
+<details>
+<summary><b>Verified Benchmark Tables & Raw JSON Artifacts</b></summary>
+
+#### `RadixArk/Qwen4-35B-A3B-NVFP4` · `B = 1` Showdown (RTX 5090, `vLLM V1`)
+| Mode | Extra VRAM | ALL `τ` | ALL Decode | ALL Wall | JSON Decode | Chat Decode |
+|---|---:|---:|---:|---:|---:|---:|
+| Vanilla AR | `0 MB` | `0.985` | `154.8` | `136.8` | `154.8` | `154.8` |
+| Native MTP (`K=3`) | `+2,200 MB` | `2.735` | `299.9` | `230.7` | `400.1` | `239.9` |
+| **UniSpec (`K=5`)** | **`+533 MB`** | **`3.241`** | **`311.8`** | **`271.1`** | **`402.4`** | **`254.4`** |
+
+#### Pure Live Online Self-Learning Across Models & Batch Sizes (`RTX PRO 6000`, `K = 3`, 100% Cold Start)
+| Model (Vocab) | Live Warmup | `B = 1` | `B = 8` | `B = 16` | `B = 32` | `B = 64` `p99 TPOT` |
+|---|---:|---:|---:|---:|---:|---:|
+| **`Qwen/Qwen3-8B`** (152k BPE) | `8.9 s` | `2.39×` | `1.72×` | `1.44×` | `1.27×` | `15.3` vs `80.4 ms` |
+| **`Mistral-Nemo-12B`** (held-out 131k Tekken) | `10.4 s` | `2.16×` | `1.21×` | `1.14×` | `1.04×` | `23.5` vs `135.4 ms` |
+| **`Gemma-4-26B-A4B-it`** (262k Unigram SP MoE VLM) | `10.0 s` | `1.42×` | `1.21×` | `1.11×` | `1.08×` | `21.7` vs `32.1 ms` (`B=32`) |
+| **`Qwen4-35B-A3B-NVFP4`** (248k MoE/GDN) | `88.5–131 s` | `1.71×` | `1.27×` | `1.13×` | `1.10×` | `27.0` vs `44.7 ms` (`1.00×` @ `B=64`) |
+| **`LiquidAI/LFM3-1.7B`** (65k Liquid/Conv/SSM) | `21.6 s` | `1.34×` (`450` tok/s) | `1.06×` (`2.58 τ`) | `1.05×` (`2.46 τ`) | `0.79×` *(auto-stepdown)* | `2.21` vs `2.96 ms` (`B=1`) |
+
+*Notes: In the high-batch scaling chart, UniSpec and Native MTP run on `vLLM V1` (`K=3`, `RTX PRO 6000`), while Official DFlash2 runs on its custom `SGLang` fork (upstream `vLLM` does not support DFlash2 on Qwen4; SGLang DFlash2's exact-match rate was `0.33–0.42`).*
+
+- [`qwen4_b1_showdown.json`](benchmarks/artifacts/qwen4_b1_showdown.json)
+- [`qwen4_maturity_and_stepdown.json`](benchmarks/artifacts/qwen4_maturity_and_stepdown.json)
+- [`qwen4_online_3000p_climb.json`](benchmarks/artifacts/qwen4_online_3000p_climb.json)
+- [`qwen4_batch_gear2_sweep.json`](benchmarks/artifacts/qwen4_batch_gear2_sweep.json)
+- [`multimodel_online_gear2_sweep.json`](benchmarks/artifacts/multimodel_online_gear2_sweep.json)
+- [`universal_4family_gear2_matrix.json`](benchmarks/artifacts/universal_4family_gear2_matrix.json)
+- [`lfm3_continuous_k3_sweep.json`](benchmarks/artifacts/lfm3_continuous_k3_sweep.json)
+- [`pi_rtx3060_lfm3_ar_12unique.json`](benchmarks/artifacts/pi_rtx3060_lfm3_ar_12unique.json) · [`pi_rtx3060_lfm3_unispec_12unique.json`](benchmarks/artifacts/pi_rtx3060_lfm3_unispec_12unique.json)
+- [`qwen4_35b_sglang_dflash2.json`](benchmarks/artifacts/qwen4_35b_sglang_dflash2.json)
+- [`enterprise_prod_gates.json`](benchmarks/artifacts/enterprise_prod_gates.json)
+
+</details>
+
+<details>
+<summary><b>Repository Layout</b></summary>
+
+- `crates/unispec-core/` — Native Rust + CUDA + Vulkan 1.1 + Metal core & C-ABI (`include/unispec.h`)
+- `python/unispec/runtime/` — Universal runtime, online trainer, and native CUDA bridge
+- `python/unispec/engines/` — Thin `<150`-line shims for `vLLM`, `SGLang`, `HuggingFace`
+- `examples/llama_cpp_unispec/` — C++ `llama.cpp` CUDA/Vulkan runner
+- `docker/` — Production `Dockerfile.vllm` and `Dockerfile.sglang`
+- `tests/` & `benchmarks/` — Hardening gates, multi-model harnesses, and chart generator
+
+</details>
+
+---
+
+## Acknowledgments
+
+Compute and multi-architecture GPU benchmarking powered by **[CloudRift](https://www.cloudrift.ai/)**.
+
+## License
+
+- **Code** ([`LICENSE`](LICENSE)): **Apache-2.0** — free to use, modify, and integrate into upstream engines (`vLLM`, `SGLang`, `llama.cpp`, `Strata`).
+- **`unispec-v1` Weights** ([`LICENSE-WEIGHTS`](LICENSE-WEIGHTS)):
+  - **Free, no permission needed** for personal/local AI, hobbyists, academics, open-source projects, and small teams (`<$1M` annual revenue and `<$1M` funding, non-hosted).
+  - **30-day non-production Enterprise Evaluation / PoC** permitted without a commercial license.
+  - **Commercial / Enterprise license required** for production use by organizations `>=$1M` revenue/funding or any hosted inference API / multi-tenant commercial service — contact `dev@darioa.nl` or [@imdariotoo](https://x.com/imdariotoo) on X.

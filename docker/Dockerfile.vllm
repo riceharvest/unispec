@@ -1,0 +1,28 @@
+# Production vLLM V1 + UniSpec image (zero-wrapper `vllm serve --speculative-config '{"method":"unispec"}'`)
+FROM vllm/vllm-openai:latest
+
+WORKDIR /opt/unispec
+COPY Cargo.toml Cargo.lock pyproject.toml README.md LICENSE LICENSE-WEIGHTS ./
+COPY python ./python
+COPY crates ./crates
+
+# Install Rust toolchain + maturin to build unispec_core, and compile native CUDA batch kernel if nvcc is present
+RUN curl -LsSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
+    && . "$HOME/.cargo/env" \
+    && pip install --no-cache-dir maturin \
+    && if command -v nvcc >/dev/null 2>&1; then \
+         nvcc -O3 -shared -Xcompiler -fPIC \
+           -gencode arch=compute_80,code=sm_80 \
+           -gencode arch=compute_86,code=sm_86 \
+           -gencode arch=compute_89,code=sm_89 \
+           -gencode arch=compute_90,code=sm_90 \
+           -gencode arch=compute_90,code=compute_90 \
+           crates/unispec-core/cuda/unispec_cuda_batch.cu \
+           -lcublas -lcudart -o python/unispec/runtime/libunispec_batch.so || true; \
+       fi \
+    && pip install --no-cache-dir --no-deps --no-build-isolation -e .
+
+ENV UNISPEC_AUTO_DOWNLOAD=1 \
+    UNISPEC_HF_REPO=darioooooo0o/unispec-v1
+
+ENTRYPOINT ["vllm", "serve"]

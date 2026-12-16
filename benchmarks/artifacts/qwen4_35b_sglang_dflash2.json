@@ -1,0 +1,167 @@
+{
+  "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
+  "dflash_model": "RadixArk/Qwen4-35B-A3B-Dflash2",
+  "max_tokens": 64,
+  "modes": {
+    "sglang_ar": {
+      "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
+      "mode": "sglang_ar",
+      "init_s": 751.2,
+      "gpu_mem_mb": 88671.0,
+      "server_info_keys": [
+        "_max_running_requests_explicitly_set",
+        "_radix_eviction_policy_explicitly_set",
+        "_speculative_draft_quantization_explicitly_set",
+        "_swa_full_tokens_ratio_explicitly_set",
+        "abort_on_priority_when_disabled",
+        "admin_api_key",
+        "allow_auto_truncate",
+        "allow_local_media_files",
+        "allowed_media_domains",
+        "api_key",
+        "asr_max_buffer_seconds",
+        "asr_max_concurrent_sessions",
+        "attention_backend",
+        "attn_cp_size",
+        "attn_dp_size",
+        "aux_hidden_state_capture",
+        "base_gpu_id",
+        "batch_notify_size",
+        "bf16_gemm_backend",
+        "boundary_reduction"
+      ],
+      "batches": {
+        "1": {
+          "B": 1,
+          "tok_s": 202.2,
+          "p50_tpot_ms": 4.95,
+          "p99_tpot_ms": 4.95,
+          "mean_tau": 1.0,
+          "tokens": 384,
+          "wall_s": 1.9,
+          "exact_match_rate": 1.0
+        },
+        "8": {
+          "B": 8,
+          "tok_s": 924.7,
+          "p50_tpot_ms": 8.65,
+          "p99_tpot_ms": 8.78,
+          "mean_tau": 1.0,
+          "tokens": 2048,
+          "wall_s": 2.21,
+          "exact_match_rate": 1.0
+        },
+        "16": {
+          "B": 16,
+          "tok_s": 1370.4,
+          "p50_tpot_ms": 10.42,
+          "p99_tpot_ms": 15.67,
+          "mean_tau": 1.0,
+          "tokens": 4096,
+          "wall_s": 2.99,
+          "exact_match_rate": 1.0
+        },
+        "32": {
+          "B": 32,
+          "tok_s": 2462.1,
+          "p50_tpot_ms": 12.98,
+          "p99_tpot_ms": 13.13,
+          "mean_tau": 1.0,
+          "tokens": 8192,
+          "wall_s": 3.33,
+          "exact_match_rate": 1.0
+        },
+        "64": {
+          "B": 64,
+          "tok_s": 3305.3,
+          "p50_tpot_ms": 18.75,
+          "p99_tpot_ms": 21.42,
+          "mean_tau": 1.0,
+          "tokens": 16384,
+          "wall_s": 4.96,
+          "exact_match_rate": 1.0
+        }
+      }
+    },
+    "sglang_dflash2": {
+      "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
+      "mode": "sglang_dflash2",
+      "init_s": 479.1,
+      "gpu_mem_mb": 90001.0,
+      "server_info_keys": [
+        "_max_running_requests_explicitly_set",
+        "_radix_eviction_policy_explicitly_set",
+        "_speculative_draft_quantization_explicitly_set",
+        "_swa_full_tokens_ratio_explicitly_set",
+        "abort_on_priority_when_disabled",
+        "admin_api_key",
+        "allow_auto_truncate",
+        "allow_local_media_files",
+        "allowed_media_domains",
+        "api_key",
+        "asr_max_buffer_seconds",
+        "asr_max_concurrent_sessions",
+        "attention_backend",
+        "attn_cp_size",
+        "attn_dp_size",
+        "aux_hidden_state_capture",
+        "base_gpu_id",
+        "batch_notify_size",
+        "bf16_gemm_backend",
+        "boundary_reduction"
+      ],
+      "batches": {
+        "1": {
+          "B": 1,
+          "tok_s": 365.4,
+          "p50_tpot_ms": 2.15,
+          "p99_tpot_ms": 4.64,
+          "mean_tau": 3.728,
+          "tokens": 384,
+          "wall_s": 1.05,
+          "exact_match_rate": 0.3333
+        },
+        "8": {
+          "B": 8,
+          "tok_s": 1076.1,
+          "p50_tpot_ms": 5.33,
+          "p99_tpot_ms": 15.86,
+          "mean_tau": 3.779,
+          "tokens": 2048,
+          "wall_s": 1.9,
+          "exact_match_rate": 0.375
+        },
+        "16": {
+          "B": 16,
+          "tok_s": 1284.8,
+          "p50_tpot_ms": 7.76,
+          "p99_tpot_ms": 21.61,
+          "mean_tau": 3.504,
+          "tokens": 4096,
+          "wall_s": 3.19,
+          "exact_match_rate": 0.375
+        },
+        "32": {
+          "B": 32,
+          "tok_s": 1963.1,
+          "p50_tpot_ms": 10.88,
+          "p99_tpot_ms": 31.04,
+          "mean_tau": 3.83,
+          "tokens": 8192,
+          "wall_s": 4.17,
+          "exact_match_rate": 0.4219
+        },
+        "64": {
+          "B": 64,
+          "tok_s": 2360.0,
+          "p50_tpot_ms": 22.85,
+          "p99_tpot_ms": 45.79,
+          "mean_tau": 3.623,
+          "tokens": 16384,
+          "wall_s": 6.94,
+          "exact_match_rate": 0.3984
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,339 @@
+{
+  "label": "rtx3060_lfm3_unispec_12unique",
+  "model": "LiquidAI/LFM3-1.7B",
+  "base_url": "http://127.0.0.1:8123/v1",
+  "thinking": "off",
+  "summary": {
+    "turns": 12,
+    "tasks_passed": 12,
+    "total_prompt_tokens": 39642,
+    "total_completion_tokens": 1063,
+    "agg_decode_tps": 108.39,
+    "mean_ttft_ms": 582.07,
+    "p50_ttft_ms": 521.41,
+    "p95_ttft_ms": 812.21,
+    "mean_tpot_ms": 9.23,
+    "p95_tpot_ms": 12.7,
+    "total_wall_s": 22.33
+  },
+  "context_buckets": {
+    "<4K": {
+      "turns": 12,
+      "decode_tps": 108.39,
+      "mean_ttft_ms": 582.1
+    }
+  },
+  "self_learning_progression": {
+    "first_half_turns": 6,
+    "first_half_decode_tps": 104.75,
+    "second_half_turns": 6,
+    "second_half_decode_tps": 111.24
+  },
+  "turn_type_breakdown": {
+    "tool_call_turns": 0,
+    "tool_call_decode_tps": 0.0,
+    "text_only_turns": 12,
+    "text_only_decode_tps": 108.39
+  },
+  "vllm_spec_delta": {
+    "drafts": 503,
+    "draft_tokens": 1509,
+    "accepted_tokens": 563,
+    "mean_tau": 2.1193,
+    "acceptance_rate": 0.3731,
+    "alpha_by_pos": {}
+  },
+  "unispec_plugin_stats": {},
+  "tasks": [
+    {
+      "id": "01_inspect_pyproject",
+      "returncode": 0,
+      "wall_s": 2.01,
+      "turns": 1,
+      "decode_tps": 67.25,
+      "mean_tau": 1.136,
+      "stderr_tail": ""
+    },
+    {
+      "id": "02_inspect_dockerfiles",
+      "returncode": 0,
+      "wall_s": 2.46,
+      "turns": 1,
+      "decode_tps": 101.19,
+      "mean_tau": 2.109,
+      "stderr_tail": ""
+    },
+    {
+      "id": "03_inspect_vocab_bytes",
+      "returncode": 0,
+      "wall_s": 1.46,
+      "turns": 1,
+      "decode_tps": 145.64,
+      "mean_tau": 2.433,
+      "stderr_tail": ""
+    },
+    {
+      "id": "04_inspect_license_split",
+      "returncode": 0,
+      "wall_s": 2.13,
+      "turns": 1,
+      "decode_tps": 78.75,
+      "mean_tau": 1.741,
+      "stderr_tail": ""
+    },
+    {
+      "id": "05_inspect_rust_ffi",
+      "returncode": 0,
+      "wall_s": 1.46,
+      "turns": 1,
+      "decode_tps": 145.25,
+      "mean_tau": 2.355,
+      "stderr_tail": ""
+    },
+    {
+      "id": "06_inspect_sglang_shim",
+      "returncode": 0,
+      "wall_s": 1.38,
+      "turns": 1,
+      "decode_tps": 156.85,
+      "mean_tau": 2.393,
+      "stderr_tail": ""
+    },
+    {
+      "id": "07_inspect_llama_cpp_example",
+      "returncode": 0,
+      "wall_s": 2.87,
+      "turns": 1,
+      "decode_tps": 87.53,
+      "mean_tau": 2.089,
+      "stderr_tail": ""
+    },
+    {
+      "id": "08_inspect_slot_table",
+      "returncode": 0,
+      "wall_s": 1.38,
+      "turns": 1,
+      "decode_tps": 175.95,
+      "mean_tau": 2.679,
+      "stderr_tail": ""
+    },
+    {
+      "id": "09_inspect_online_trainer",
+      "returncode": 0,
+      "wall_s": 2.13,
+      "turns": 1,
+      "decode_tps": 103.96,
+      "mean_tau": 2.222,
+      "stderr_tail": ""
+    },
+    {
+      "id": "10_inspect_prod_gates",
+      "returncode": 0,
+      "wall_s": 1.4,
+      "turns": 1,
+      "decode_tps": 167.46,
+      "mean_tau": 2.621,
+      "stderr_tail": ""
+    },
+    {
+      "id": "11_inspect_hidden_gates",
+      "returncode": 0,
+      "wall_s": 1.71,
+      "turns": 1,
+      "decode_tps": 109.61,
+      "mean_tau": 2.154,
+      "stderr_tail": ""
+    },
+    {
+      "id": "12_inspect_cargo_workspace",
+      "returncode": 0,
+      "wall_s": 1.77,
+      "turns": 1,
+      "decode_tps": 114.48,
+      "mean_tau": 2.244,
+      "stderr_tail": ""
+    }
+  ],
+  "turns": [
+    {
+      "turn_idx": 0,
+      "prompt_tokens": 3300,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 51,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 812.21,
+      "prefill_tps": 4063.0,
+      "decode_s": 0.7435,
+      "total_s": 1.5557,
+      "decode_tps": 67.25,
+      "tpot_ms": 14.87,
+      "task_id": "01_inspect_pyproject"
+    },
+    {
+      "turn_idx": 1,
+      "prompt_tokens": 3301,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 98,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 1045.36,
+      "prefill_tps": 3157.8,
+      "decode_s": 0.9586,
+      "total_s": 2.004,
+      "decode_tps": 101.19,
+      "tpot_ms": 9.88,
+      "task_id": "02_inspect_dockerfiles"
+    },
+    {
+      "turn_idx": 2,
+      "prompt_tokens": 3297,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 72,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 530.63,
+      "prefill_tps": 6213.4,
+      "decode_s": 0.4875,
+      "total_s": 1.0182,
+      "decode_tps": 145.63,
+      "tpot_ms": 6.87,
+      "task_id": "03_inspect_vocab_bytes"
+    },
+    {
+      "turn_idx": 3,
+      "prompt_tokens": 3297,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 92,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 532.81,
+      "prefill_tps": 6187.9,
+      "decode_s": 1.1556,
+      "total_s": 1.6884,
+      "decode_tps": 78.75,
+      "tpot_ms": 12.7,
+      "task_id": "04_inspect_license_split"
+    },
+    {
+      "turn_idx": 4,
+      "prompt_tokens": 3299,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 72,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 536.52,
+      "prefill_tps": 6148.9,
+      "decode_s": 0.4888,
+      "total_s": 1.0253,
+      "decode_tps": 145.25,
+      "tpot_ms": 6.88,
+      "task_id": "05_inspect_rust_ffi"
+    },
+    {
+      "turn_idx": 5,
+      "prompt_tokens": 3314,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 66,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 480.95,
+      "prefill_tps": 6890.6,
+      "decode_s": 0.4144,
+      "total_s": 0.8954,
+      "decode_tps": 156.84,
+      "tpot_ms": 6.38,
+      "task_id": "06_inspect_sglang_shim"
+    },
+    {
+      "turn_idx": 6,
+      "prompt_tokens": 3305,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 166,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 515.89,
+      "prefill_tps": 6406.4,
+      "decode_s": 1.885,
+      "total_s": 2.4008,
+      "decode_tps": 87.54,
+      "tpot_ms": 11.42,
+      "task_id": "07_inspect_llama_cpp_example"
+    },
+    {
+      "turn_idx": 7,
+      "prompt_tokens": 3302,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 74,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 521.41,
+      "prefill_tps": 6332.9,
+      "decode_s": 0.4149,
+      "total_s": 0.9363,
+      "decode_tps": 175.95,
+      "tpot_ms": 5.68,
+      "task_id": "08_inspect_slot_table"
+    },
+    {
+      "turn_idx": 8,
+      "prompt_tokens": 3310,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 121,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 512.58,
+      "prefill_tps": 6457.5,
+      "decode_s": 1.1543,
+      "total_s": 1.6669,
+      "decode_tps": 103.96,
+      "tpot_ms": 9.62,
+      "task_id": "09_inspect_online_trainer"
+    },
+    {
+      "turn_idx": 9,
+      "prompt_tokens": 3298,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 75,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 506.64,
+      "prefill_tps": 6509.5,
+      "decode_s": 0.4419,
+      "total_s": 0.9485,
+      "decode_tps": 167.46,
+      "tpot_ms": 5.97,
+      "task_id": "10_inspect_prod_gates"
+    },
+    {
+      "turn_idx": 10,
+      "prompt_tokens": 3309,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 83,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 475.91,
+      "prefill_tps": 6953.0,
+      "decode_s": 0.7481,
+      "total_s": 1.224,
+      "decode_tps": 109.61,
+      "tpot_ms": 9.12,
+      "task_id": "11_inspect_hidden_gates"
+    },
+    {
+      "turn_idx": 11,
+      "prompt_tokens": 3310,
+      "ctx_bucket": "<4K",
+      "completion_tokens": 93,
+      "has_tool_call": false,
+      "finish_reason": "stop",
+      "ttft_ms": 513.9,
+      "prefill_tps": 6440.9,
+      "decode_s": 0.8036,
+      "total_s": 1.3175,
+      "decode_tps": 114.49,
+      "tpot_ms": 8.73,
+      "task_id": "12_inspect_cargo_workspace"
+    }
+  ]
+}

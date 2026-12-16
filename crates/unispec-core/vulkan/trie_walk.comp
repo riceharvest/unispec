@@ -1,0 +1,160 @@
+#version 450
+
+// Single-thread VocabByteTrie init (mode 0), step (mode 1), and finalize (mode 2).
+// Pure GLSL 450 (zero int64 extensions): 64-bit Knuth hash computed via uvec2 + umulExtended.
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer LogitsBuf { float logits[]; };
+layout(std430, binding = 1) readonly buffer TrieTokBuf { int trie_tok[]; };
+layout(std430, binding = 2) readonly buffer ChildBitsBuf { uint trie_child_bits[]; }; // 8 u32s per node
+layout(std430, binding = 3) readonly buffer EdgeKeysBuf { uvec2 edge_keys[]; };      // (lo, hi)
+layout(std430, binding = 4) readonly buffer EdgeValsBuf { int edge_vals[]; };
+// state_i layout: [0]=cur_node, [1]=cur_b_in, [2]=deepest_tok, [3]=done_flag, [4]=out_tok, [5]=byte_steps,
+//                 [6]=t1_len, [7..11]=t1_buf[0..4], [12..16]=out_drafts[0..4]
+layout(std430, binding = 5) buffer StateIBuf { int state_i[]; };
+// state_f layout: [0]=log_p_tok, [1..5]=out_logps[0..4]
+layout(std430, binding = 6) buffer StateFBuf { float state_f[]; };
+
+layout(push_constant) uniform PC {
+    uint mode;       // 0: init, 1: step, 2: finalize
+    uint step_idx;   // 0..4
+    uint hash_mask;  // hash_cap - 1 (fits in u32)
+    uint max_probe;
+    int primary_eos_id;
+} pc;
+
+// Exact 64-bit Knuth hash matching vocab_trie.rs: ((key * 2654435761ULL) >> 4) & hash_mask
+uint knuth_slot(uvec2 key, uint mask) {
+    const uint c_lo = 2654435761u;
+    uint p_hi, p_lo;
+    umulExtended(key.x, c_lo, p_hi, p_lo);
+    uint hi_part = p_hi + key.y * c_lo;
+    uint shifted = (p_lo >> 4) | (hi_part << 28);
+    return shifted & mask;
+}
+
+void main() {
+    if (pc.mode == 0u) {
+        state_i[0] = 0;    // cur_node
+        state_i[1] = 258;  // cur_b_in = BYTE_VOCAB
+        state_i[2] = -1;   // deepest_tok
+        state_i[3] = 0;    // done_flag
+        state_i[4] = 0;    // out_tok
+        state_i[5] = 0;    // byte_steps
+        state_f[0] = 0.0;  // log_p_tok
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        int t = state_i[4];
+        float lp = state_f[0];
+        if (state_i[3] == 0) {
+            int nt = trie_tok[state_i[0]];
+            t = (nt >= 0) ? nt : ((state_i[2] >= 0) ? state_i[2] : 0);
+        }
+        int steps = max(state_i[5], 1);
+        float norm_lp = lp / pow(float(steps), 0.7);
+        // Tier-1 override if step_idx < t1_len and t1_buf[step_idx] >= 0
+        int t1_len = state_i[6];
+        if (int(pc.step_idx) < t1_len) {
+            int t1_tok = state_i[7 + pc.step_idx];
+            if (t1_tok >= 0) {
+                t = t1_tok;
+                norm_lp = 0.0;
+            }
+        }
+        state_i[4] = t;
+        state_i[12 + pc.step_idx] = t;
+        state_f[1 + pc.step_idx] = norm_lp;
+        return;
+    }
+
+    // mode == 1: single trie walk step
+    if (state_i[3] != 0) return;
+    int node = state_i[0];
+    state_i[5] += 1;
+
+    float best_val = -1e30;
+    int best_idx = 256; // EOT_BYTE
+    uint base = uint(node) * 8u;
+    for (uint w = 0u; w < 8u; ++w) {
+        uint bits = trie_child_bits[base + w];
+        while (bits != 0u) {
+            int tz = findLSB(bits);
+            int b = int(w << 5) + tz;
+            float v = logits[b];
+            if (v > best_val) {
+                best_val = v;
+                best_idx = b;
+            }
+            bits &= (bits - 1u);
+        }
+    }
+    int node_tok = trie_tok[node];
+    if (node_tok >= 0) {
+        float ve = logits[256];
+        if (ve > best_val) {
+            best_val = ve;
+            best_idx = 256;
+        }
+    }
+    if (node == 0 && pc.primary_eos_id >= 0) {
+        float vs = logits[257];
+        if (vs > best_val) {
+            best_val = vs;
+            best_idx = 257;
+        }
+    }
+
+    float sum_exp = 0.0;
+    for (uint w = 0u; w < 8u; ++w) {
+        uint bits = trie_child_bits[base + w];
+        while (bits != 0u) {
+            int tz = findLSB(bits);
+            int b = int(w << 5) + tz;
+            sum_exp += exp(logits[b] - best_val);
+            bits &= (bits - 1u);
+        }
+    }
+    if (node_tok >= 0) sum_exp += exp(logits[256] - best_val);
+    if (node == 0 && pc.primary_eos_id >= 0) sum_exp += exp(logits[257] - best_val);
+    state_f[0] -= log(max(sum_exp, 1.0));
+
+    if (best_idx == 257 && node == 0 && pc.primary_eos_id >= 0) {
+        state_i[4] = pc.primary_eos_id;
+        state_i[3] = 1;
+        return;
+    }
+    if (best_idx == 256) {
+        int t = (node_tok >= 0) ? node_tok : ((state_i[2] >= 0) ? state_i[2] : 0);
+        state_i[4] = t;
+        state_i[3] = 1;
+        return;
+    }
+
+    // Open-addressed hash table lookup: key = (uint64(node) << 8) | uint64(best_idx)
+    uvec2 key = uvec2((uint(node) << 8) | uint(best_idx), uint(node) >> 24);
+    uint slot = knuth_slot(key, pc.hash_mask);
+    int nxt = -1;
+    for (uint p = 0u; p < pc.max_probe; ++p) {
+        uvec2 ek = edge_keys[slot];
+        if (ek.x == key.x && ek.y == key.y) {
+            nxt = edge_vals[slot];
+            break;
+        }
+        if (ek.x == 0xFFFFFFFFu && ek.y == 0xFFFFFFFFu) {
+            break;
+        }
+        slot = (slot + 1u) & pc.hash_mask;
+    }
+    if (nxt >= 0) {
+        state_i[0] = nxt;
+        int nt = trie_tok[nxt];
+        if (nt >= 0) state_i[2] = nt;
+        state_i[1] = best_idx;
+    } else {
+        int t = (node_tok >= 0) ? node_tok : ((state_i[2] >= 0) ? state_i[2] : 0);
+        state_i[4] = t;
+        state_i[3] = 1;
+    }
+}

@@ -1,0 +1,5135 @@
+"""Out-of-tree `vllm.general_plugins` registration for UniSpec (`AF-Header` + `unispec-core`).
+
+Registered via `[project.entry-points."vllm.general_plugins"]` in `pyproject.toml` so
+`vllm serve --speculative-config '{"method": "unispec", ...}'` discovers and loads UniSpec
+in every engine & worker process without patching a single line of upstream `vLLM` source:
+  1. Registers custom speculative method `"unispec"` via
+     `vllm.v1.worker.gpu.spec_decode.speculator_config.register_speculative_method(...)`.
+  2. Exposes `UniSpecSpeculatorConfig(SpeculatorConfig)` with `uses_target_hidden_states = True`,
+     `parallel_drafting = True`, `adaptive_verification_uses_draft_logits = False`, and
+     `supported_options = frozenset({"speculator_options", "enable_adaptive_verification",
+     "num_speculative_tokens_per_batch_size"})`.
+  3. Installs an idempotent post-hook on `GPUModelRunner.load_model` inside
+     `register_unispec_plugin()` that:
+       a) Binds live target GPU `model.get_input_embeddings().weight` directly in HBM
+          (`0 B` extra VRAM, `0` host sync, exact `Pi_emb` — never feeding output-space
+          quantized `W_up` into the input embedding channel).
+       b) Optionally wraps `runner.rejection_sampler.__call__` (when `shm_verify_path` is set)
+          to extract top-16 target logprobs directly from raw verify `logits` BEFORE
+          `RejectionSampler.parse_output` drops rejected positions — capturing BOTH
+          `accepted = 1` AND on-policy `accepted = 0` hard examples into `ShmVerifyRing`
+          while user traffic runs with `SamplingParams(logprobs=None)` (zero ZeroMQ IPC!).
+  4. Implements zero-sync vectorized `UniSpecVllmPluginSpeculator(BaseSpeculator)`:
+       - 100% pure-GPU `SlottedAnchorHistoryRing` update (zero `.item()` / `.tolist()` syncs).
+       - Native `torch.cuda.CUDAGraph` replay for fixed `B = 1` `AF-Header + S-LoRA + Viterbi`
+         (`~0.6-0.9 ms/step` instead of `~7 ms` eager launch overhead).
+       - Zero per-step disk flushes (`_flush_stats()` runs only on `on_requests_finished` / `atexit`).
+       - Strict `draft_logits = None` for exact lossless `T > 0` rejection sampling.
+"""
+
+from __future__ import annotations
+
+import atexit
+import json
+import logging
+import os
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any, ClassVar, Sequence
+
+import torch
+import torch.nn.functional as F
+
+from unispec.models.af_header import AFHeader, AFHeaderConfig, SlottedAnchorHistoryRing
+from unispec.models.anchor_frame import (
+    AnchorFrame,
+    MountedAnchorBridge,
+    fast_match_tokenizer_anchors,
+    solve_analytical_mount_bridge,
+)
+from unispec.models.byte_horizon import (
+    ByteHorizonConfig,
+    ByteHorizonHeader,
+    SlottedByteHorizonRing,
+    read_checkpoint_architecture,
+)
+from unispec.models.gpu_suffix import GpuTenantSuffixMatcher
+from unispec.roofline import RooflineKSelector
+from unispec.models.gpu_bpe import (
+    GpuBpeAutomaton,
+    UniversalGpuSegmenter,
+    get_decodable_text_token_mask,
+    map_prefix_cone_to_tokenizer,
+    project_hidden_whitened_direct,
+    project_hidden_whitened_ortho_direct,
+    solve_prefix_cone_mount_bridge,
+)
+from unispec.models.slora_pool import TenantSLoRAPool
+from unispec.proposer.cluster_runtime import BatchRooflineScheduler
+from unispec.proposer.mount_manager import compute_vllm_mount_key
+from unispec.proposer.profiler import HardwareCostTable
+from unispec.runtime_guards import (
+    configure_cgroup_thread_limits,
+    fetch_verified_hub_artifact,
+    resolve_safe_shm_path,
+)
+
+logger = logging.getLogger(__name__)
+
+_PLUGIN_REGISTERED: bool = False
+_RUNNER_HOOK_INSTALLED: bool = False
+UNISPEC_ARCHITECTURE_NAME: str = "UniSpecAFHeader"
+UNISPEC_METHOD_NAME: str = "unispec"
+
+
+def _load_embed_and_lm_weights_from_checkpoint(
+    model_path_or_id: str,
+    device: torch.device | str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Read raw `embed_tokens.weight` & `lm_head.weight` directly from safetensors on disk,
+    bypassing scaled-embedding modules (e.g. `Gemma3TextScaledWordEmbedding`)."""
+    from safetensors import safe_open
+
+    p = Path(model_path_or_id)
+    if not p.exists():
+        from huggingface_hub import snapshot_download
+
+        p = Path(snapshot_download(model_path_or_id, allow_patterns=["*.safetensors", "*.json"]))
+
+    embed_keys = (
+        "model.embed_tokens.weight",
+        "language_model.model.embed_tokens.weight",
+        "model.language_model.embed_tokens.weight",
+        "model.decoder.embed_tokens.weight",
+        "transformer.wte.weight",
+        "gpt_neox.embed_in.weight",
+    )
+    lm_keys = (
+        "lm_head.weight",
+        "language_model.lm_head.weight",
+    )
+
+    index_path = p / "model.safetensors.index.json"
+    weight_map: dict[str, str] = {}
+    if index_path.exists():
+        weight_map = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map", {})
+    else:
+        single = p / "model.safetensors"
+        if single.exists():
+            with safe_open(str(single), framework="pt", device="cpu") as f:
+                for k in f.keys():
+                    weight_map[k] = "model.safetensors"
+
+    def _pick(candidates: tuple[str, ...]) -> tuple[str | None, str | None]:
+        for k in candidates:
+            if k in weight_map:
+                return k, weight_map[k]
+        for k, fname in weight_map.items():
+            for cand in candidates:
+                if k.endswith(cand):
+                    return k, fname
+        return None, None
+
+    emb_k, emb_f = _pick(embed_keys)
+    lm_k, lm_f = _pick(lm_keys)
+    if emb_k is None or emb_f is None:
+        raise RuntimeError(f"Could not locate embed_tokens.weight in {p}")
+
+    with safe_open(str(p / emb_f), framework="pt", device="cpu") as f:
+        emb_w = f.get_tensor(emb_k).to(device=device, dtype=torch.bfloat16)
+
+    if lm_k is not None and lm_f is not None:
+        with safe_open(str(p / lm_f), framework="pt", device="cpu") as f:
+            lm_w = f.get_tensor(lm_k).to(device=device, dtype=torch.bfloat16)
+    else:
+        # Tied embeddings (e.g. Llama-3.2-3B, Gemma-3-4B, Qwen3.5-4B)
+        lm_w = emb_w
+    return emb_w, lm_w
+
+
+def _unwrap_language_model(target_model: Any) -> Any:
+    """Unwrap VLM `*ForConditionalGeneration` and MTP wrappers (`Gemma-3`, `Qwen3.5`, `Mistral-Small-3`,
+    `DeepSeek-V3/R1` MTP) so `.model.embed_tokens` and `.lm_head` resolve to the main language model."""
+    if target_model is None:
+        return None
+    cur = target_model
+    for _ in range(4):
+        advanced = False
+        for attr_chain in (
+            ("main_model",),
+            ("language_model",),
+            ("model", "language_model"),
+            ("llm",),
+        ):
+            nxt = cur
+            for a in attr_chain:
+                nxt = getattr(nxt, a, None)
+                if nxt is None:
+                    break
+            if nxt is not None and nxt is not cur:
+                cur = nxt
+                advanced = True
+                break
+        if not advanced:
+            break
+    return cur
+
+
+def _unwrap_base_layer(mod: Any) -> Any:
+    """Unwrap LoRA / adapter wrappers (`base_layer`) installed by `GPUModelRunner.load_model`."""
+    seen: set[int] = set()
+    cur = mod
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        base = getattr(cur, "base_layer", None)
+        if base is not None and base is not cur:
+            cur = base
+        else:
+            break
+    return cur
+
+
+def _extract_vllm_embed_leaf(target_model: Any) -> Any | None:
+    """Locate the unwrapped `VocabParallelEmbedding` / `nn.Embedding` leaf inside `target_model`,
+    bypassing VLM wrappers, LoRA `base_layer` wrappers, and outer scaled-embedding modules."""
+    if target_model is None:
+        return None
+    lm = _unwrap_language_model(target_model)
+    roots = [lm] if lm is target_model else [lm, target_model]
+    candidates: list[Any] = []
+    for root in roots:
+        if hasattr(root, "get_input_embeddings"):
+            try:
+                emb = root.get_input_embeddings()
+                if emb is not None:
+                    candidates.append(emb)
+            except Exception:
+                pass
+        for attr_chain in (
+            ("model", "embed_tokens"),
+            ("model", "decoder", "embed_tokens"),
+            ("transformer", "wte"),
+            ("gpt_neox", "embed_in"),
+            ("embed_tokens",),
+        ):
+            cur = root
+            for a in attr_chain:
+                cur = getattr(cur, a, None)
+                if cur is None:
+                    break
+            if cur is not None:
+                candidates.append(cur)
+
+    for cand in candidates:
+        leaf = _unwrap_base_layer(cand)
+        if leaf is not None:
+            return leaf
+    return None
+
+
+def _extract_vllm_lm_head_leaf(target_model: Any) -> Any | None:
+    """Locate the unwrapped main-model `ParallelLMHead` / `lm_head` leaf, skipping attached MTP
+    sub-heads (`mtp*`) and falling back to tied `embed_tokens`."""
+    if target_model is None:
+        return None
+    lm = _unwrap_language_model(target_model)
+    roots = [lm] if lm is target_model else [lm, target_model]
+    for root in roots:
+        for attr in ("lm_head", "embed_out", "output"):
+            mod = getattr(root, attr, None)
+            if mod is not None:
+                # Skip attached MTP wrapper modules exposing `.shared_head` / `.mtp_lm_head`
+                if "mtp" in type(mod).__name__.lower():
+                    inner = getattr(mod, "lm_head", None) or getattr(mod, "base_lm_head", None)
+                    if inner is not None:
+                        return _unwrap_base_layer(inner)
+                    continue
+                return _unwrap_base_layer(mod)
+    return _extract_vllm_embed_leaf(target_model)
+
+
+def inspect_speculative_state_rollback_safety(
+    vllm_config: Any,
+    target_model: Any,
+    runner: Any = None,
+    *,
+    num_speculative_tokens: int = 1,
+) -> tuple[bool, list[str]]:
+    """Generic `kv_cache_spec` + stateful-layer speculative rollback safety audit at mount time.
+
+    Inspects non-attention state groups (`MambaSpec.num_speculative_blocks`, `use_replayssm`) and
+    live model layers (`ShortConv`, `MambaMixer2`, `KimiDeltaAttention`/`KDA`, `GatedDeltaNet`).
+    Returns `(is_safe, unsafe_reasons)`: whenever any stateful layer lacks verified speculative
+    state rollback, UniSpec auto-clamps `K = 0` to guarantee 100% greedy parity!"""
+    unsafe_reasons: list[str] = []
+    cache_cfg = getattr(vllm_config, "cache_config", None) if vllm_config is not None else None
+    use_replayssm = bool(getattr(cache_cfg, "use_replayssm", False)) if cache_cfg is not None else False
+    prefix_caching = bool(getattr(cache_cfg, "enable_prefix_caching", False)) if cache_cfg is not None else False
+    mamba_cache_mode = str(getattr(cache_cfg, "mamba_cache_mode", "none")) if cache_cfg is not None else "none"
+
+    # 1. Inspect stateful non-attention layers inside `target_model`
+    layer_classes: set[str] = set()
+    if target_model is not None and hasattr(target_model, "modules"):
+        try:
+            for mod in target_model.modules():
+                cname = type(mod).__name__
+                low = cname.lower()
+                if any(tag in low for tag in ("shortconv", "mambamixer", "gateddeltanet", "kimidelt", "kda", "linearattn")):
+                    layer_classes.add(cname)
+        except Exception:
+            pass
+
+    has_shortconv = any("shortconv" in c.lower() for c in layer_classes)
+    has_kda = any(("kimidelt" in c.lower() or "kda" in c.lower()) for c in layer_classes)
+    has_mamba2 = any("mambamixer" in c.lower() for c in layer_classes)
+    has_gdn = any("gateddeltanet" in c.lower() for c in layer_classes)
+
+    # 2. Inspect `kv_cache_config` / `MambaSpec` groups when runner is available
+    kv_cfg = getattr(runner, "kv_cache_config", None) if runner is not None else None
+    if kv_cfg is not None:
+        groups = getattr(kv_cfg, "kv_cache_groups", None) or []
+        for grp in groups:
+            spec = getattr(grp, "kv_cache_spec", None)
+            if spec is None:
+                continue
+            if "mamba" in type(spec).__name__.lower():
+                n_spec_blk = int(getattr(spec, "num_speculative_blocks", 0) or 0)
+                if (not use_replayssm) and num_speculative_tokens > 0 and n_spec_blk < num_speculative_tokens:
+                    unsafe_reasons.append(
+                        f"MambaSpec.num_speculative_blocks={n_spec_blk} < K={num_speculative_tokens} (ReplaySSM=False)"
+                    )
+
+    # 3. Verify layer-level rollback support in upstream vLLM V1
+    model_cfg = getattr(vllm_config, "model_config", None) if vllm_config is not None else None
+    hf_cfg = getattr(model_cfg, "hf_config", None) if model_cfg is not None else None
+    arch_str = (
+        type(target_model).__name__.lower()
+        + " "
+        + " ".join(str(a).lower() for a in (getattr(hf_cfg, "architectures", None) or ()))
+    )
+    # Inkling-2 (vLLM 0.35.0+, Inkling2Loop/Inkling2) has verified ShortConv speculative rollback
+    # (confirmed bit-exact on cold/warm swe_code & prose with K=2 active drafting on A100).
+    if has_shortconv and not use_replayssm and "inkling2" not in arch_str:
+        unsafe_reasons.append("ShortConv lacks verified in-place rejection rollback in upstream vLLM V1")
+    if has_kda and not use_replayssm:
+        unsafe_reasons.append("KDA linear-attention lacks verified speculative rollback in upstream vLLM V1")
+    if has_mamba2 and not use_replayssm:
+        unsafe_reasons.append("Mamba2 lacks ReplaySSM speculative rollback (use_replayssm=False)")
+    if has_gdn and prefix_caching and mamba_cache_mode == "align" and not use_replayssm:
+        unsafe_reasons.append("GDN with mamba_cache_mode='align' + prefix_caching risks state misalignment")
+
+    return (len(unsafe_reasons) == 0), unsafe_reasons
+
+
+def _extract_raw_gpu_embed_weight(
+    target_model: Any,
+    *,
+    vocab_size: int,
+    hidden_size: int,
+) -> torch.Tensor | None:
+    """Return a zero-copy GPU view of raw unscaled `embed_tokens.weight[:vocab_size]` when
+    unquantized and unsharded (`TP == 1`). Returns `None` for packed/GGUF or `TP > 1` shards."""
+    leaf = _extract_vllm_embed_leaf(target_model)
+    if leaf is None:
+        return None
+    if int(getattr(leaf, "tp_size", 1)) > 1:
+        return None
+    w = getattr(leaf, "weight", None)
+    if (
+        isinstance(w, torch.Tensor)
+        and w.is_floating_point()
+        and w.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2)
+        and w.ndim == 2
+        and w.shape[1] == hidden_size
+        and w.shape[0] >= vocab_size
+    ):
+        return w[:vocab_size]
+    return None
+
+
+def _resolve_tp_process_group(tp_group: Any | None, tp_size: int) -> Any | None:
+    """Resolve a PyTorch `ProcessGroup` from a vLLM `GroupCoordinator` or default TP group."""
+    if tp_size <= 1:
+        return None
+    if tp_group is not None:
+        return getattr(tp_group, "device_group", tp_group)
+    try:
+        from vllm.distributed import get_tp_group  # type: ignore[import-not-found]
+
+        g = get_tp_group()
+        return getattr(g, "device_group", g)
+    except Exception:
+        return None
+
+
+def _get_lm_head_shard_meta(
+    lm_leaf: Any,
+) -> tuple[int, int, int, int, int, Any | None]:
+    """Read exact `ParallelLMHead` shard metadata (`n_org`, `vocab_offset`, `global_vocab_size`,
+    `tp_size`, `tp_rank`, `tp_group`) using `shard_indices.org_vocab_start_index` so unequal
+    TP partitions (when `V % (64 * TP) != 0`) always map to exact global token IDs."""
+    shard_indices = getattr(lm_leaf, "shard_indices", None)
+    if shard_indices is not None:
+        n_org = int(shard_indices.num_org_elements)
+        vocab_offset = int(shard_indices.org_vocab_start_index)
+        global_vocab_size = int(getattr(lm_leaf, "org_vocab_size", vocab_offset + n_org))
+        tp_size = int(getattr(lm_leaf, "tp_size", 1))
+        tp_rank = int(getattr(lm_leaf, "tp_rank", 0))
+        tp_group = getattr(lm_leaf, "parallel_group", None)
+    else:
+        w_ref = getattr(lm_leaf, "weight", None)
+        if isinstance(w_ref, torch.Tensor) and w_ref.ndim == 2:
+            n_org = int(w_ref.shape[0])
+        else:
+            n_org = int(getattr(lm_leaf, "org_vocab_size", getattr(lm_leaf, "out_features", 0)))
+        vocab_offset = 0
+        global_vocab_size = n_org
+        tp_size = int(getattr(lm_leaf, "tp_size", 1))
+        tp_rank = int(getattr(lm_leaf, "tp_rank", 0))
+        tp_group = getattr(lm_leaf, "parallel_group", None)
+    return n_org, vocab_offset, global_vocab_size, tp_size, tp_rank, tp_group
+
+
+@torch.inference_mode()
+def probe_vllm_lm_head_anchors_and_projector(
+    lm_head: Any,
+    *,
+    hidden_size: int,
+    target_token_ids: Sequence[int],
+    device: torch.device,
+    dtype: torch.dtype = torch.bfloat16,
+    chunk_size: int = 512,
+    force_probe: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None, Any | None, int, int, int, int, int, Any | None, bool]:
+    """Two-pass zero-`W_lm_local` probe for quantized/packed/GGUF `ParallelLMHead` layers.
+
+    Avoids materializing a multi-GB dense `[V_shard, d_T]` BF16 weight matrix (~2.15 GB on
+    9B-14B `248k-262k`-vocab models):
+      - **Fast path (unquantized float weight):** returns a zero-copy `w[:n_org]` view (`0 B`).
+      - **Two-pass probe (packed/AWQ/GPTQ/GGUF/FP8):**
+          1. Pass 1 (`chunk_size=512` rows of `I_d`): keeps ONLY `out[:, local_anchor_cols]`
+             (`<= 16,384` cols) and frees `out` every iteration (`~250 MB` transient peak).
+          2. Pass 2 closure (`w_up_projector(pi_out_unit)`): runs ONE single `512`-row call
+             `quant_method.apply(lm_head, pi_out_unit.T, bias=None)[:, :n_org].T` directly into
+             `QuantizedWUp`!
+
+    Returns `(lm_anchor_rows, lm_head_weight_or_none, w_up_projector_or_none, n_org, vocab_offset,
+    global_vocab_size, tp_size, tp_rank, tp_pg, used_probe)`.
+    """
+    lm_leaf = _unwrap_base_layer(lm_head)
+    n_org, vocab_offset, global_vocab_size, tp_size, tp_rank, raw_tp_group = _get_lm_head_shard_meta(lm_leaf)
+    tp_pg = _resolve_tp_process_group(raw_tp_group, tp_size)
+
+    t_ids_gpu = torch.as_tensor(target_token_ids, dtype=torch.long, device=device)
+    local_ids = t_ids_gpu - vocab_offset
+    owned = (local_ids >= 0) & (local_ids < n_org)
+    local_anchor_cols = local_ids[owned]
+    has_owned = bool(owned.any())
+
+    w = getattr(lm_leaf, "weight", None)
+    is_plain_float = (
+        isinstance(w, torch.Tensor)
+        and w.is_floating_point()
+        and w.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2)
+        and w.ndim == 2
+        and w.shape[1] == hidden_size
+        and w.shape[0] >= n_org
+    )
+    if is_plain_float and not force_probe:
+        w_view = w[:n_org]
+        if tp_size <= 1:
+            lm_anchor_rows = w_view[t_ids_gpu].to(device=device, dtype=dtype)
+        else:
+            lm_anchor_rows = torch.zeros((t_ids_gpu.shape[0], hidden_size), dtype=dtype, device=device)
+            if has_owned:
+                lm_anchor_rows[owned] = w_view[local_anchor_cols].to(device=device, dtype=dtype)
+            lm_anchor_rows = _tp_all_reduce_tensor(lm_anchor_rows, raw_tp_group)
+        return (
+            lm_anchor_rows,
+            w_view,
+            None,
+            n_org,
+            vocab_offset,
+            global_vocab_size,
+            tp_size,
+            tp_rank,
+            tp_pg,
+            False,
+        )
+
+    qm = getattr(lm_leaf, "quant_method", None)
+    if qm is None or not hasattr(qm, "apply"):
+        raise RuntimeError(
+            f"Cannot probe quantized lm_head {type(lm_leaf).__name__}: missing quant_method.apply()"
+        )
+
+    # Pass 1: extract ONLY `<= 16,384` matched anchor columns (`~250 MB` transient peak; ZERO dense W_lm_local!)
+    lm_anchor_rows = torch.zeros((t_ids_gpu.shape[0], hidden_size), dtype=dtype, device=device)
+    eye_blk = torch.eye(min(chunk_size, hidden_size), dtype=dtype, device=device)
+    for c0 in range(0, hidden_size, chunk_size):
+        c1 = min(hidden_size, c0 + chunk_size)
+        cw = c1 - c0
+        I_chunk = torch.zeros((cw, hidden_size), dtype=dtype, device=device)
+        I_chunk[:, c0:c1] = eye_blk[:cw, :cw]
+        out = qm.apply(lm_leaf, I_chunk, bias=None)
+        if has_owned:
+            lm_anchor_rows[owned, c0:c1] = out[:, local_anchor_cols].to(dtype=dtype, device=device).T
+        del out, I_chunk
+    if tp_size > 1:
+        lm_anchor_rows = _tp_all_reduce_tensor(lm_anchor_rows, raw_tp_group)
+
+    # Pass 2 closure: ONE single 512-row `quant_method.apply(lm_leaf, Pi_out_unit.T)` -> `[n_org, 512]`
+    def _w_up_projector(pi_out_unit: torch.Tensor) -> torch.Tensor:
+        out = qm.apply(lm_leaf, pi_out_unit.T.to(dtype=dtype, device=device).contiguous(), bias=None)
+        return out[:, :n_org].to(dtype=pi_out_unit.dtype, device=device).T.contiguous()
+
+    return (
+        lm_anchor_rows,
+        None,
+        _w_up_projector,
+        n_org,
+        vocab_offset,
+        global_vocab_size,
+        tp_size,
+        tp_rank,
+        tp_pg,
+        True,
+    )
+
+
+@torch.inference_mode()
+def probe_vllm_lm_head_weight(
+    lm_head: Any,
+    *,
+    hidden_size: int,
+    device: torch.device,
+    dtype: torch.dtype = torch.bfloat16,
+    chunk_size: int = 512,
+    force_probe: bool = False,
+) -> tuple[torch.Tensor, int, int, int, int, Any | None, bool]:
+    """Convenience full-matrix probe (for diagnostics/unit tests); production mounting uses
+    `probe_vllm_lm_head_anchors_and_projector()` to avoid materializing dense `[V_shard, d_T]`."""
+    lm_leaf = _unwrap_base_layer(lm_head)
+    n_org, vocab_offset, global_vocab_size, tp_size, tp_rank, tp_group = _get_lm_head_shard_meta(lm_leaf)
+
+    w = getattr(lm_leaf, "weight", None)
+    is_plain_float = (
+        isinstance(w, torch.Tensor)
+        and w.is_floating_point()
+        and w.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2)
+        and w.ndim == 2
+        and w.shape[1] == hidden_size
+        and w.shape[0] >= n_org
+    )
+    if is_plain_float and not force_probe:
+        return w[:n_org], vocab_offset, global_vocab_size, tp_size, tp_rank, tp_group, False
+
+    qm = getattr(lm_leaf, "quant_method", None)
+    if qm is None or not hasattr(qm, "apply"):
+        raise RuntimeError(
+            f"Cannot probe quantized lm_head {type(lm_leaf).__name__}: missing quant_method.apply()"
+        )
+
+    W_local = torch.empty((n_org, hidden_size), dtype=dtype, device=device)
+    eye_blk = torch.eye(min(chunk_size, hidden_size), dtype=dtype, device=device)
+    for c0 in range(0, hidden_size, chunk_size):
+        c1 = min(hidden_size, c0 + chunk_size)
+        cw = c1 - c0
+        I_chunk = torch.zeros((cw, hidden_size), dtype=dtype, device=device)
+        I_chunk[:, c0:c1] = eye_blk[:cw, :cw]
+        out = qm.apply(lm_leaf, I_chunk, bias=None)
+        W_local[:, c0:c1] = out[:, :n_org].to(dtype=dtype, device=device).T
+    return W_local, vocab_offset, global_vocab_size, tp_size, tp_rank, tp_group, True
+
+
+def _tp_all_reduce_tensor(tensor: torch.Tensor, tp_group: Any | None = None) -> torch.Tensor:
+    """Reduce a tensor across TP ranks via vLLM's parallel group or `torch.distributed`."""
+    if tp_group is not None and hasattr(tp_group, "all_reduce"):
+        return tp_group.all_reduce(tensor)
+    try:
+        from vllm.distributed import tensor_model_parallel_all_reduce  # type: ignore[import-not-found]
+
+        return tensor_model_parallel_all_reduce(tensor)
+    except Exception:
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.all_reduce(tensor, op=torch.distributed.ReduceOp.SUM)
+        return tensor
+
+
+@torch.inference_mode()
+def extract_verify_logits_to_shm(
+    shm_ring: Any,
+    logits: torch.Tensor,         # [sum(1 + K_b), V] raw pre-parse_output verify logits
+    sampler_output: Any,          # SamplerOutput(sampled_token_ids, num_sampled, num_rejected)
+    input_batch: Any,             # InputBatch(num_reqs, idx_mapping_np, cu_num_logits_np, ...)
+    *,
+    session_hash: int = 0,
+    retention_policy: int = 0,
+    step_counter: int = 0,
+) -> tuple[int, int]:
+    """Worker-side pre-`parse_output` `ShmVerifyLogger` hook.
+
+    Extracts top-16 target token IDs & logprobs directly from raw verify `logits` on GPU
+    BEFORE `RejectionSampler.parse_output` discards rejected draft positions, pushing BOTH:
+      - `accepted = 1`: verified accepted draft tokens & bonus tokens
+      - `accepted = 0`: on-policy rejected draft positions (`j == num_sampled[b] - 1` when
+        `num_rejected[b] > 0`) carrying the exact target distribution `p_T(. | accepted prefix)`
+        for 3x OSD hard-example mining — while user traffic uses `SamplingParams(logprobs=None)`!
+
+    Returns `(n_accepted_written, n_rejected_written)`.
+    """
+    num_reqs = int(getattr(input_batch, "num_reqs", 0))
+    if num_reqs <= 0 or logits is None or logits.numel() == 0:
+        return 0, 0
+
+    sampled_ids = getattr(sampler_output, "sampled_token_ids", None)
+    num_sampled = getattr(sampler_output, "num_sampled", None)
+    num_rejected = getattr(sampler_output, "num_rejected", None)
+    if sampled_ids is None or num_sampled is None or num_rejected is None:
+        return 0, 0
+
+    cu_np = getattr(input_batch, "cu_num_logits_np", None)
+    if cu_np is None:
+        cu_t = getattr(input_batch, "cu_num_logits", None)
+        if cu_t is None:
+            return 0, 0
+        cu_list = cu_t[: num_reqs + 1].detach().cpu().tolist()
+    else:
+        cu_list = [int(x) for x in cu_np[: num_reqs + 1]]
+
+    idx_np = getattr(input_batch, "idx_mapping_np", None)
+    if idx_np is not None:
+        req_ids = [int(x) for x in idx_np[:num_reqs]]
+    else:
+        req_ids = list(range(num_reqs))
+
+    ns_list = num_sampled[:num_reqs].detach().cpu().tolist()
+    nr_list = num_rejected[:num_reqs].detach().cpu().tolist()
+    samp_cpu = sampled_ids[:num_reqs].detach().cpu().tolist()
+
+    # Collect ONLY causally valid draft slots `0 .. min(m, K - 1)` where `m` is the number of
+    # accepted drafts on this step (`m` accepted records + at most 1 causally valid rejected record
+    # at index `m`; trailing off-branch slots `m + 1 .. K - 1` are strictly discarded!).
+    sel_rows: list[int] = []
+    meta: list[tuple[int, int, int, int, int]] = []  # (seq_id, tok_id, pos, accepted_flag, slot)
+    total_rows = int(logits.shape[0])
+    for b in range(num_reqs):
+        lo = int(cu_list[b])
+        hi = min(int(cu_list[b + 1]), total_rows)
+        n_rows = hi - lo
+        k_drafts = n_rows - 1  # n_rows == 1 + K_drafts
+        if k_drafts <= 0:
+            continue
+        ns = max(0, min(int(ns_list[b]), n_rows))
+        if ns <= 0:
+            continue
+        nr = max(0, min(int(nr_list[b]), k_drafts))
+        # Exact count of accepted draft tokens m in {0 .. k_drafts}
+        m = max(0, min(k_drafts - nr, ns - 1))
+        # Emit ONLY slots 0 .. min(m, k_drafts - 1):
+        #   j in 0 .. m - 1          -> accepted draft (acc_flag = 1)
+        #   j == m (if m < k_drafts) -> first causally valid rejected draft (acc_flag = 0)
+        #   j > m                    -> off-branch shadow slots, strictly discarded!
+        n_emit = min(m + 1, k_drafts)
+        row_toks = samp_cpu[b] if isinstance(samp_cpu[b], list) else [int(samp_cpu[b])]
+        seq_id = int(req_ids[b]) + 1
+        for j in range(n_emit):
+            acc_flag = 1 if j < m else 0
+            tok_id = int(row_toks[j]) if j < len(row_toks) else 0
+            sel_rows.append(lo + j)
+            meta.append((seq_id, tok_id, int(step_counter) * 8 + j, acc_flag, j))
+
+    if not sel_rows:
+        return 0, 0
+
+    k_top = min(16, int(logits.shape[-1]))
+    row_idx = torch.tensor(sel_rows, dtype=torch.long, device=logits.device)
+    lps = F.log_softmax(logits[row_idx].float(), dim=-1)
+    top_vals, top_ids = torch.topk(lps, k=k_top, dim=-1)
+    top_ids_cpu = top_ids.cpu().tolist()
+    top_lps_cpu = top_vals.cpu().tolist()
+
+    n_acc = 0
+    n_rej = 0
+    for (seq_id, tok_id, pos, acc_flag, slot), tids, tlps in zip(meta, top_ids_cpu, top_lps_cpu):
+        while len(tids) < 16:
+            tids.append(tids[-1] if tids else 0)
+            tlps.append(-20.0)
+        ok = shm_ring.push(
+            seq_id,
+            max(0, int(tok_id)),
+            pos,
+            acc_flag,
+            slot,
+            0,
+            tids,
+            tlps,
+            int(session_hash),
+            int(retention_policy),
+        )
+        if ok:
+            if acc_flag:
+                n_acc += 1
+            else:
+                n_rej += 1
+    return n_acc, n_rej
+
+
+def log_vllm_outputs_to_shm(
+    shm_ring: Any,
+    vllm_outputs: Sequence[Any],
+    *,
+    session_hash: int = 0,
+    retention_policy: int = 0,
+) -> int:
+    """Fallback client-side logger extracting top-16 logprobs from `RequestOutput` objects
+    (for accepted tokens only; prefer the worker-side `extract_verify_logits_to_shm` hook
+    which captures BOTH accepted & rejected draft positions with `SamplingParams(logprobs=None)`)."""
+    written = 0
+    for req_idx, req_out in enumerate(vllm_outputs):
+        if not getattr(req_out, "outputs", None):
+            continue
+        comp = req_out.outputs[0]
+        tok_ids = list(getattr(comp, "token_ids", []))
+        lp_steps = getattr(comp, "logprobs", None)
+        if not lp_steps:
+            continue
+        for pos, (tok_id, lp_map) in enumerate(zip(tok_ids, lp_steps)):
+            if not lp_map:
+                continue
+            ranked = sorted(
+                ((int(tid), float(getattr(val, "logprob", val))) for tid, val in lp_map.items()),
+                key=lambda kv: kv[1],
+                reverse=True,
+            )[:16]
+            if not ranked:
+                continue
+            top_ids = [kv[0] for kv in ranked]
+            top_lps = [kv[1] for kv in ranked]
+            while len(top_ids) < 16:
+                top_ids.append(top_ids[-1])
+                top_lps.append(-20.0)
+            ok = shm_ring.push(
+                req_idx + 1,
+                int(tok_id),
+                pos,
+                1,
+                0,
+                0,
+                top_ids,
+                top_lps,
+                int(session_hash),
+                int(retention_policy),
+            )
+            if ok:
+                written += 1
+    return written
+
+
+def _make_speculator_config_subclass() -> type:
+    """Create a `SpeculatorConfig`-compatible subclass when running inside live vLLM."""
+    try:
+        from vllm.v1.worker.gpu.spec_decode.speculator_config import (  # type: ignore[import-not-found]
+            SpeculatorConfig,
+        )
+    except Exception:
+        SpeculatorConfig = object  # type: ignore[assignment]
+
+    class _UniSpecSpeculatorConfig(SpeculatorConfig):  # type: ignore[misc,valid-type]
+        """Upstream vLLM V1 `SpeculatorConfig` for `--speculative-config '{"method": "unispec"}'`. """
+
+        base_method: ClassVar[str | None] = "ngram_gpu"
+        speculator_class: ClassVar[str | None] = "unispec.vllm_plugin.UniSpecVllmPluginSpeculator"
+        uses_target_hidden_states: ClassVar[bool] = True
+        parallel_drafting: ClassVar[bool] = True
+        prefer_dense_token_history: ClassVar[bool] = True
+        adaptive_verification_uses_draft_logits: ClassVar[bool] = False
+        supported_options: ClassVar[frozenset[str]] = frozenset(
+            {
+                "speculator_options",
+                "enable_adaptive_verification",
+                "num_speculative_tokens_per_batch_size",
+            }
+        )
+
+        @classmethod
+        def configure(cls, spec: Any) -> None:
+            if hasattr(super(), "configure"):
+                super().configure(spec)
+            opts = dict(getattr(spec, "speculator_options", None) or {})
+            oc_enabled = bool(
+                opts.get("enable_online_causal_head", os.environ.get("UNISPEC_ONLINE_CAUSAL_HEAD", "0") == "1")
+            )
+            env_v2 = os.environ.get("UNISPEC_RUNTIME_V2", "").strip().lower()
+            v2_default = False if env_v2 in ("0", "false", "no") else True
+            v2_enabled = bool(opts.get("runtime_v2", v2_default))
+            if v2_enabled and bool(opts.get("auto_ridge_stepdown", True)):
+                cur_k_v2 = int(getattr(spec, "num_speculative_tokens", None) or 3)
+                ridge_tok = int(opts.get("ridge_token_budget", 256))
+                if getattr(spec, "disable_by_batch_size", None) is None and cur_k_v2 > 0:
+                    # vLLM checks `num_reqs > disable_by_batch_size`, so subtract 1 to trigger at B*(1+K) >= ridge_tok
+                    ridge_b = max(32, ridge_tok // (1 + cur_k_v2) - 1)
+                    spec.disable_by_batch_size = ridge_b
+                    logger.info(
+                        "UniSpec runtime_v2 auto_ridge_stepdown: disable_by_batch_size=%d (K=%d, ridge=%d toks)",
+                        ridge_b,
+                        cur_k_v2,
+                        ridge_tok,
+                    )
+            default_auto_k = "0" if (oc_enabled or v2_enabled) else "1"
+            auto_k_env = os.environ.get("UNISPEC_AUTO_STATIC_K_MAX", default_auto_k) != "0"
+            if not bool(opts.get("auto_static_k_max", auto_k_env)):
+                return
+            if getattr(spec, "num_speculative_tokens_per_batch_size", None) is not None:
+                return
+            try:
+                cur_k = int(getattr(spec, "num_speculative_tokens", None) or 4)
+                t_cfg = getattr(spec, "target_model_config", None)
+                hf_txt = getattr(t_cfg, "hf_text_config", None) if t_cfg is not None else None
+                quant = getattr(t_cfg, "quantization", None) if t_cfg is not None else None
+                rf = RooflineKSelector.from_hf_config(hf_txt, quantization=quant)
+                rec_k = int(rf.recommend_static_k_max(default_k_max=cur_k))
+                if rec_k != cur_k:
+                    spec.num_speculative_tokens = rec_k
+                    logger.info(
+                        "UniSpec RooflineKSelector selected static num_speculative_tokens=%d "
+                        "(down from %d; MoE=%d, GDN=%.2f, INT4=%s) preserving FULL_AND_PIECEWISE CUDA graphs",
+                        rec_k,
+                        cur_k,
+                        rf.num_experts,
+                        rf.gdn_layer_fraction,
+                        rf.is_quantized_int4,
+                    )
+            except Exception as exc:
+                logger.debug("UniSpec static K_max recommendation skipped: %s", exc)
+
+    _UniSpecSpeculatorConfig.__name__ = "UniSpecSpeculatorConfig"
+    _UniSpecSpeculatorConfig.__qualname__ = "UniSpecSpeculatorConfig"
+    return _UniSpecSpeculatorConfig
+
+
+class _AFHeaderGraphBucket:
+    """Single-capture `torch.cuda.CUDAGraph` runner for a fixed batch bucket `B_cap in {1, 2, 4}`.
+
+    Captures `embed_proj(bonus_ids)` + `AFHeader.forward(...)` (Conv-SwiGLU + S-LoRA +
+    Triton `QuantizedWUp` + `topk(16)` + Viterbi + `ConfidenceHead`) into ONE replayable
+    CUDA graph (`~0.6-1.1 ms` GPU wall time, `< 0.02 ms` CPU launch, ZERO host sync!).
+    """
+
+    def __init__(
+        self,
+        *,
+        batch_cap: int,
+        k_steps: int,
+        device: torch.device,
+        has_slora: bool,
+        default_adapter_slot: int,
+    ) -> None:
+        self.batch_cap = int(batch_cap)
+        self.k_steps = int(k_steps)
+        self.device = device
+        self.ring_h = torch.zeros((self.batch_cap, 8, 512), dtype=torch.bfloat16, device=device)
+        self.ring_e = torch.zeros((self.batch_cap, 8, 512), dtype=torch.bfloat16, device=device)
+        self.ring_blen = torch.ones((self.batch_cap, 8), dtype=torch.long, device=device)
+        self.ring_valid_mask = torch.ones((self.batch_cap, 8), dtype=torch.bool, device=device)
+        self.bonus_ids = torch.zeros((self.batch_cap,), dtype=torch.long, device=device)
+        self.adapter_ids = (
+            torch.full((self.batch_cap,), int(default_adapter_slot), dtype=torch.long, device=device)
+            if has_slora
+            else None
+        )
+        self.graph = torch.cuda.CUDAGraph()
+        self.out_draft_tokens: torch.Tensor | None = None
+        self.out_trunc_lens: torch.Tensor | None = None
+        self.out_cond_survival: torch.Tensor | None = None
+
+    @torch.inference_mode()
+    def capture(self, run_fn: Any) -> "_AFHeaderGraphBucket":
+        s = torch.cuda.Stream(device=self.device)
+        s.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(s):
+            for _ in range(3):
+                _ = run_fn(
+                    self.ring_h,
+                    self.ring_e,
+                    self.ring_blen,
+                    self.ring_valid_mask,
+                    self.bonus_ids,
+                    self.adapter_ids,
+                    self.k_steps,
+                )
+        torch.cuda.current_stream(self.device).wait_stream(s)
+        torch.cuda.synchronize(self.device)
+
+        with torch.cuda.graph(self.graph):
+            af_out = run_fn(
+                self.ring_h,
+                self.ring_e,
+                self.ring_blen,
+                self.ring_valid_mask,
+                self.bonus_ids,
+                self.adapter_ids,
+                self.k_steps,
+            )
+            self.out_draft_tokens = af_out.draft_tokens
+            self.out_trunc_lens = af_out.truncated_lengths
+            self.out_cond_survival = af_out.cond_survival
+        return self
+
+    @torch.inference_mode()
+    def replay(
+        self,
+        ring_h: torch.Tensor,
+        ring_e: torch.Tensor,
+        ring_blen: torch.Tensor,
+        ring_valid_mask: torch.Tensor,
+        bonus_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        n = int(ring_h.shape[0])
+        self.ring_h[:n].copy_(ring_h)
+        self.ring_e[:n].copy_(ring_e)
+        self.ring_blen[:n].copy_(ring_blen)
+        self.ring_valid_mask[:n].copy_(ring_valid_mask)
+        self.bonus_ids[:n].copy_(bonus_ids)
+        if n < self.batch_cap:
+            self.ring_valid_mask[n:].zero_()
+            self.bonus_ids[n:].zero_()
+        self.graph.replay()
+        assert self.out_draft_tokens is not None
+        assert self.out_trunc_lens is not None
+        assert self.out_cond_survival is not None
+        return (
+            self.out_draft_tokens[:n],
+            self.out_trunc_lens[:n],
+            self.out_cond_survival[:n],
+        )
+
+
+class _FusedB1RingAFGraph:
+    """Single-capture `torch.cuda.CUDAGraph` fusing the ENTIRE `B = 1` Tier-2-Only `propose()` step:
+    `project_hidden` + `_project_embed` + `get_byte_lens` + `push_direct_slots_gpu` +
+    `gather_direct_slots_gpu` + `AFHeader.forward` + GPU diagnostic stat accumulation!
+
+    Eliminates ~45 eager PyTorch kernel launches per step outside `_AFHeaderGraphBucket`,
+    cutting `propose()` latency from `~2.34 ms` down to `~0.85-1.1 ms` on RTX 3060.
+    """
+
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        k_steps: int,
+        device: torch.device,
+        has_slora: bool,
+        default_adapter_slot: int,
+    ) -> None:
+        self.hidden_size = int(hidden_size)
+        self.k_steps = int(k_steps)
+        self.device = device
+        self.h_gather = torch.zeros((1, 8, self.hidden_size), dtype=torch.bfloat16, device=device)
+        self.tok_gather = torch.zeros((1, 8), dtype=torch.long, device=device)
+        self.win_tok_gather = torch.zeros((1, 8), dtype=torch.long, device=device)
+        self.num_new = torch.ones((1,), dtype=torch.long, device=device)
+        self.slots = torch.zeros((1,), dtype=torch.long, device=device)
+        self.bonus_ids = torch.zeros((1,), dtype=torch.long, device=device)
+        self.adapter_ids = (
+            torch.full((1,), int(default_adapter_slot), dtype=torch.long, device=device)
+            if has_slora
+            else None
+        )
+        self.graph = torch.cuda.CUDAGraph()
+        self.out_draft_tokens: torch.Tensor | None = None
+        self.out_cond_survival: torch.Tensor | None = None
+
+    @torch.inference_mode()
+    def capture(self, fused_fn: Any) -> "_FusedB1RingAFGraph":
+        s = torch.cuda.Stream(device=self.device)
+        s.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(s):
+            for _ in range(3):
+                _ = fused_fn(
+                    self.h_gather,
+                    self.tok_gather,
+                    self.win_tok_gather,
+                    self.num_new,
+                    self.slots,
+                    self.bonus_ids,
+                    self.adapter_ids,
+                    self.k_steps,
+                    accumulate_stats=False,
+                )
+        torch.cuda.current_stream(self.device).wait_stream(s)
+        torch.cuda.synchronize(self.device)
+
+        with torch.cuda.graph(self.graph):
+            draft_toks, cond_surv = fused_fn(
+                self.h_gather,
+                self.tok_gather,
+                self.win_tok_gather,
+                self.num_new,
+                self.slots,
+                self.bonus_ids,
+                self.adapter_ids,
+                self.k_steps,
+                accumulate_stats=True,
+            )
+            self.out_draft_tokens = draft_toks
+            self.out_cond_survival = cond_surv
+        return self
+
+    @torch.inference_mode()
+    def replay(
+        self,
+        h_gather: torch.Tensor,
+        tok_gather: torch.Tensor,
+        win_tok_gather: torch.Tensor,
+        num_new: torch.Tensor,
+        slots: torch.Tensor,
+        bonus_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self.h_gather.copy_(h_gather)
+        self.tok_gather.copy_(tok_gather)
+        self.win_tok_gather.copy_(win_tok_gather)
+        self.num_new.copy_(num_new)
+        self.slots.copy_(slots)
+        self.bonus_ids.copy_(bonus_ids)
+        self.graph.replay()
+        assert self.out_draft_tokens is not None and self.out_cond_survival is not None
+        return self.out_draft_tokens, self.out_cond_survival
+
+
+class _AFHeaderGraphPool:
+    """Bucketed `torch.cuda.CUDAGraph` pool covering `B in {1, 2, 4, 8, 16}` (zero eager fallback!)."""
+
+    BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 16)
+
+    def __init__(self) -> None:
+        self._graphs: dict[tuple[int, int, int], _AFHeaderGraphBucket] = {}
+
+    @classmethod
+    def bucket_for(cls, batch_size: int) -> int | None:
+        n = int(batch_size)
+        for cap in cls.BUCKETS:
+            if n <= cap:
+                return cap
+        return None
+
+    def clear(self) -> None:
+        self._graphs.clear()
+
+    def get_or_capture(
+        self,
+        *,
+        batch_size: int,
+        k_steps: int,
+        embed_key: int,
+        device: torch.device,
+        has_slora: bool,
+        default_adapter_slot: int,
+        run_fn: Any,
+    ) -> tuple[_AFHeaderGraphBucket | None, int | None]:
+        b_cap = self.bucket_for(batch_size)
+        if b_cap is None:
+            return None, None
+        key = (b_cap, int(k_steps), int(embed_key))
+        g = self._graphs.get(key)
+        if g is not None:
+            return g, b_cap
+        g = _AFHeaderGraphBucket(
+            batch_cap=b_cap,
+            k_steps=k_steps,
+            device=device,
+            has_slora=has_slora,
+            default_adapter_slot=default_adapter_slot,
+        ).capture(run_fn)
+        self._graphs[key] = g
+        return g, b_cap
+
+
+class _FusedB1ByteHorizonGraph:
+    """Single-capture `torch.cuda.CUDAGraph` fusing the ENTIRE `B = 1` Byte-Horizon step:
+    `whitened_ortho project_hidden` + `SlottedByteHorizonRing.push_and_gather_gpu` +
+    `ByteHorizonHeader.draft_target_tokens` (`20B` GRU rollout + `GpuBpeAutomaton`) + GPU stats!"""
+
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        k_steps: int,
+        device: torch.device,
+        max_push_toks: int = 32,
+        max_push_h: int = 8,
+    ) -> None:
+        self.hidden_size = int(hidden_size)
+        self.k_steps = int(k_steps)
+        self.device = device
+        self.h_gather = torch.zeros((1, max_push_h, self.hidden_size), dtype=torch.bfloat16, device=device)
+        self.tok_gather = torch.zeros((1, max_push_toks), dtype=torch.long, device=device)
+        self.win_tok_gather = torch.zeros((1, max_push_h), dtype=torch.long, device=device)
+        self.num_new_toks = torch.ones((1,), dtype=torch.long, device=device)
+        self.num_new_h = torch.ones((1,), dtype=torch.long, device=device)
+        self.slots = torch.zeros((1,), dtype=torch.long, device=device)
+        self.bonus_ids = torch.zeros((1,), dtype=torch.long, device=device)
+        self.graph = torch.cuda.CUDAGraph()
+        self.out_draft_tokens: torch.Tensor | None = None
+        self.out_cond_survival: torch.Tensor | None = None
+        self.out_gate_open: torch.Tensor | None = None
+
+    @torch.inference_mode()
+    def capture(self, fused_fn: Any) -> "_FusedB1ByteHorizonGraph":
+        s = torch.cuda.Stream(device=self.device)
+        s.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(s):
+            for _ in range(3):
+                _ = fused_fn(
+                    self.h_gather,
+                    self.tok_gather,
+                    self.win_tok_gather,
+                    self.num_new_toks,
+                    self.num_new_h,
+                    self.slots,
+                    self.bonus_ids,
+                    self.k_steps,
+                    accumulate_stats=False,
+                )
+        torch.cuda.current_stream(self.device).wait_stream(s)
+        torch.cuda.synchronize(self.device)
+
+        with torch.cuda.graph(self.graph):
+            draft_toks, cond_surv, gate_open = fused_fn(
+                self.h_gather,
+                self.tok_gather,
+                self.win_tok_gather,
+                self.num_new_toks,
+                self.num_new_h,
+                self.slots,
+                self.bonus_ids,
+                self.k_steps,
+                accumulate_stats=True,
+            )
+            self.out_draft_tokens = draft_toks
+            self.out_cond_survival = cond_surv
+            self.out_gate_open = gate_open
+        return self
+
+    @torch.inference_mode()
+    def replay(
+        self,
+        h_gather: torch.Tensor,
+        tok_gather: torch.Tensor,
+        win_tok_gather: torch.Tensor,
+        num_new_toks: torch.Tensor,
+        num_new_h: torch.Tensor,
+        slots: torch.Tensor,
+        bonus_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        self.h_gather.copy_(h_gather)
+        self.tok_gather.copy_(tok_gather)
+        self.win_tok_gather.copy_(win_tok_gather)
+        self.num_new_toks.copy_(num_new_toks)
+        self.num_new_h.copy_(num_new_h)
+        self.slots.copy_(slots)
+        self.bonus_ids.copy_(bonus_ids)
+        self.graph.replay()
+        assert (
+            self.out_draft_tokens is not None
+            and self.out_cond_survival is not None
+            and self.out_gate_open is not None
+        )
+        return self.out_draft_tokens, self.out_cond_survival, self.out_gate_open
+
+
+class _BHHeaderGraphBucket:
+    """Bucketed `torch.cuda.CUDAGraph` runner for `ByteHorizonHeader + GpuBpeAutomaton` (`B in {1, 2, 4}`)."""
+
+    def __init__(
+        self,
+        *,
+        batch_cap: int,
+        k_steps: int,
+        ring_bytes: int,
+        device: torch.device,
+    ) -> None:
+        self.batch_cap = int(batch_cap)
+        self.k_steps = int(k_steps)
+        self.device = device
+        self.ring_b = torch.zeros((self.batch_cap, ring_bytes), dtype=torch.long, device=device)
+        self.ring_h = torch.zeros((self.batch_cap, ring_bytes, 512), dtype=torch.bfloat16, device=device)
+        self.ring_m = torch.zeros((self.batch_cap, ring_bytes), dtype=torch.bool, device=device)
+        self.latest_h = torch.zeros((self.batch_cap, 512), dtype=torch.bfloat16, device=device)
+        self.bonus_blen = torch.ones((self.batch_cap,), dtype=torch.long, device=device)
+        self.bonus_ids = torch.zeros((self.batch_cap,), dtype=torch.long, device=device)
+        self.graph = torch.cuda.CUDAGraph()
+        self.out_draft_tokens: torch.Tensor | None = None
+        self.out_emit_lens: torch.Tensor | None = None
+        self.out_cond_survival: torch.Tensor | None = None
+        self.out_gate_open: torch.Tensor | None = None
+
+    @torch.inference_mode()
+    def capture(self, run_fn: Any) -> "_BHHeaderGraphBucket":
+        s = torch.cuda.Stream(device=self.device)
+        s.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(s):
+            for _ in range(3):
+                _ = run_fn(
+                    self.ring_b,
+                    self.ring_h,
+                    self.ring_m,
+                    self.latest_h,
+                    self.bonus_blen,
+                    self.bonus_ids,
+                    self.k_steps,
+                )
+        torch.cuda.current_stream(self.device).wait_stream(s)
+        torch.cuda.synchronize(self.device)
+        with torch.cuda.graph(self.graph):
+            draft_toks, emit_lens, cond_surv, gate_open = run_fn(
+                self.ring_b,
+                self.ring_h,
+                self.ring_m,
+                self.latest_h,
+                self.bonus_blen,
+                self.bonus_ids,
+                self.k_steps,
+            )
+            self.out_draft_tokens = draft_toks
+            self.out_emit_lens = emit_lens
+            self.out_cond_survival = cond_surv
+            self.out_gate_open = gate_open
+        return self
+
+    @torch.inference_mode()
+    def replay(
+        self,
+        ring_b: torch.Tensor,
+        ring_h: torch.Tensor,
+        ring_m: torch.Tensor,
+        latest_h: torch.Tensor,
+        bonus_blen: torch.Tensor,
+        bonus_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        n = int(ring_b.shape[0])
+        self.ring_b[:n].copy_(ring_b)
+        self.ring_h[:n].copy_(ring_h)
+        self.ring_m[:n].copy_(ring_m)
+        self.latest_h[:n].copy_(latest_h)
+        self.bonus_blen[:n].copy_(bonus_blen)
+        self.bonus_ids[:n].copy_(bonus_ids)
+        if n < self.batch_cap:
+            self.ring_m[n:].zero_()
+            self.bonus_ids[n:].zero_()
+        self.graph.replay()
+        assert (
+            self.out_draft_tokens is not None
+            and self.out_emit_lens is not None
+            and self.out_cond_survival is not None
+            and self.out_gate_open is not None
+        )
+        return (
+            self.out_draft_tokens[:n],
+            self.out_emit_lens[:n],
+            self.out_cond_survival[:n],
+            self.out_gate_open[:n],
+        )
+
+
+def composite_tenant_lora_key(tenant_id: int, lora_int_id: int = 0) -> int:
+    """Composite 64-bit Tier-1 `TenantSuffixEngine` key isolating `(tenant_id, lora_int_id)`.
+
+    Returns `tenant_id` unchanged when `lora_int_id <= 0` (100% backward compatible with
+    non-LoRA serving), and packs `(tenant_id, lora_int_id)` into distinct 64-bit buckets
+    whenever a LoRA adapter is active so Adapter A never leaks drafts into Adapter B."""
+    t_id = max(0, int(tenant_id))
+    l_id = max(0, int(lora_int_id))
+    if l_id == 0:
+        return t_id
+    return ((t_id & 0xFFFFFFFF) << 32) | (l_id & 0xFFFFFFFF)
+
+
+def penalty_safe_pad_token_ids(
+    draft_toks: torch.Tensor,
+    valid_lens: torch.Tensor,
+    *,
+    vocab_lim: int,
+) -> torch.Tensor:
+    """Pad short `1..K-1` draft rows with distinct valid IDs `(last_tok + 1 + offset) % V`
+    instead of repeating `last_tok`, preventing intra-step `repetition_penalty` / `frequency_penalty`
+    bias across verify slots `1..K-1` while preserving uniform `q = 1 + K` CUDA graphs."""
+    B, K = draft_toks.shape
+    if K <= 1:
+        return draft_toks
+    mod_v = max(2, int(vocab_lim))
+    k_ar = torch.arange(K, device=draft_toks.device, dtype=torch.long).unsqueeze(0)
+    vlen = valid_lens.to(device=draft_toks.device, dtype=torch.long).clamp(0, K)
+    last_idx = (vlen - 1).clamp(0, K - 1).unsqueeze(1)
+    anchor_tok = draft_toks.gather(1, last_idx).to(torch.long)
+    pad_offset = (k_ar - vlen.unsqueeze(1) + 1).clamp(min=1)
+    distinct_pad = ((anchor_tok + pad_offset) % mod_v).to(draft_toks.dtype)
+    return torch.where(k_ar < vlen.unsqueeze(1), draft_toks, distinct_pad)
+
+
+class Tier2ProbeCooldownTracker:
+    """Zero-sync CPU per-slot EWMA probe cooldown for uncompressible low-tau sequences.
+
+    Handles both synchronous (`lag=1`) and vLLM V1 optimistic `async_scheduling` (`lag=2`,
+    PR #40654 where `num_computed_tokens_np` advances optimistically by `+q_t` before
+    rejection settles on step `t+2`) using a 2-slot `(C, q, was_t2)` FIFO per `req_idx`:
+      - Sync  (`lag=1`): a_t = (C_{t+1} - C_t) - 1
+      - Async (`lag=2`): a_t = (C_{t+2} - C_t) - q_{t+1} - 1
+
+    Updates EWMA strictly on steps where Tier-2 actually ran (either verified `K > 0` via
+    CPU token delta or post-drafter `binary_gate` closed `K = 0` -> exact 0 acceptances),
+    never decaying on `3-of-4` skips or crediting Tier-1 suffix hits, snapping back to
+    `1-in-1` on the first accepted token, and resetting completely on `req_id` slot reuse."""
+
+    def __init__(
+        self,
+        *,
+        async_scheduling: bool = False,
+        ewma_alpha: float = 0.25,
+        ewma_threshold: float = 0.12,
+        warmup_steps: int = 8,
+        cooldown_skips: int = 3,
+    ) -> None:
+        self.async_scheduling = bool(async_scheduling)
+        self.ewma_alpha = float(ewma_alpha)
+        self.ewma_threshold = float(ewma_threshold)
+        self.warmup_steps = int(warmup_steps)
+        self.cooldown_skips = int(cooldown_skips)
+        self._slot_req_id: dict[int, str] = {}
+        self._ewma: dict[int, float] = {}
+        self._steps: dict[int, int] = {}
+        self._skip_rem: dict[int, int] = {}
+        self._fifo: dict[int, deque[tuple[int, int, bool]]] = {}
+        self.stale_ring_slots: set[int] = set()
+
+    def reset_slot(self, req_idx: int, req_id: str | None = None) -> None:
+        idx = int(req_idx)
+        self._ewma.pop(idx, None)
+        self._steps.pop(idx, None)
+        self._skip_rem.pop(idx, None)
+        self._fifo.pop(idx, None)
+        self.stale_ring_slots.discard(idx)
+        if req_id is None:
+            self._slot_req_id.pop(idx, None)
+        else:
+            self._slot_req_id[idx] = str(req_id)
+
+    def reset_all(self) -> None:
+        self._slot_req_id.clear()
+        self._ewma.clear()
+        self._steps.clear()
+        self._skip_rem.clear()
+        self._fifo.clear()
+        self.stale_ring_slots.clear()
+
+    def _apply_tier2_outcome(self, idx: int, accepted: int) -> None:
+        ew = self._ewma.get(idx, 0.5)
+        st = self._steps.get(idx, 0) + 1
+        ew = (1.0 - self.ewma_alpha) * ew + self.ewma_alpha * float(accepted)
+        if accepted >= 1:
+            # Snap immediately back to 1-in-1 probing on the very first accepted token!
+            self._skip_rem[idx] = 0
+            ew = max(ew, 0.5)
+        elif st >= self.warmup_steps and ew < self.ewma_threshold:
+            self._skip_rem[idx] = max(self._skip_rem.get(idx, 0), self.cooldown_skips)
+        self._ewma[idx] = ew
+        self._steps[idx] = st
+
+    def observe_step(
+        self,
+        req_idx: int,
+        req_id: str | None,
+        cur_comp_toks: int,
+        *,
+        actual_q_verified: int | None = None,
+    ) -> int | None:
+        """Observe CPU `num_computed_tokens_np[req_idx]` at step entry; returns settled `a_t` if any.
+
+        When `actual_q_verified` (post-trim `num_draft_tokens_per_req[b] + 1` from `InputBatch`)
+        is provided, overwrites the most recently submitted FIFO entry's `q_t` so upstream
+        `trim_spec_tokens()` (structured outputs / dynamic scheduler trims) never desyncs the
+        async `a_t = (C_{t+2} - C_t) - q_{t+1} - 1` accounting."""
+        idx = int(req_idx)
+        if req_id is not None:
+            rid_s = str(req_id)
+            if self._slot_req_id.get(idx) != rid_s:
+                self.reset_slot(idx, rid_s)
+        fifo = self._fifo.get(idx)
+        if not fifo:
+            return None
+        if actual_q_verified is not None and len(fifo) >= 1:
+            c_last, _q_last, w_last = fifo[-1]
+            fifo[-1] = (c_last, max(1, int(actual_q_verified)), w_last)
+        needed = 2 if self.async_scheduling else 1
+        if len(fifo) < needed:
+            return None
+        c_t, q_t, was_t2 = fifo.popleft()
+        if not was_t2 or c_t <= 0 or q_t <= 1:
+            return None
+        if self.async_scheduling:
+            _c_next, q_next, _w_next = fifo[0]
+            a_t = (int(cur_comp_toks) - c_t) - q_next - 1
+        else:
+            a_t = (int(cur_comp_toks) - c_t) - 1
+        if 0 <= a_t <= (q_t - 1):
+            self._apply_tier2_outcome(idx, a_t)
+            return a_t
+        return None
+
+    def is_in_cooldown(self, req_idx: int) -> bool:
+        return self._skip_rem.get(int(req_idx), 0) > 0
+
+    def consume_skip(self, req_idx: int) -> None:
+        idx = int(req_idx)
+        rem = self._skip_rem.get(idx, 0)
+        if rem > 0:
+            self._skip_rem[idx] = rem - 1
+        self.stale_ring_slots.add(idx)
+
+    def mark_ring_stale(self, req_idx: int) -> None:
+        self.stale_ring_slots.add(int(req_idx))
+
+    def record_step_action(
+        self,
+        req_idx: int,
+        cur_comp_toks: int,
+        *,
+        q_submitted: int,
+        tier2_opened: bool,
+        tier2_gate_closed: bool = False,
+    ) -> None:
+        idx = int(req_idx)
+        if tier2_gate_closed:
+            # Post-drafter binary gate closed (K=0): exact 0 verified gain known immediately.
+            self._apply_tier2_outcome(idx, 0)
+        fifo = self._fifo.setdefault(idx, deque())
+        fifo.append((int(cur_comp_toks), max(1, int(q_submitted)), bool(tier2_opened)))
+        max_len = 3 if self.async_scheduling else 2
+        while len(fifo) > max_len:
+            fifo.popleft()
+
+
+def _make_base_speculator_subclass() -> type:
+    """Create a concrete `BaseSpeculator` subclass implementing all ABC methods & slot hooks."""
+    try:
+        from vllm.v1.worker.gpu.spec_decode.speculator import (  # type: ignore[import-not-found]
+            BaseSpeculator,
+        )
+    except Exception:
+        BaseSpeculator = object  # type: ignore[assignment]
+
+    class _UniSpecVllmPluginSpeculator(BaseSpeculator):  # type: ignore[misc,valid-type]
+        """Out-of-tree vLLM V1 BaseSpeculator combining:
+          - Tier-1 Rust `TenantSuffixEngine` (tenant-isolated active + global suffix tree)
+          - Tier-2 `AF-Header` (`37.5 MB`) + live GPU `target_model.embed_tokens.weight` (`0 B`
+            extra VRAM, exact `Pi_emb`) + zero-sync `SlottedAnchorHistoryRing` + `B=1` CUDA Graph
+          - Worker-side pre-`parse_output` `ShmVerifyRing` hook capturing BOTH accepted & rejected
+            draft positions with user `SamplingParams(logprobs=None)`.
+          - Strict `draft_logits = None` for unbiased lossless `T > 0` rejection sampling.
+        """
+
+        speculator_name = "UniSpecAFHeader"
+        num_query_per_req: int = 1
+        supports_mm_inputs: bool = False
+        draft_logits: Any = None
+
+        def __init__(
+            self,
+            vllm_config: Any,
+            device: Any,
+            req_states: Any = None,
+            *,
+            max_num_seqs: int | None = None,
+        ) -> None:
+            self.vllm_config = vllm_config
+            self.device = torch.device(device)
+            self.req_states = req_states
+            self.target_model = None
+            self.target_embed_module: Any = None
+            self.target_embed_w: torch.Tensor | None = None
+            self.target_embed_scale: float = 1.0
+            self.mount_key: str = ""
+            self._mount_source: str = "pending"
+            self._lm_head_probed_via_identity: bool = False
+            self.cudagraph_mode = None
+            self.draft_logits = None
+
+            spec_cfg = getattr(vllm_config, "speculative_config", None) if vllm_config is not None else None
+            sched_cfg = getattr(vllm_config, "scheduler_config", None) if vllm_config is not None else None
+            opts: dict[str, Any] = dict(getattr(spec_cfg, "speculator_options", None) or {})
+
+            env_v2 = os.environ.get("UNISPEC_RUNTIME_V2", "").strip().lower()
+            v2_default = False if env_v2 in ("0", "false", "no") else True
+            self.use_runtime_v2: bool = bool(opts.get("runtime_v2", v2_default))
+            self.runtime_v2_ckpt: str | None = (
+                opts.get("pretrained_ckpt")
+                or os.environ.get("UNISPEC_MODEL_PATH")
+                or os.environ.get("UNISPEC_V2_CKPT")
+                or None
+            )
+            self.runtime_v2_adapter: str | None = opts.get("adapter_path") or os.environ.get("UNISPEC_V2_ADAPTER") or None
+            self.runtime_v2_adapter_cache_dir: str | None = (
+                opts.get("adapter_cache_dir") or os.environ.get("UNISPEC_ADAPTER_CACHE_DIR") or None
+            )
+            self.runtime_v2_enable_knapsack: bool = bool(
+                opts.get("enable_knapsack", False)
+                or os.environ.get("UNISPEC_V2_KNAPSACK", "").strip().lower() in ("1", "true", "yes")
+            )
+            self.runtime_v2_m_budget: int = int(
+                opts.get("m_budget", os.environ.get("UNISPEC_V2_M_BUDGET", 256))
+            )
+            self.runtime_v2_min_marginal_gain: float = float(
+                opts.get("knapsack_min_marginal_gain", os.environ.get("UNISPEC_V2_MIN_MARGINAL_GAIN", 0.25))
+            )
+            self.runtime_v2_moe_spare_ratio: float = float(
+                opts.get("moe_spare_ratio", os.environ.get("UNISPEC_V2_MOE_SPARE_RATIO", 0.55))
+            )
+            self.runtime_v2_max_draft_batch: int = int(
+                opts.get("max_draft_batch", os.environ.get("UNISPEC_V2_MAX_DRAFT_BATCH", 128))
+            )
+            self._v2_stats_path: str | None = opts.get("v2_stats_json") or os.environ.get("UNISPEC_V2_STATS_JSON") or None
+            self._v2_shim: Any = None
+
+            self.enable_adaptive_verification: bool = bool(
+                getattr(spec_cfg, "enable_adaptive_verification", False)
+            )
+            self.num_speculative_steps: int = int(
+                getattr(spec_cfg, "num_speculative_tokens", None) or opts.get("num_speculative_tokens", 4)
+            )
+            self.max_num_reqs: int = int(
+                max_num_seqs
+                or getattr(sched_cfg, "max_num_seqs", None)
+                or (getattr(req_states, "max_num_reqs", None) if req_states is not None else None)
+                or 256
+            )
+
+            self.requested_arch: str = str(
+                opts.get("arch") or os.environ.get("UNISPEC_ARCH", "byte_horizon_v2")
+            ).strip().lower()
+            _repo_root = Path(__file__).resolve().parents[2]
+            _zero_llm_ckpt = _repo_root / "benchmarks" / "artifacts" / "v2_prod" / "checkpoints" / "byte_horizon_v2_zero_llm.safetensors"
+            _legacy_v2_ckpt = _repo_root / "benchmarks" / "artifacts" / "v2_prod" / "stage1_5b_work" / "checkpoints" / "byte_horizon_v2.safetensors"
+            default_ckpt = str(
+                _repo_root / "benchmarks" / "artifacts" / "lofo_sweep" / "C4_v2_intersection_swe500.safetensors"
+                if self.requested_arch == "af_v1"
+                else (_zero_llm_ckpt if _zero_llm_ckpt.exists() else _legacy_v2_ckpt)
+            )
+            self.header_ckpt: str = str(
+                opts.get("header_ckpt")
+                or os.environ.get("UNISPEC_HEADER_CKPT", default_ckpt)
+            )
+            self.anchor_frame_dir_explicit: bool = bool(
+                opts.get("anchor_frame_dir") or os.environ.get("UNISPEC_ANCHOR_FRAME_DIR")
+            )
+            default_frame = str(
+                _repo_root / "benchmarks" / "artifacts" / "af_header" / "anchor_frame_intersection"
+                if self.requested_arch == "af_v1"
+                else _repo_root / "benchmarks" / "artifacts" / "v2_prod" / "stage1_5b_work" / "prefix_cone_pmi"
+            )
+            self.anchor_frame_dir: str = str(
+                opts.get("anchor_frame_dir")
+                or os.environ.get("UNISPEC_ANCHOR_FRAME_DIR", default_frame)
+            )
+            self.slora_path: str | None = opts.get("slora_path") or os.environ.get("UNISPEC_SLORA_PATH")
+            self.quant_mode: str = str(opts.get("quant_mode") or os.environ.get("UNISPEC_QUANT_MODE", "int8"))
+            self.enable_tier1: bool = bool(
+                opts.get("enable_tier1", os.environ.get("UNISPEC_ENABLE_TIER1", "1") != "0")
+            )
+            self.enable_tier2: bool = bool(
+                opts.get("enable_tier2", os.environ.get("UNISPEC_ENABLE_TIER2", "1") != "0")
+            )
+            # Default False: BatchRooflineScheduler already enforces K=4 strictly inside the
+            # HBM-bandwidth-bound regime (B<=2 on 12-16 GB, B<=8 on 24-80 GB) where q=5 verify
+            # costs <1% above q=1, so closing a post-drafter gate at gain<0.22 throws away
+            # +8%..+16% free acceptances and adds a gate_open.cpu() D2H sync. Opt-in via
+            # speculator_options["enable_binary_gate"]=True or UNISPEC_BINARY_GATE=1.
+            self.enable_binary_gate: bool = bool(
+                opts.get("enable_binary_gate", os.environ.get("UNISPEC_BINARY_GATE", "0") == "1")
+            )
+            self.binary_gate_break_even_gain: float = float(
+                opts.get("binary_gate_break_even_gain", os.environ.get("UNISPEC_BINARY_GATE_GAIN", "0.22"))
+            )
+            raw_bw = opts.get("beam_width", os.environ.get("UNISPEC_BEAM_WIDTH", "auto"))
+            self.bh_beam_width_mode: str = str(raw_bw).strip().lower()
+            target_ar_hint = opts.get("target_ar_ms") or os.environ.get("UNISPEC_TARGET_AR_MS")
+            if self.bh_beam_width_mode == "auto":
+                self._resolved_beam_width: int = (
+                    HardwareCostTable.recommend_beam_width(float(target_ar_hint))
+                    if target_ar_hint is not None
+                    else 1
+                )
+            else:
+                self._resolved_beam_width = max(1, int(self.bh_beam_width_mode))
+            self._auto_beam_calibrated: bool = (self.bh_beam_width_mode != "auto") or (target_ar_hint is not None)
+            self._last_step_ts: float | None = None
+            self._step_ms_ema: float | None = None
+            self._step_ms_samples: int = 0
+            self._ssm_rollback_unsafe_clamped: bool = False
+            self._ssm_unsafe_reasons: list[str] = []
+            self._q1_throttled_ring_cleared: bool = False
+            self._allow_unverified_ssm_spec: bool = bool(
+                opts.get("allow_unverified_ssm_spec", os.environ.get("UNISPEC_ALLOW_UNVERIFIED_SSM_SPEC", "0") == "1")
+            )
+            self._force_reject_audit: bool = bool(
+                opts.get("force_reject_audit", os.environ.get("UNISPEC_FORCE_REJECT_AUDIT", "0") == "1")
+            )
+            self._oracle_draft_tokens: dict[str, list[int]] | None = None
+            oracle_path = opts.get("oracle_draft_json") or os.environ.get("UNISPEC_ORACLE_DRAFT_JSON")
+            if oracle_path and Path(oracle_path).exists():
+                self._oracle_draft_tokens = json.loads(Path(oracle_path).read_text(encoding="utf-8"))
+            self._last_binary_gate_k_per_req: list[int] | None = None
+            self.force_probe_lm_head: bool = bool(
+                opts.get("force_probe_lm_head", os.environ.get("UNISPEC_FORCE_PROBE_LM_HEAD", "0") == "1")
+            )
+            self.hidden_projection_mode_override: str | None = (
+                str(opts["hidden_projection_mode"]) if opts.get("hidden_projection_mode") else None
+            )
+            self.enable_cudagraph: bool = bool(
+                opts.get("enable_cudagraph", os.environ.get("UNISPEC_ENABLE_CUDAGRAPH", "1") != "0")
+            )
+            self.enable_online_causal_head: bool = bool(
+                opts.get("enable_online_causal_head", os.environ.get("UNISPEC_ONLINE_CAUSAL_HEAD", "0") == "1")
+            )
+            self._oc_driver: Any = None
+            self._vllm_capture_done: bool = bool(
+                self.vllm_config is None
+                or getattr(getattr(self.vllm_config, "model_config", None), "enforce_eager", False)
+            )
+            if self.enable_online_causal_head:
+                from unispec.models.online_causal_head import OnlineCausalVllmDriver
+
+                self._oc_driver = OnlineCausalVllmDriver(
+                    d_model=int(opts.get("online_causal_d_model", 512)),
+                    num_layers=int(opts.get("online_causal_layers", 2)),
+                    num_heads=int(opts.get("online_causal_heads", 8)),
+                    window_size=int(opts.get("online_causal_window", 64)),
+                    max_shortlist=int(opts.get("online_causal_shortlist", 8192)),
+                    min_val_top1=float(opts.get("online_causal_min_val_top1", 0.35)),
+                    train_every_reqs=int(opts.get("online_causal_train_every_reqs", 4)),
+                    train_epochs=int(opts.get("online_causal_train_epochs", 4)),
+                    enable_cudagraph=self.enable_cudagraph,
+                    async_train=bool(opts.get("online_causal_async_train", True)),
+                    device=self.device,
+                    dtype=getattr(self, "dtype", getattr(self.vllm_config.model_config, "dtype", torch.bfloat16)),
+                )
+            self.tau_suffix: float = float(opts.get("tau_suffix", 0.65))
+            self.min_global_match_len: int = int(opts.get("min_global_match_len", 5))
+            self.freeze_global_corpus: bool = bool(opts.get("freeze_global_corpus", False))
+            self.default_tenant_id: int = int(opts.get("tenant_id", 1))
+            self.stats_json_path: str | None = opts.get("stats_json_path") or os.environ.get(
+                "UNISPEC_STATS_JSON"
+            )
+            self.warm_corpus_token_ids_path: str | None = opts.get("warm_corpus_token_ids_path")
+            self.shm_verify_path: str | None = opts.get("shm_verify_path") or os.environ.get(
+                "UNISPEC_SHM_VERIFY_PATH"
+            )
+            self.shm_verify_capacity: int = int(opts.get("shm_verify_capacity", 4096))
+            self.shm_session_hash: int = int(opts.get("shm_session_hash", 2026))
+            self.shm_ring: Any = None
+            self._verify_step_counter: int = 0
+
+            self.break_even_thresholds: list[float] = [
+                float(x) for x in opts.get("break_even_thresholds", [0.25, 0.20, 0.15, 0.15])
+            ]
+            self._thr_gpu = torch.tensor(
+                self.break_even_thresholds, dtype=torch.float32, device=self.device
+            )
+            self._k_ar_i32 = torch.arange(max(1, self.num_speculative_steps), device=self.device, dtype=torch.int32).unsqueeze(0)
+            self._pad_offs_i64 = torch.arange(1, max(1, self.num_speculative_steps) + 1, device=self.device, dtype=torch.int64).unsqueeze(0)
+            # Zero-sync GPU attribution counters for Tier-1 vs Tier-2B slots in OnlineCausal mode
+            self._gpu_oc_t1_proposed = torch.zeros((), dtype=torch.int64, device=self.device)
+            self._gpu_oc_t1_accepted = torch.zeros((), dtype=torch.int64, device=self.device)
+            self._gpu_oc_t2b_proposed = torch.zeros((), dtype=torch.int64, device=self.device)
+            self._gpu_oc_t2b_accepted = torch.zeros((), dtype=torch.int64, device=self.device)
+            self._gpu_oc_t1_k1_proposed = torch.zeros((), dtype=torch.int64, device=self.device)
+            self._gpu_oc_t1_k1_accepted = torch.zeros((), dtype=torch.int64, device=self.device)
+            self._gpu_oc_t2b_k1_proposed = torch.zeros((), dtype=torch.int64, device=self.device)
+            self._gpu_oc_t2b_k1_accepted = torch.zeros((), dtype=torch.int64, device=self.device)
+            _oc_max_slots = max(64, int(getattr(getattr(self.vllm_config, "scheduler_config", None), "max_num_seqs", 256) or 256))
+            self._prev_oc_is_t1 = torch.zeros((_oc_max_slots, max(1, self.num_speculative_steps)), dtype=torch.bool, device=self.device)
+            self._prev_oc_has_draft = torch.zeros((_oc_max_slots,), dtype=torch.bool, device=self.device)
+            self.batch_scheduler = BatchRooflineScheduler.for_gpu_vram(
+                kv_throttle_threshold=float(opts.get("kv_throttle_threshold", 0.85))
+            )
+            # Paired-KL h_tilde gain gamma* in {0.0, 0.5, 1.0} ("auto" runs 1-shot ~15 ms calibration on 1st prefill)
+            raw_gamma = str(opts.get("h_gamma", os.environ.get("UNISPEC_H_GAMMA", "auto"))).strip().lower()
+            if raw_gamma == "auto":
+                self._bh_h_gamma_mode: str = "auto"
+                self._bh_h_gamma: float = 1.0
+                self._bh_h_gamma_calibrated: bool = False
+            else:
+                self._bh_h_gamma_mode = "fixed"
+                self._bh_h_gamma = max(0.0, min(2.0, float(raw_gamma)))
+                self._bh_h_gamma_calibrated = True
+            self._bh_h_gamma_losses: dict[float, float] = {}
+            self._model_weight_bytes: int | None = None
+            self._kv_bytes_per_token: int | None = None
+            self._roofline = RooflineKSelector(device=self.device)
+            self._live_tau_ema: float = 1.50
+            self._prev_comp_by_slot: dict[int, tuple[str, int]] = {}
+            self._async_scheduling: bool = bool(getattr(sched_cfg, "async_scheduling", False))
+            self._gpu_corpus_tokens: int = 0
+            self._runner_ref: Any = None
+
+            self.is_byte_horizon: bool = False
+            self.header: AFHeader | None = None
+            self.bridge: MountedAnchorBridge | None = None
+            self.bh_header: ByteHorizonHeader | None = None
+            self.bh_bridge: dict[str, Any] | None = None
+            self.bh_automaton: GpuBpeAutomaton | None = None
+            self.enable_online_byte_adapter: bool = bool(
+                opts.get("enable_online_byte_adapter", os.environ.get("UNISPEC_ONLINE_BYTE_ADAPTER", "1") != "0")
+            )
+            self._online_session: Any = None
+            self._observed_adapter_keys: set[int] = set()
+            self._multi_tenant_adapter_frozen: bool = bool(
+                getattr(vllm_config, "lora_config", None) is not None
+                and int(getattr(getattr(vllm_config, "lora_config", None), "max_loras", 1) or 1) > 1
+            )
+            self.bh_lm_weight_view: torch.Tensor | None = None
+            self.bh_u_table: torch.Tensor | None = None
+            self.bh_ring: SlottedByteHorizonRing | None = None
+            self._bh_max_push_toks: int = 64
+            self._bh_tok_pos = torch.arange(self._bh_max_push_toks, dtype=torch.long, device=self.device).unsqueeze(0)
+            self._fused_b1_bh_graphs: dict[tuple[int, int], _FusedB1ByteHorizonGraph] = {}
+            self._bh_graph_buckets: dict[tuple[int, int], _BHHeaderGraphBucket] = {}
+            self.slora_pool: TenantSLoRAPool | None = None
+            self.default_adapter_slot: int = -1
+            self._graph_pool = _AFHeaderGraphPool()
+            self._fused_b1_graphs: dict[tuple[int, int], _FusedB1RingAFGraph] = {}
+
+            self.history_ring = SlottedAnchorHistoryRing(
+                ring_len=8,
+                max_num_seqs=self.max_num_reqs,
+                device=self.device,
+                dtype=torch.bfloat16,
+            )
+            self._ring_pos = torch.arange(8, dtype=torch.long, device=self.device).unsqueeze(0)
+            self._req_id_to_index: dict[str, int] = {}
+            self._req_ingested_len: dict[int, int] = {}
+            self._enable_ewma_cooldown: bool = bool(
+                opts.get("enable_ewma_cooldown", os.environ.get("UNISPEC_EWMA_COOLDOWN", "0") == "1")
+            )
+            self._t2_cooldown = Tier2ProbeCooldownTracker(
+                async_scheduling=bool(getattr(sched_cfg, "async_scheduling", False)),
+                ewma_threshold=float(opts.get("ewma_cooldown_threshold", 0.05)),
+                warmup_steps=int(opts.get("ewma_cooldown_warmup", 8)),
+                cooldown_skips=int(opts.get("ewma_cooldown_skips", 3)),
+            )
+
+            # Pure-GPU Tier-2 stat accumulators (zero host sync per step; read only in _flush_stats!)
+            self._gpu_t2_k_hist = torch.zeros(
+                self.num_speculative_steps + 1, dtype=torch.int64, device=self.device
+            )
+            self._gpu_t2_conf_tokens = torch.zeros(1, dtype=torch.int64, device=self.device)
+            self._gpu_t2_trunc_zero = torch.zeros(1, dtype=torch.int64, device=self.device)
+            self._gpu_ones_1 = torch.ones(1, dtype=torch.int64, device=self.device)
+
+            # Tier-1 GPU-resident Triton suffix matcher (0 D2H syncs on CUDA!) + Rust CPU fallback
+            self.suffix_engine: Any = None
+            self.gpu_suffix: GpuTenantSuffixMatcher | None = None
+            self.enable_tier1_corpus: bool = bool(
+                opts.get("enable_tier1_corpus", os.environ.get("UNISPEC_ENABLE_TIER1_CORPUS", "1") != "0")
+            )
+            self._tenant_corpus_tokens: list[int] = []
+            if self.enable_tier1:
+                if self.device.type == "cuda":
+                    self.gpu_suffix = GpuTenantSuffixMatcher(
+                        device=self.device,
+                        max_k=max(4, self.num_speculative_steps),
+                        max_batch=max(16, self.max_num_reqs),
+                        min_active_match=int(opts.get("min_active_match", 2)),
+                        min_corpus_match=int(opts.get("min_corpus_match", 3)),
+                    )
+                try:
+                    from unispec import _core as rust_core
+
+                    self.suffix_engine = rust_core.TenantSuffixEngine(
+                        max_depth=32, max_draft_len=max(16, self.num_speculative_steps)
+                    )
+                except ImportError:
+                    self.suffix_engine = None
+                    if self.gpu_suffix is None:
+                        logger.warning("UniSpec Rust `_core` unavailable and no CUDA GpuTenantSuffixMatcher; Tier-1 disabled.")
+                if self.warm_corpus_token_ids_path and Path(self.warm_corpus_token_ids_path).exists():
+                    pre_toks = json.loads(Path(self.warm_corpus_token_ids_path).read_text(encoding="utf-8"))
+                    self._tenant_corpus_tokens = [int(t) for t in pre_toks if int(t) >= 0]
+                    if self._tenant_corpus_tokens:
+                        if self.suffix_engine is not None:
+                            self.suffix_engine.build_tenant_global(
+                                self.default_tenant_id, self._tenant_corpus_tokens
+                            )
+                        if self.gpu_suffix is not None:
+                            self.gpu_suffix.ingest_tokens_gpu(
+                                torch.tensor(self._tenant_corpus_tokens, dtype=torch.int32, device=self.device),
+                                self.default_tenant_id,
+                            )
+
+            if self.shm_verify_path:
+                self._init_shm_ring()
+
+            self.drafts = torch.zeros(
+                (self.max_num_reqs, self.num_speculative_steps),
+                dtype=torch.int64,
+                device=self.device,
+            )
+            self.draft_token_confidence_probs = torch.zeros(
+                (self.max_num_reqs, self.num_speculative_steps),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            self._init_stats()
+
+            # Load the frozen 37.5 MB universal AFHeader + optional 344 KB S-LoRA immediately;
+            # defer target bridge compilation to `on_target_model_loaded()` (zero disk safetensors
+            # reads; supports AWQ/GPTQ/GGUF/FP8 & TP>1 natively before KV-cache memory profiling!).
+            # Skip legacy checkpoint load when zero-teacher OnlineRoPECausalDraftHead is selected.
+            if self.enable_tier2 and not self.enable_online_causal_head:
+                self._load_universal_header_weights()
+
+            if self.stats_json_path:
+                atexit.register(self._flush_stats)
+
+        def _init_shm_ring(self) -> None:
+            if not self.shm_verify_path or self.shm_ring is not None:
+                return
+            from unispec import _core as rust_core
+
+            safe_path = resolve_safe_shm_path(self.shm_verify_path)
+            self.shm_verify_path = safe_path
+            p = Path(safe_path)
+            if p.exists():
+                self.shm_ring = rust_core.ShmVerifyRing.open(str(p))
+            else:
+                self.shm_ring = rust_core.ShmVerifyRing.create(
+                    str(p),
+                    capacity_records=self.shm_verify_capacity,
+                    unlink_on_drop=False,
+                )
+
+        def _init_stats(self) -> None:
+            self._gpu_t2_k_hist.zero_()
+            self._gpu_t2_conf_tokens.zero_()
+            self._gpu_t2_trunc_zero.zero_()
+            self.stats: dict[str, Any] = {
+                "total_steps": 0,
+                "total_reqs_proposed": 0,
+                "tier1_hits": 0,
+                "tier1_active_hits": 0,
+                "tier1_global_hits": 0,
+                "tier1_tokens": 0,
+                "tier2_hits": 0,
+                "tier2_verified_tokens": 0,
+                "tier2_confident_tokens_diag": 0,
+                "tier2_truncated_zero_diag": 0,
+                "tier2_k_hist_diag": {str(k): 0 for k in range(self.num_speculative_steps + 1)},
+                "kv_throttled_steps": 0,
+                "ewma_cooldown_skips": 0,
+                "cuda_graph_replays": 0,
+                "cuda_graph_replays_by_bucket": {"1": 0, "2": 0, "4": 0},
+                "enable_adaptive_verification": self.enable_adaptive_verification,
+                "mount_source": self._mount_source,
+                "mount_key": self.mount_key,
+                "architecture": (
+                    str(self.bh_header.cfg.architecture)
+                    if self.bh_header is not None
+                    else ("byte_horizon_v2" if self.is_byte_horizon else "af_header")
+                ),
+                "hidden_projection_mode": (
+                    str(self.bh_header.cfg.hidden_projection_mode)
+                    if self.bh_header is not None
+                    else (self.bridge.hidden_projection_mode if self.bridge is not None else "pending")
+                ),
+                "w_up_bytes": 0 if self.is_byte_horizon else None,
+                "lm_head_probed_via_identity": self._lm_head_probed_via_identity,
+                "embed_source": (
+                    "live_target_gpu_embed_tokens"
+                    if (self.target_embed_w is not None or self.target_embed_module is not None)
+                    else "wup_fallback"
+                ),
+                "exact_pi_emb_on_gpu": (
+                    self.target_embed_w is not None or self.target_embed_module is not None
+                ),
+                "embed_on_gpu_zero_cpu_sync": True,
+                "draft_logits_is_none": True,
+                "shm_accepted_records": 0,
+                "shm_rejected_records": 0,
+                "enable_binary_gate": self.enable_binary_gate,
+                "binary_gate_open_steps": 0,
+                "binary_gate_closed_steps": 0,
+                "resolved_beam_width": self._resolved_beam_width,
+                "bh_h_gamma": self._bh_h_gamma,
+                "bh_h_gamma_calibrated": self._bh_h_gamma_calibrated,
+                "structured_output_clamped_steps": 0,
+                "ssm_rollback_unsafe_clamped": self._ssm_rollback_unsafe_clamped,
+                "ssm_unsafe_reasons": list(self._ssm_unsafe_reasons),
+            }
+
+        def _load_universal_header_weights(self) -> None:
+            """Load the frozen universal checkpoint (`byte_horizon_v2` / `v1` auto-detected, or legacy `AFHeader`)."""
+            if self.header is not None or self.bh_header is not None:
+                return
+            ckpt_path = Path(self.header_ckpt)
+            if not ckpt_path.exists() and self.requested_arch != "af_v1":
+                fetched = fetch_verified_hub_artifact(
+                    "byte_horizon_v2.safetensors",
+                    local_candidates=(ckpt_path,),
+                )
+                if fetched is not None:
+                    ckpt_path = fetched
+                    self.header_ckpt = str(fetched)
+            if not ckpt_path.exists():
+                logger.warning("UniSpec header checkpoint missing (%s); Tier-2 disabled.", ckpt_path)
+                return
+
+            arch = read_checkpoint_architecture(ckpt_path)
+            if arch in ("byte_horizon_v1", "byte_horizon_v2"):
+                self.is_byte_horizon = True
+                if not self.anchor_frame_dir_explicit and not Path(self.anchor_frame_dir).exists():
+                    fetched_pmi = fetch_verified_hub_artifact("prefix_cone_pmi.safetensors")
+                    fetched_anchors = fetch_verified_hub_artifact("anchors.json")
+                    if fetched_pmi is not None and fetched_anchors is not None:
+                        self.anchor_frame_dir = str(fetched_pmi.parent)
+                    else:
+                        _repo_root = Path(__file__).resolve().parents[2]
+                        pmi_dir = _repo_root / "benchmarks" / "artifacts" / "af_header" / "anchor_frame_prefix_cone_pmi"
+                        pc_dir = _repo_root / "benchmarks" / "artifacts" / "af_header" / "anchor_frame_prefix_cone"
+                        if pmi_dir.exists():
+                            self.anchor_frame_dir = str(pmi_dir)
+                        elif pc_dir.exists():
+                            self.anchor_frame_dir = str(pc_dir)
+                self.bh_header, _bh_meta = ByteHorizonHeader.from_checkpoint(
+                    ckpt_path, device=self.device, dtype=torch.bfloat16
+                )
+                bh_cfg = self.bh_header.cfg
+                self.bh_ring = SlottedByteHorizonRing(
+                    ring_bytes=bh_cfg.ring_bytes,
+                    max_anchors=bh_cfg.max_anchors_in_ring,
+                    max_num_seqs=self.max_num_reqs,
+                    device=self.device,
+                    dtype=torch.bfloat16,
+                )
+                self._bh_max_push_toks = 96 if bh_cfg.ring_bytes >= 256 else 32
+                self._bh_tok_pos = torch.arange(
+                    self._bh_max_push_toks, dtype=torch.long, device=self.device
+                ).unsqueeze(0)
+                self.stats["architecture"] = str(bh_cfg.architecture)
+                self.stats["hidden_projection_mode"] = str(bh_cfg.hidden_projection_mode)
+                self.stats["checkpoint_stage"] = str(_bh_meta.get("stage", "unknown"))
+                if _bh_meta.get("stage") == "stage1_zero_llm_pmi_only" and self._bh_h_gamma_mode == "auto":
+                    self._bh_h_gamma = 0.0
+                    self._bh_h_gamma_calibrated = True
+                return
+
+            cfg = AFHeaderConfig(
+                dim=512,
+                num_blocks=3,
+                num_heads=8,
+                intermediate_size=3072,
+                history_ring_len=8,
+                max_draft_len=max(8, self.num_speculative_steps),
+                stitch_noise_std=0.0,
+                cold_start_init_logit=1.5,
+            )
+            self.header = AFHeader(cfg).to(device=self.device, dtype=torch.bfloat16).eval()
+            self.header.load_universal_checkpoint(ckpt_path, device=self.device)
+            self.header.to(dtype=torch.bfloat16).eval()
+
+            if self.slora_path and Path(self.slora_path).exists():
+                self.slora_pool = TenantSLoRAPool(
+                    num_blocks=cfg.num_blocks,
+                    dim=cfg.dim,
+                    intermediate_size=cfg.intermediate_size,
+                    rank=8,
+                    max_adapters=16,
+                    device=self.device,
+                    dtype=torch.bfloat16,
+                )
+                self.default_adapter_slot = self.slora_pool.hot_pull_tenant_adapter(
+                    self.default_tenant_id, self.slora_path
+                )
+
+        def _resolve_tokenizer_for_vllm_config(self) -> tuple[Any, str]:
+            """Load tokenizer from `model_config.tokenizer` (GGUF-safe!) falling back to `model`."""
+            from transformers import AutoTokenizer
+
+            model_cfg = getattr(self.vllm_config, "model_config", None)
+            model_name = str(getattr(model_cfg, "model", "") or "")
+            tok_name = str(getattr(model_cfg, "tokenizer", None) or model_name)
+            tok_rev = getattr(model_cfg, "tokenizer_revision", None)
+            tok_kwargs: dict[str, Any] = {"trust_remote_code": True}
+            if tok_rev is not None:
+                tok_kwargs["revision"] = tok_rev
+            tokenizer = AutoTokenizer.from_pretrained(tok_name, **tok_kwargs)
+            return tokenizer, (model_name or tok_name)
+
+        @torch.inference_mode()
+        def mount_from_target_model(
+            self,
+            target_model: Any,
+            *,
+            tokenizer: Any | None = None,
+            force_probe_lm_head: bool = False,
+        ) -> bool:
+            """Compile the analytical anchor bridge directly from live GPU `target_model` weights
+            inside `GPUModelRunner.load_model()` (ZERO disk `*.safetensors` reads!).
+
+            Handles unquantized, `awq_marlin`, `gptq_marlin`, `compressed_tensors`, FP8,
+            `vllm-gguf-plugin`, VLM `*ForConditionalGeneration`, LoRA-wrapped `base_layer`,
+            and `TP > 1` sharded models uniformly with `0 B` extra `e_up` VRAM.
+            """
+            if not self.enable_tier2 or target_model is None:
+                return False
+            self._load_universal_header_weights()
+            frame_dir = Path(self.anchor_frame_dir)
+            if (self.header is None and self.bh_header is None) or not frame_dir.exists():
+                return False
+
+            model_cfg = getattr(self.vllm_config, "model_config", None) if self.vllm_config is not None else None
+            if tokenizer is None:
+                if model_cfg is None:
+                    return False
+                tokenizer, model_name = self._resolve_tokenizer_for_vllm_config()
+            else:
+                model_name = str(getattr(model_cfg, "model", "live_target") if model_cfg is not None else "live_target")
+
+            self.mount_key = compute_vllm_mount_key(self.vllm_config, tokenizer)
+            emb_leaf = _extract_vllm_embed_leaf(target_model)
+            lm_leaf = _extract_vllm_lm_head_leaf(target_model)
+            if lm_leaf is None or emb_leaf is None:
+                logger.warning("UniSpec could not locate live embed_tokens / lm_head on %s; falling back.", model_name)
+                return False
+
+            # Infer target hidden dimension from lm_leaf / emb_leaf / hf_text_config
+            hf_txt = getattr(model_cfg, "hf_text_config", None) if model_cfg is not None else None
+            hidden_size = int(
+                getattr(lm_leaf, "embedding_dim", 0)
+                or getattr(lm_leaf, "in_features", 0)
+                or getattr(emb_leaf, "embedding_dim", 0)
+                or getattr(hf_txt, "hidden_size", 0)
+                or (lm_leaf.weight.shape[1] if isinstance(getattr(lm_leaf, "weight", None), torch.Tensor) and lm_leaf.weight.ndim == 2 else 0)
+            )
+            if hidden_size <= 0:
+                return False
+
+            softcap = getattr(hf_txt, "final_logit_softcapping", None)
+            _n_org_meta, _v_off_meta, global_vocab_size, _tp_sz_meta, _tp_rk_meta, _tp_grp_meta = (
+                _get_lm_head_shard_meta(lm_leaf)
+            )
+            frame = AnchorFrame.load(frame_dir)
+
+            # Byte-Horizon (`byte_horizon_v1`) zero-W_up live mount path:
+            # Prefix-Cone Bridge (`~5 MB`, `0 B` `W_up`) + `GpuBpeAutomaton` (`~12-21 MB`)!
+            if self.is_byte_horizon and self.bh_header is not None:
+                prefix_bytes = [s.encode("latin-1") for s in frame.anchors]
+                decodable_mask = get_decodable_text_token_mask(tokenizer, global_vocab_size)
+                t_ids = map_prefix_cone_to_tokenizer(
+                    prefix_bytes, tokenizer, global_vocab_size, decodable_mask=decodable_mask
+                )
+                (
+                    lm_anchor_rows,
+                    lm_weight_view,
+                    w_up_projector,
+                    n_org,
+                    _vocab_offset,
+                    global_vocab_size,
+                    tp_size,
+                    _tp_rank,
+                    _tp_pg,
+                    used_probe,
+                ) = probe_vllm_lm_head_anchors_and_projector(
+                    lm_leaf,
+                    hidden_size=hidden_size,
+                    target_token_ids=t_ids,
+                    device=self.device,
+                    dtype=torch.bfloat16,
+                    chunk_size=512,
+                    force_probe=force_probe_lm_head,
+                )
+                emb_w = getattr(emb_leaf, "weight", None)
+                lm_w = getattr(lm_leaf, "weight", None)
+                is_tied = (emb_leaf is lm_leaf) or (
+                    isinstance(emb_w, torch.Tensor)
+                    and isinstance(lm_w, torch.Tensor)
+                    and emb_w.data_ptr() == lm_w.data_ptr()
+                    and emb_w.shape == lm_w.shape
+                )
+                emb_scale = float(getattr(emb_leaf, "embed_scale", 1.0) or 1.0)
+                self.target_embed_scale = emb_scale if emb_scale > 0.0 else 1.0
+                br = solve_prefix_cone_mount_bridge(
+                    frame,
+                    tokenizer=tokenizer,
+                    lm_head_weight=lm_weight_view,
+                    lm_anchor_rows=lm_anchor_rows,
+                    target_token_ids=t_ids,
+                    vocab_size=global_vocab_size,
+                    model_id=model_name,
+                    device=self.device,
+                )
+                self.bh_bridge = br
+                self.bh_lm_weight_view = lm_weight_view if tp_size <= 1 else None
+                self.target_embed_module = emb_leaf
+                self.target_embed_w = _extract_raw_gpu_embed_weight(
+                    target_model, vocab_size=global_vocab_size, hidden_size=hidden_size
+                )
+                if self.bh_lm_weight_view is None and (not is_tied) and w_up_projector is not None:
+                    self.bh_u_table = w_up_projector(br["pi_out_unit"].float()).to(
+                        device=self.device, dtype=torch.bfloat16
+                    )
+                else:
+                    self.bh_u_table = None
+                self.bh_automaton = GpuBpeAutomaton.compile_from_hf_tokenizer(
+                    tokenizer, vocab_size=global_vocab_size, device=self.device
+                )
+                del lm_anchor_rows
+                if used_probe and self.device.type == "cuda":
+                    torch.cuda.empty_cache()
+                self._fused_b1_bh_graphs.clear()
+                self._bh_graph_buckets.clear()
+                self._mount_source = "live_vllm_prefix_cone_probe"
+                self._lm_head_probed_via_identity = bool(used_probe)
+                self.stats["architecture"] = str(self.bh_header.cfg.architecture)
+                self.stats["mount_source"] = self._mount_source
+                self.stats["mount_key"] = self.mount_key
+                self.stats["hidden_projection_mode"] = str(self.bh_header.cfg.hidden_projection_mode)
+                self.stats["lm_head_probed_via_identity"] = self._lm_head_probed_via_identity
+                self.stats["w_up_bytes"] = 0
+                self.stats["automaton_mb"] = round(self.bh_automaton.nbytes / 1e6, 2)
+                self.stats["r2_out"] = br["r2_out"]
+                logger.info(
+                    "UniSpec ByteHorizon live-mounted on %s (r2_out=%.3f, r2_in=%.3f, automaton=%.1fMB, 0B W_up, probed_lm=%s, tp=%d, mount=%.1fms)",
+                    model_name,
+                    br["r2_out"],
+                    br["r2_in"],
+                    self.bh_automaton.nbytes / 1e6,
+                    used_probe,
+                    tp_size,
+                    br["mount_ms"],
+                )
+                return True
+
+            a_idx, t_ids, blens = fast_match_tokenizer_anchors(frame, tokenizer, global_vocab_size)
+            t_ids_gpu = torch.as_tensor(t_ids, dtype=torch.long, device=self.device)
+
+            # Two-pass zero-W_lm_local probe: Pass 1 extracts ONLY `<= 16,384` anchor columns,
+            # Pass 2 computes `(W_LM @ Pi_out_unit)` in ONE 512-row `quant_method.apply` call!
+            (
+                lm_anchor_rows,
+                lm_weight_view,
+                w_up_projector,
+                n_org,
+                vocab_offset,
+                global_vocab_size,
+                tp_size,
+                tp_rank,
+                tp_pg,
+                used_probe,
+            ) = probe_vllm_lm_head_anchors_and_projector(
+                lm_leaf,
+                hidden_size=hidden_size,
+                target_token_ids=t_ids,
+                device=self.device,
+                dtype=torch.bfloat16,
+                chunk_size=512,
+                force_probe=force_probe_lm_head,
+            )
+
+            # Extract anchor input embeddings `E_S` (`<= 16,384` IDs ONLY, never full V!)
+            emb_w = getattr(emb_leaf, "weight", None)
+            lm_w = getattr(lm_leaf, "weight", None)
+            is_tied = (emb_leaf is lm_leaf) or (
+                isinstance(emb_w, torch.Tensor)
+                and isinstance(lm_w, torch.Tensor)
+                and emb_w.data_ptr() == lm_w.data_ptr()
+                and emb_w.shape == lm_w.shape
+            )
+            emb_scale = float(getattr(emb_leaf, "embed_scale", 1.0) or 1.0)
+            self.target_embed_scale = emb_scale if emb_scale > 0.0 else 1.0
+            if is_tied:
+                embed_anchor_rows = lm_anchor_rows
+            else:
+                raw_emb_s = emb_leaf(t_ids_gpu)
+                if self.target_embed_scale != 1.0:
+                    raw_emb_s = raw_emb_s / self.target_embed_scale
+                embed_anchor_rows = raw_emb_s.to(device=self.device, dtype=torch.bfloat16)
+
+            self.bridge = solve_analytical_mount_bridge(
+                frame,
+                model_id=model_name,
+                embed_weight=None,
+                lm_head_weight=lm_weight_view,
+                anchor_indices=a_idx,
+                target_token_ids=t_ids,
+                utf8_byte_lens=blens,
+                quant_mode=self.quant_mode,  # type: ignore[arg-type]
+                logit_softcap=float(softcap) if softcap else None,
+                vocab_offset=vocab_offset,
+                global_vocab_size=global_vocab_size,
+                local_vocab_size=n_org,
+                tp_rank=tp_rank,
+                tp_world_size=tp_size,
+                tp_group=tp_pg,
+                device=self.device,
+                build_gpu_embed_proj=False,
+                lm_anchor_rows=lm_anchor_rows,
+                embed_anchor_rows=embed_anchor_rows,
+                w_up_projector=w_up_projector,
+            )
+            eff_proj_mode = (
+                self.hidden_projection_mode_override
+                or (self.header.cfg.hidden_projection_mode if self.header is not None else "linear_pi_in")
+            )
+            if eff_proj_mode == "whitened_ortho":
+                self.bridge.hidden_projection_mode = "whitened_ortho"
+            elif eff_proj_mode == "tail_clamped" and self.bridge.tail_clamped is not None:
+                self.bridge.hidden_projection_mode = "tail_clamped"
+                if self.header is not None:
+                    self.bridge.tail_clamped.beta = float(self.header.cfg.tail_clamp_beta)
+            else:
+                self.bridge.hidden_projection_mode = "linear_pi_in"
+            self.stats["hidden_projection_mode"] = self.bridge.hidden_projection_mode
+
+            del lm_anchor_rows, embed_anchor_rows
+            if used_probe and self.device.type == "cuda":
+                torch.cuda.empty_cache()
+
+            self.target_embed_module = emb_leaf
+            self.target_embed_w = _extract_raw_gpu_embed_weight(
+                target_model,
+                vocab_size=global_vocab_size,
+                hidden_size=hidden_size,
+            )
+            self._graph_pool.clear()
+            self._fused_b1_graphs.clear()
+            self._mount_source = "live_vllm_target_probe"
+            self._lm_head_probed_via_identity = bool(used_probe)
+            self.stats["mount_source"] = self._mount_source
+            self.stats["mount_key"] = self.mount_key
+            self.stats["lm_head_probed_via_identity"] = self._lm_head_probed_via_identity
+            self.stats["embed_source"] = (
+                "live_target_gpu_embed_tokens"
+                if self.target_embed_w is not None
+                else "live_target_vocab_parallel_embed_module"
+            )
+            self.stats["exact_pi_emb_on_gpu"] = True
+            logger.info(
+                "UniSpec AF-Header live-mounted on %s (matched=%d, r2_out=%.3f, probed_lm=%s, tp=%d, mount=%.1fms)",
+                model_name,
+                self.bridge.num_matched_anchors,
+                self.bridge.r2_out,
+                used_probe,
+                tp_size,
+                self.bridge.total_mount_ms,
+            )
+            return True
+
+        def _try_mount_from_vllm_config(self) -> None:
+            """Standalone disk-safetensors fallback (used only if `on_target_model_loaded` is never invoked)."""
+            if (self.header is not None and self.bridge is not None) or (
+                self.bh_header is not None and self.bh_bridge is not None
+            ):
+                return
+            self._load_universal_header_weights()
+            model_cfg = getattr(self.vllm_config, "model_config", None)
+            if model_cfg is None or (self.header is None and self.bh_header is None):
+                return
+            model_name = getattr(model_cfg, "model", None)
+            if not model_name:
+                return
+            frame_dir = Path(self.anchor_frame_dir)
+            if not frame_dir.exists():
+                return
+
+            tokenizer, _ = self._resolve_tokenizer_for_vllm_config()
+            self.mount_key = compute_vllm_mount_key(self.vllm_config, tokenizer)
+            emb_w_cpu, lm_w_cpu = _load_embed_and_lm_weights_from_checkpoint(model_name, "cpu")
+            vocab_size = int(lm_w_cpu.shape[0])
+            softcap = getattr(getattr(model_cfg, "hf_text_config", None), "final_logit_softcapping", None)
+
+            frame = AnchorFrame.load(frame_dir)
+            if self.is_byte_horizon and self.bh_header is not None:
+                lm_gpu = lm_w_cpu.to(device=self.device, dtype=torch.bfloat16)
+                self.bh_bridge = solve_prefix_cone_mount_bridge(
+                    frame,
+                    tokenizer=tokenizer,
+                    lm_head_weight=lm_gpu,
+                    model_id=str(model_name),
+                    device=self.device,
+                )
+                self.bh_lm_weight_view = lm_gpu
+                self.bh_automaton = GpuBpeAutomaton.compile_from_hf_tokenizer(
+                    tokenizer, vocab_size=vocab_size, device=self.device
+                )
+                del emb_w_cpu, lm_w_cpu
+                self._mount_source = "safetensors_disk_prefix_cone_fallback"
+                self.stats["architecture"] = "byte_horizon_v1"
+                self.stats["mount_source"] = self._mount_source
+                self.stats["mount_key"] = self.mount_key
+                self.stats["hidden_projection_mode"] = "whitened_ortho"
+                self.stats["w_up_bytes"] = 0
+                return
+
+            a_idx, t_ids, blens = fast_match_tokenizer_anchors(frame, tokenizer, vocab_size)
+            self.bridge = solve_analytical_mount_bridge(
+                frame,
+                model_id=str(model_name),
+                embed_weight=emb_w_cpu,
+                lm_head_weight=lm_w_cpu,
+                anchor_indices=a_idx,
+                target_token_ids=t_ids,
+                utf8_byte_lens=blens,
+                quant_mode=self.quant_mode,  # type: ignore[arg-type]
+                logit_softcap=float(softcap) if softcap else None,
+                device=self.device,
+                build_gpu_embed_proj=True,
+            )
+            eff_proj_mode = (
+                self.hidden_projection_mode_override
+                or (self.header.cfg.hidden_projection_mode if self.header is not None else "linear_pi_in")
+            )
+            if eff_proj_mode == "whitened_ortho":
+                self.bridge.hidden_projection_mode = "whitened_ortho"
+            elif eff_proj_mode == "tail_clamped" and self.bridge.tail_clamped is not None:
+                self.bridge.hidden_projection_mode = "tail_clamped"
+                if self.header is not None:
+                    self.bridge.tail_clamped.beta = float(self.header.cfg.tail_clamp_beta)
+            else:
+                self.bridge.hidden_projection_mode = "linear_pi_in"
+            self.stats["hidden_projection_mode"] = self.bridge.hidden_projection_mode
+            del emb_w_cpu, lm_w_cpu
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
+            self._mount_source = "safetensors_disk_fallback"
+            self.stats["mount_source"] = self._mount_source
+            self.stats["mount_key"] = self.mount_key
+
+        def attach_target_embed_weight(self, target_model: Any) -> bool:
+            """Bind live GPU `target_model.get_input_embeddings().weight` (`0 B` extra VRAM)."""
+            if self.bridge is None:
+                return False
+            w = _extract_raw_gpu_embed_weight(
+                target_model,
+                vocab_size=self.bridge.vocab_size,
+                hidden_size=self.bridge.target_hidden_size,
+            )
+            if w is None or w.device != self.device:
+                return False
+            self.target_embed_w = w
+            self._graph_pool.clear()  # Ensure future CUDA graphs capture live GPU embed pointer
+            self._fused_b1_graphs.clear()
+            self.stats["embed_source"] = "live_target_gpu_embed_tokens"
+            self.stats["exact_pi_emb_on_gpu"] = True
+            logger.info(
+                "UniSpec bound live target GPU embed_tokens.weight %s (0 B extra VRAM, exact Pi_emb).",
+                tuple(w.shape),
+            )
+            return True
+
+        def install_v2_rejection_sampler_hook(self, rejection_sampler: Any) -> bool:
+            """Wrap `rejection_sampler.__call__` to capture GPU `top16` verifier logprobs for `runtime_v2`
+            directly from raw verify `logits` before rejected rows are discarded (zero IPC, zero host sync)."""
+            if rejection_sampler is None or self._v2_shim is None or not self._v2_shim.runtime.is_tp_master:
+                return False
+            if getattr(rejection_sampler, "_unispec_v2_hooked", False):
+                return True
+            cls = type(rejection_sampler)
+            orig_call = cls.__call__
+            spec_ref = self
+
+            self._v2_topk_step_ctr: int = 0
+
+            def _wrapped_v2_call(rs_self: Any, logits: torch.Tensor, input_batch: Any, draft_logits: Any = None) -> Any:
+                out = orig_call(rs_self, logits, input_batch, draft_logits)
+                if (
+                    getattr(rs_self, "_unispec_v2_spec", None) is spec_ref
+                    and spec_ref._v2_shim is not None
+                    and spec_ref._v2_shim.runtime.cfg.enable_online_training
+                    and logits is not None
+                    and logits.numel() > 0
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    try:
+                        # Continuous low-overhead top16 Soft-KL tap:
+                        # Cold warmup (swaps < 20): every step at B<=8, every 4th at B>8 (up to 4 rows)
+                        # Steady-state (swaps >= 20): every 8th step on up to 4 rows (<0.05 ms amortized)
+                        n_r = int(getattr(input_batch, "num_reqs", 0) or 0)
+                        spec_ref._v2_topk_step_ctr += 1
+                        tr_v2 = spec_ref._v2_shim.runtime.trainer
+                        warm_swaps = int(getattr(tr_v2, "_swaps_applied", 0)) if tr_v2 is not None else 0
+                        stride = 8 if warm_swaps >= 20 else (4 if n_r > 8 else 1)
+                        if stride > 1 and (spec_ref._v2_topk_step_ctr % stride) != 0:
+                            return out
+                        if n_r > 0 and (
+                            getattr(spec_ref, "_v2_first_real_req_ema", None) is not None
+                            or not any(
+                                str(r).startswith(("dummy", "__dummy", "warmup", "cmpl-warmup"))
+                                for r in (getattr(input_batch, "req_ids", None) or ())[:n_r]
+                            )
+                        ):
+                            cu = getattr(input_batch, "cu_num_logits", None)
+                            if cu is None:
+                                cu = getattr(input_batch, "query_start_loc", None)
+                            if cu is not None and cu.numel() > n_r:
+                                k_win = spec_ref.num_speculative_steps + 1
+                                n_take = min(n_r, 4)
+                                starts = cu[:n_take].to(device=logits.device, dtype=torch.long)
+                                offs = torch.arange(k_win, device=logits.device, dtype=torch.long).unsqueeze(0)
+                                row_idx = (starts.unsqueeze(1) + offs).clamp(0, logits.shape[0] - 1)
+                                sel_logits = logits.index_select(0, row_idx.reshape(-1)).view(n_take, k_win, -1)
+                                kk = min(16, int(sel_logits.shape[-1]))
+                                top_v, top_ids = torch.topk(sel_logits.detach(), k=kk, dim=-1)
+                                top_lp = F.log_softmax(top_v.float(), dim=-1)
+                                if n_take == n_r:
+                                    spec_ref._v2_shim._pending_topk_ids = top_ids.to(dtype=torch.int32)
+                                    spec_ref._v2_shim._pending_topk_lp = top_lp.to(dtype=torch.bfloat16)
+                                else:
+                                    pad_ids = torch.full((n_r, k_win, kk), -1, dtype=torch.int32, device=logits.device)
+                                    pad_lp = torch.zeros((n_r, k_win, kk), dtype=torch.bfloat16, device=logits.device)
+                                    pad_ids[:n_take].copy_(top_ids.to(dtype=torch.int32))
+                                    pad_lp[:n_take].copy_(top_lp.to(dtype=torch.bfloat16))
+                                    spec_ref._v2_shim._pending_topk_ids = pad_ids
+                                    spec_ref._v2_shim._pending_topk_lp = pad_lp
+                    except Exception:
+                        pass
+                return out
+
+            if not getattr(cls, "_unispec_v2_cls_wrapped", False):
+                cls.__call__ = _wrapped_v2_call  # type: ignore[method-assign]
+                cls._unispec_v2_cls_wrapped = True
+            rejection_sampler._unispec_v2_spec = self
+            rejection_sampler._unispec_v2_hooked = True
+            logger.info("UniSpec runtime_v2 installed worker-side GPU top16 rejection_sampler tap.")
+            return True
+
+        def install_rejection_sampler_hook(self, rejection_sampler: Any) -> bool:
+            """Wrap `rejection_sampler.__call__` to log BOTH accepted and rejected draft positions
+            into `ShmVerifyRing` before `parse_output` drops rejected slots (`logprobs=None`!)."""
+            if rejection_sampler is None or self.shm_ring is None:
+                return False
+            if getattr(rejection_sampler, "_unispec_shm_hooked", False):
+                return True
+            cls = type(rejection_sampler)
+            orig_call = cls.__call__
+            spec_ref = self
+
+            def _wrapped_call(rs_self: Any, logits: torch.Tensor, input_batch: Any, draft_logits: Any = None) -> Any:
+                out = orig_call(rs_self, logits, input_batch, draft_logits)
+                if getattr(rs_self, "_unispec_speculator", None) is spec_ref and spec_ref.shm_ring is not None:
+                    try:
+                        n_acc, n_rej = extract_verify_logits_to_shm(
+                            spec_ref.shm_ring,
+                            logits,
+                            out,
+                            input_batch,
+                            session_hash=spec_ref.shm_session_hash,
+                            step_counter=spec_ref._verify_step_counter,
+                        )
+                        spec_ref._verify_step_counter += 1
+                        spec_ref.stats["shm_accepted_records"] += n_acc
+                        spec_ref.stats["shm_rejected_records"] += n_rej
+                    except Exception as exc:
+                        logger.warning("UniSpec worker-side ShmVerifyRing hook warning: %s", exc)
+                return out
+
+            if not getattr(cls, "_unispec_cls_call_wrapped", False):
+                cls.__call__ = _wrapped_call  # type: ignore[method-assign]
+                cls._unispec_cls_call_wrapped = True
+            rejection_sampler._unispec_speculator = self
+            rejection_sampler._unispec_shm_hooked = True
+            logger.info("UniSpec installed worker-side pre-parse_output ShmVerifyRing hook.")
+            return True
+
+        def install_draft_tokens_handler_hook(self, draft_tokens_handler: Any) -> bool:
+            """Non-invasively wrap `DraftTokensHandler.set_draft_tokens` so UniSpec's binary `{0, K}`
+            FULL-graph gate and `K = 0` stateful-SSM clamp schedule exact `query_len = 1` vs
+            `query_len = 1 + K` without emitting intermediate `PIECEWISE` widths `{1, 2, 3}`!"""
+            if draft_tokens_handler is None or not hasattr(draft_tokens_handler, "set_draft_tokens"):
+                return False
+            if getattr(draft_tokens_handler, "_unispec_gate_hooked", False):
+                return True
+            orig_set = draft_tokens_handler.set_draft_tokens
+            spec_ref = self
+
+            def _wrapped_set_draft_tokens(input_batch: Any, draft_tokens: torch.Tensor) -> None:
+                if spec_ref._ssm_rollback_unsafe_clamped:
+                    if not getattr(input_batch, "has_structured_output_reqs", False):
+                        for req_id in input_batch.req_ids:
+                            draft_tokens_handler._draft_tokens_by_req[req_id] = 0
+                        return
+                    orig_set(input_batch, draft_tokens[:, :0])
+                    return
+
+                gate_ks = spec_ref._last_binary_gate_k_per_req
+                spec_ref._last_binary_gate_k_per_req = None
+                if getattr(input_batch, "has_structured_output_reqs", False):
+                    if gate_ks is not None and all(int(k) == 0 for k in gate_ks):
+                        orig_set(input_batch, draft_tokens[:, :0])
+                        return
+                    orig_set(input_batch, draft_tokens)
+                    return
+                if (
+                    gate_ks is not None
+                    and len(gate_ks) == len(input_batch.req_ids)
+                ):
+                    if all(int(k) == 0 for k in gate_ks):
+                        orig_set(input_batch, draft_tokens[:, :0])
+                    else:
+                        orig_set(input_batch, draft_tokens)
+                    if hasattr(draft_tokens_handler, "_draft_tokens_by_req"):
+                        dmap = draft_tokens_handler._draft_tokens_by_req
+                        for req_id, k_bin in zip(input_batch.req_ids, gate_ks):
+                            cur_v = dmap.get(req_id)
+                            if isinstance(cur_v, list):
+                                dmap[req_id] = cur_v[: int(k_bin)]
+                            else:
+                                dmap[req_id] = int(k_bin)
+                    return
+                orig_set(input_batch, draft_tokens)
+
+            draft_tokens_handler.set_draft_tokens = _wrapped_set_draft_tokens
+            draft_tokens_handler._unispec_gate_hooked = True
+            logger.info("UniSpec installed binary {0, K} / SSM-clamp DraftTokensHandler hook.")
+            return True
+
+        def on_target_model_loaded(
+            self,
+            target_model: Any,
+            rejection_sampler: Any = None,
+            runner: Any = None,
+        ) -> None:
+            """Invoked automatically by `register_unispec_plugin()` post-hook on `GPUModelRunner.load_model`
+            BEFORE `determine_available_memory()` profiles KV-cache capacity."""
+            self.target_model = target_model
+            self._runner_ref = runner
+            if self.use_runtime_v2:
+                from unispec.engines.vllm_shim import VllmUniSpecShim
+                from unispec.runtime import ReplayConfig, RuntimeConfig
+
+                model_cfg = getattr(self.vllm_config, "model_config", None) if self.vllm_config is not None else None
+                hf_txt = getattr(model_cfg, "hf_text_config", None) if model_cfg is not None else None
+                h_dim = int(getattr(hf_txt, "hidden_size", 0) or 0) or None
+                tok = getattr(runner, "tokenizer", None) if runner is not None else None
+                if tok is None and model_cfg is not None:
+                    from transformers import AutoTokenizer
+
+                    tok = AutoTokenizer.from_pretrained(getattr(model_cfg, "tokenizer", getattr(model_cfg, "model", "")), trust_remote_code=True)
+                k_cap_vals = tuple(sorted({1, 2, 3, int(self.num_speculative_steps)}))
+                rcfg = RuntimeConfig(
+                    max_slots=max(256, int(self.max_num_reqs)),
+                    max_draft_batch=self.runtime_v2_max_draft_batch,
+                    enable_cuda_graphs=True,
+                    eager_capture_on_mount=True,
+                    eager_capture_k=self.num_speculative_steps,
+                    eager_capture_k_values=k_cap_vals,
+                    adapter_cache_dir=self.runtime_v2_adapter_cache_dir,
+                    replay=ReplayConfig(train_only_on_finish=False, lr=1e-3, batch_size=64, fifo_cap=4096, reservoir_cap=2048, train_every_ingests=8, train_steps_per_job=16),
+                    alpha_min=0.0,
+                    enable_knapsack=self.runtime_v2_enable_knapsack,
+                    m_budget=self.runtime_v2_m_budget,
+                    knapsack_min_marginal_gain=self.runtime_v2_min_marginal_gain,
+                    moe_spare_ratio=self.runtime_v2_moe_spare_ratio,
+                    device=str(self.device),
+                )
+                self._v2_shim = VllmUniSpecShim(cfg=rcfg)
+                self._v2_first_real_req_ema: int | None = None
+                self._v2_warmed_rids: set[Any] = set()
+                self._v2_prof_calls: int = 0
+                self._v2_prof_obs_ms: float = 0.0
+                self._v2_prof_prop_ms: float = 0.0
+                par_cfg = getattr(self.vllm_config, "parallel_config", None) if self.vllm_config is not None else None
+                tp_size_v2 = int(getattr(par_cfg, "tensor_parallel_size", 1) or 1)
+                tp_pg_v2 = _resolve_tp_process_group(None, tp_size_v2)
+                model_id_v2 = str(getattr(model_cfg, "model", "") or "") if model_cfg is not None else None
+                self._v2_mount_vram_before_mb = float(torch.cuda.memory_allocated(self.device)) / 1e6 if torch.cuda.is_available() else 0.0
+                self._v2_shim.mount_from_vllm(
+                    tok,
+                    hidden_dim=h_dim,
+                    tp_group=tp_pg_v2,
+                    pretrained_ckpt=self.runtime_v2_ckpt,
+                    adapter_path=self.runtime_v2_adapter,
+                    model_id=model_id_v2,
+                )
+                if runner is not None:
+                    rs_v2 = getattr(runner, "rejection_sampler", None)
+                    if rs_v2 is not None:
+                        self.install_v2_rejection_sampler_hook(rs_v2)
+                    dth_v2 = getattr(runner, "draft_tokens_handler", None)
+                    if dth_v2 is not None:
+                        self.install_draft_tokens_handler_hook(dth_v2)
+                    # Pause AsyncAdapterTrainer across capture_model() and reset warmup noise right after
+                    if hasattr(runner, "capture_model") and not getattr(runner, "_unispec_v2_cap_hooked", False):
+                        orig_cap = runner.capture_model
+                        shim_ref = self._v2_shim
+
+                        def _wrapped_capture_model(*c_args: Any, **c_kwargs: Any) -> Any:
+                            rt_c = shim_ref.runtime
+                            prev_tr = rt_c.cfg.enable_online_training
+                            rt_c.cfg.enable_online_training = False
+                            if rt_c.trainer is not None:
+                                rt_c.trainer.wait_idle()
+                            try:
+                                return orig_cap(*c_args, **c_kwargs)
+                            finally:
+                                if not (rt_c._auto_adapter_path is not None and rt_c._auto_adapter_path.exists()):
+                                    shim_ref.reset_after_warmup()
+                                else:
+                                    shim_ref.slots.reset_all()
+                                    shim_ref._last_proposed_k.zero_()
+                                rt_c.cfg.enable_online_training = prev_tr
+
+                        runner.capture_model = _wrapped_capture_model
+                        runner._unispec_v2_cap_hooked = True
+                self._v2_mount_vram_delta_mb = (
+                    (float(torch.cuda.memory_allocated(self.device)) / 1e6 - self._v2_mount_vram_before_mb)
+                    if torch.cuda.is_available()
+                    else 0.0
+                )
+                if getattr(self, "_v2_stats_path", None):
+                    try:
+                        rt = self._v2_shim.runtime
+                        p_raw = str(self._v2_stats_path)
+                        if "{rank}" in p_raw:
+                            p_out = Path(p_raw.format(rank=rt.tp_rank))
+                        elif rt.tp_rank == 0:
+                            p_out = Path(p_raw)
+                        else:
+                            p_base = Path(p_raw)
+                            p_out = p_base.with_name(f"{p_base.stem}_rank{rt.tp_rank}{p_base.suffix}")
+                        p_out.write_text(
+                            json.dumps(
+                                {
+                                    "tp_rank": int(rt.tp_rank),
+                                    "is_tp_master": bool(rt.is_tp_master),
+                                    "mount_vram_delta_mb": round(float(self._v2_mount_vram_delta_mb), 2),
+                                    "graph_capture_count": int(rt.graph_capture_count),
+                                },
+                                indent=2,
+                            ),
+                            encoding="utf-8",
+                        )
+                    except Exception:
+                        pass
+                logger.info(
+                    "UniSpec runtime_v2 (1D_S2 zero-weight) mounted before profile_run (tp_rank=%d, master=%s, hidden_dim=%s, vram_delta=%.1f MB, graphs=%d).",
+                    self._v2_shim.runtime.tp_rank,
+                    self._v2_shim.runtime.is_tp_master,
+                    h_dim,
+                    self._v2_mount_vram_delta_mb,
+                    self._v2_shim.runtime.graph_capture_count,
+                )
+                return
+            # Estimate target model weight bytes (dense + MoE routed), GDN fraction & hardware-gated
+            # KV-cache bytes/token once at mount for (B, K, mean_L_kv) roofline physics.
+            try:
+                routed_weight_bytes = 0
+                if target_model is not None and hasattr(target_model, "named_parameters"):
+                    total_b = 0
+                    for pname, p in target_model.named_parameters():
+                        pb = int(p.numel()) * int(p.element_size())
+                        total_b += pb
+                        pl = pname.lower()
+                        if ("expert" in pl or "moe" in pl) and ("shared_expert" not in pl) and ("gate" not in pl):
+                            routed_weight_bytes += pb
+                    self._model_weight_bytes = total_b
+                elif target_model is not None and hasattr(target_model, "parameters"):
+                    self._model_weight_bytes = sum(
+                        int(p.numel()) * int(p.element_size()) for p in target_model.parameters()
+                    )
+                model_cfg = getattr(self.vllm_config, "model_config", None) if self.vllm_config is not None else None
+                hf_txt = getattr(model_cfg, "hf_text_config", None) if model_cfg is not None else None
+                quant_name = getattr(model_cfg, "quantization", None) if model_cfg is not None else None
+                cache_cfg = getattr(self.vllm_config, "cache_config", None) if self.vllm_config is not None else None
+                kv_dt = str(getattr(cache_cfg, "cache_dtype", "auto") or "auto").lower()
+                cc = RooflineKSelector._detect_compute_capability(self.device)
+                self._roofline = RooflineKSelector.from_hf_config(
+                    hf_txt,
+                    quantization=quant_name,
+                    kv_cache_dtype=kv_dt,
+                    model_weight_bytes=(int(self._model_weight_bytes) if self._model_weight_bytes else None),
+                    routed_weight_bytes=(routed_weight_bytes if routed_weight_bytes > 0 else None),
+                    compute_capability=cc,
+                    device=self.device,
+                    t_draft_ms=1.53,
+                    t_draft_per_req_ms=0.203,
+                )
+                # Refine GDN layer fraction from live modules if hf_text_config omitted layer_types
+                if self._roofline.gdn_layer_fraction <= 0.0 and target_model is not None and hasattr(target_model, "modules"):
+                    n_gdn_mods = 0
+                    for mod in target_model.modules():
+                        cname = type(mod).__name__.lower()
+                        if any(tag in cname for tag in ("gateddeltanet", "linearattn", "mambamixer", "kimidelt")):
+                            n_gdn_mods += 1
+                    n_tot_layers = int(getattr(hf_txt, "num_hidden_layers", 0) or 0) if hf_txt is not None else 0
+                    if n_gdn_mods > 0 and n_tot_layers > 0:
+                        self._roofline.gdn_layer_fraction = min(1.0, float(n_gdn_mods) / float(n_tot_layers))
+                self._kv_bytes_per_token = int(self._roofline.kv_bytes_per_token)
+                self.stats["roofline_num_experts"] = int(self._roofline.num_experts)
+                self.stats["roofline_gdn_fraction"] = round(float(self._roofline.gdn_layer_fraction), 3)
+                self.stats["roofline_fp8_kv_native"] = bool(self._roofline.is_fp8_kv and self._roofline.has_native_fp8)
+                self.stats["roofline_recommended_k_max"] = int(
+                    self._roofline.recommend_static_k_max(default_k_max=self.num_speculative_steps)
+                )
+            except Exception:
+                pass
+            needs_mount = (self.bh_bridge is None) if self.is_byte_horizon else (self.bridge is None)
+            if self.enable_tier2 and needs_mount:
+                mounted = self.mount_from_target_model(
+                    target_model, force_probe_lm_head=self.force_probe_lm_head
+                )
+                if not mounted and self.vllm_config is not None:
+                    self._try_mount_from_vllm_config()
+                    self.attach_target_embed_weight(target_model)
+            else:
+                self.attach_target_embed_weight(target_model)
+            if rejection_sampler is not None and self.shm_ring is not None:
+                self.install_rejection_sampler_hook(rejection_sampler)
+
+            # Generic kv_cache_spec + stateful-layer speculative rollback safety audit!
+            is_safe, unsafe_reasons = inspect_speculative_state_rollback_safety(
+                self.vllm_config,
+                target_model,
+                runner=runner,
+                num_speculative_tokens=self.num_speculative_steps,
+            )
+            self._ssm_unsafe_reasons = unsafe_reasons
+            self._ssm_rollback_unsafe_clamped = (not is_safe) and (not self._allow_unverified_ssm_spec)
+            self.stats["ssm_rollback_unsafe_clamped"] = self._ssm_rollback_unsafe_clamped
+            self.stats["ssm_unsafe_reasons"] = list(unsafe_reasons)
+            if self._ssm_rollback_unsafe_clamped:
+                logger.warning(
+                    "UniSpec auto-clamping speculation to K=0 (`query_len=1`) to guarantee 100%% greedy parity: %s",
+                    "; ".join(unsafe_reasons),
+                )
+            elif not is_safe:
+                logger.warning(
+                    "UniSpec running with UNISPEC_ALLOW_UNVERIFIED_SSM_SPEC=1 despite unsafe rollback state: %s",
+                    "; ".join(unsafe_reasons),
+                )
+
+            if self.enable_tier2 and self.enable_online_byte_adapter and self.bh_header is not None and self.bh_automaton is not None:
+                try:
+                    self._ensure_online_byte_adapter()
+                except Exception as exc:
+                    logger.warning("UniSpec startup OnlineDecoderAdapter init failed: %s", exc)
+            if self._oc_driver is not None and target_model is not None:
+                try:
+                    emb_w_oc = self.target_embed_w
+                    if emb_w_oc is None:
+                        emb_leaf_oc = _extract_vllm_embed_leaf(target_model)
+                        emb_w_oc = getattr(emb_leaf_oc, "weight", None) if emb_leaf_oc is not None else None
+                    if emb_w_oc is None and hasattr(target_model, "get_input_embeddings"):
+                        emb_mod = target_model.get_input_embeddings()
+                        emb_w_oc = getattr(emb_mod, "weight", None)
+                    lm_leaf_oc = _extract_vllm_lm_head_leaf(target_model)
+                    lm_w_oc = getattr(lm_leaf_oc, "weight", None) if lm_leaf_oc is not None else None
+                    if lm_w_oc is None:
+                        lm_w_oc = emb_w_oc
+                    if emb_w_oc is not None and lm_w_oc is not None:
+                        max_reqs_oc = int(getattr(getattr(self.vllm_config, "scheduler_config", None), "max_num_seqs", 64) or 64)
+                        self._oc_driver.bind_target_weights(emb_w_oc, lm_w_oc, max_num_reqs=max_reqs_oc)
+                        self.stats["online_causal_head_mounted"] = True
+                        logger.info(
+                            "UniSpec OnlineCausalVllmDriver mounted: V=%d, D=%d, max_reqs=%d, k_max=%d",
+                            int(lm_w_oc.shape[0]),
+                            int(lm_w_oc.shape[1]),
+                            max_reqs_oc,
+                            int(self.num_speculative_steps),
+                        )
+                    else:
+                        logger.warning(
+                            "UniSpec OnlineCausalVllmDriver mount skipped: embed_w=%s lm_w=%s on %s",
+                            emb_w_oc is not None,
+                            lm_w_oc is not None,
+                            type(target_model).__name__,
+                        )
+                except Exception as exc:
+                    logger.warning("UniSpec OnlineCausalVllmDriver mount failed: %s", exc)
+            if runner is not None:
+                dth = getattr(runner, "draft_tokens_handler", None)
+                if dth is not None:
+                    self.install_draft_tokens_handler_hook(dth)
+
+        def _project_embed(self, token_ids: torch.Tensor) -> torch.Tensor:
+            """100% on-GPU canonical 512-d embedding lookup with `0 B` extra `e_up` VRAM at any TP:
+              1. Unquantized `TP == 1`: zero-copy `F.embedding` on `self.target_embed_w` -> `@ pi_emb.T`.
+              2. `TP > 1` or packed/GGUF `VocabParallelEmbedding`: calls `self.target_embed_module(ids)`
+                 (natively masking shard bounds & all-reducing across TP) -> `@ pi_emb.T`.
+              3. Standalone detached fallback: `bridge.project_embed_gpu(token_ids)`."""
+            assert self.bridge is not None
+            if self.target_embed_w is not None:
+                return self.bridge.project_embed(self.target_embed_w, token_ids)
+            if self.target_embed_module is not None:
+                safe_ids = token_ids.to(device=self.device, dtype=torch.long).clamp(
+                    0, max(0, self.bridge.vocab_size - 1)
+                )
+                raw = self.target_embed_module(safe_ids)
+                if self.target_embed_scale != 1.0:
+                    raw = raw / self.target_embed_scale
+                return self.bridge.project_embed_rows(raw)
+            return self.bridge.project_embed_gpu(token_ids)
+
+        def init_cudagraph_manager(self, cudagraph_mode: Any) -> None:
+            self.cudagraph_mode = cudagraph_mode
+
+        def _project_bh_hidden(self, h_final: torch.Tensor, win_token_ids: torch.Tensor) -> torch.Tensor:
+            """Whitened hidden projection (`whitened_pi_in` for v2, `whitened_ortho` for v1) with `0 B` `W_up`!"""
+            assert self.bh_bridge is not None and self.bh_header is not None
+            pi_in = self.bh_bridge["pi_in"]
+            if self.bh_header.cfg.hidden_projection_mode == "whitened_pi_in":
+                r2_arg = (
+                    self.bh_bridge.get("r2_out")
+                    if getattr(self.bh_header.cfg, "wiener_r2_scaling", False)
+                    else None
+                )
+                proj = project_hidden_whitened_direct(h_final, pi_in=pi_in, r2_out=r2_arg)
+                if self._bh_h_gamma != 1.0:
+                    proj = (proj.float() * float(self._bh_h_gamma)).to(proj.dtype)
+                return proj
+            pi_out_unit = self.bh_bridge["pi_out_unit"]
+            mu_lm = self.bh_bridge["mu_lm"]
+            if self.bh_lm_weight_view is not None:
+                return project_hidden_whitened_ortho_direct(
+                    h_final,
+                    win_token_ids,
+                    pi_in=pi_in,
+                    pi_out_unit=pi_out_unit,
+                    mu_lm=mu_lm,
+                    lm_head_weight=self.bh_lm_weight_view,
+                )
+            h_t = F.linear(h_final.to(pi_in.dtype), pi_in).float()
+            v_lim = max(0, int(self.bh_bridge["vocab_size"]) - 1)
+            safe_ids = win_token_ids.to(device=self.device, dtype=torch.long).clamp(0, v_lim)
+            if self.bh_u_table is not None:
+                u_win = F.embedding(safe_ids.clamp(0, self.bh_u_table.shape[0] - 1), self.bh_u_table).float()
+            elif self.target_embed_module is not None:
+                w_win = self.target_embed_module(safe_ids)
+                if self.target_embed_scale != 1.0:
+                    w_win = w_win / self.target_embed_scale
+                u_win = ((w_win.to(pi_out_unit.dtype) - mu_lm) @ pi_out_unit).float()
+            else:
+                return F.rms_norm(h_t, (512,)).to(pi_in.dtype)
+            dot = (h_t * u_win).sum(dim=-1, keepdim=True)
+            n2 = (u_win * u_win).sum(dim=-1, keepdim=True) + 1e-6
+            h_perp = h_t - (dot / n2) * u_win
+            return F.rms_norm(h_perp, (512,)).to(pi_in.dtype)
+
+        def _run_bh_forward_core(
+            self,
+            ring_b: torch.Tensor,
+            ring_h: torch.Tensor,
+            ring_m: torch.Tensor,
+            latest_h: torch.Tensor,
+            bonus_blen: torch.Tensor,
+            bonus_ids: torch.Tensor,
+            k_eff_cap: int,
+            *,
+            beam_width: int | None = None,
+            horizon_bytes: int | None = None,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            assert self.bh_header is not None and self.bh_automaton is not None
+            eff_bw = int(beam_width if beam_width is not None else self._resolved_beam_width)
+            eff_h = int(horizon_bytes if horizon_bytes is not None else self.bh_header.cfg.horizon_bytes)
+            # Gather exact `utf8_bytes(bonus_tok)` for boundary-preserving segmentation
+            v_lim = max(0, int(self.bh_automaton.tok_to_bytes_len.shape[0]) - 1)
+            safe_b = bonus_ids.to(device=self.device, dtype=torch.long).clamp(0, v_lim)
+            pref_bytes = self.bh_automaton.tok_to_bytes_table[safe_b]
+            pref_lens = self.bh_automaton.tok_to_bytes_len[safe_b]
+            r2_val = float(self.bh_bridge.get("r2_out", 1.0)) if self.bh_bridge is not None else 0.0
+            use_h = (r2_val >= 0.05) and (float(self._bh_h_gamma) > 0.0)
+            draft_toks, gated_lens, tok_surv, _roll_b = self.bh_header.draft_target_tokens(
+                self.bh_automaton,
+                ring_bytes=ring_b,
+                ring_h=ring_h if use_h else None,
+                ring_h_mask=ring_m if use_h else None,
+                latest_h=latest_h if use_h else None,
+                bonus_byte_len=bonus_blen,
+                k_max=k_eff_cap,
+                fallback_tok_ids=bonus_ids,
+                beam_width=eff_bw,
+                horizon_bytes=eff_h,
+                prefix_bytes=pref_bytes,
+                prefix_lens=pref_lens,
+                break_even_thresholds=None,
+            )
+            gate_open = ByteHorizonHeader.compute_binary_gate_open(
+                tok_surv, k_max=k_eff_cap, break_even_gain=self.binary_gate_break_even_gain
+            )
+            prev_surv = torch.cat(
+                [torch.ones((tok_surv.shape[0], 1), dtype=torch.float32, device=tok_surv.device), tok_surv[:, :-1]],
+                dim=1,
+            )
+            cond_surv = (tok_surv / prev_surv.clamp(min=1e-6)).clamp(0.0, 1.0)
+            k_ar = torch.arange(k_eff_cap, device=tok_surv.device).unsqueeze(0)
+            # Penalty-safe distinct padding: pad short 1..K-1 drafts with distinct valid IDs
+            # `(last_tok + 1 + offset) % V` instead of repeating `last_tok` so repetition_penalty
+            # / frequency_penalty never bias verify slots 1..K-1 while preserving FULL CUDA graphs!
+            draft_toks = penalty_safe_pad_token_ids(
+                draft_toks, gated_lens, vocab_lim=max(2, int(self.bh_automaton.tok_to_bytes_len.shape[0]) - 1)
+            )
+            cond_surv = torch.where(k_ar < gated_lens.unsqueeze(1), cond_surv, torch.zeros_like(cond_surv))
+            return draft_toks, gated_lens, cond_surv, gate_open
+
+        def _run_fused_b1_bh(
+            self,
+            h_gather: torch.Tensor,
+            tok_gather: torch.Tensor,
+            win_tok_gather: torch.Tensor,
+            num_new_toks: torch.Tensor,
+            num_new_h: torch.Tensor,
+            slots: torch.Tensor,
+            bonus_ids: torch.Tensor,
+            k_eff_cap: int,
+            *,
+            accumulate_stats: bool = True,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            assert self.bh_ring is not None and self.bh_automaton is not None
+            new_h = self._project_bh_hidden(h_gather, win_tok_gather)
+            ring_b, ring_h, ring_m, latest_h, bonus_blen = self.bh_ring.push_and_gather_gpu(
+                slots, tok_gather, num_new_toks, new_h, num_new_h, bonus_ids, self.bh_automaton
+            )
+            draft_toks, emit_lens, cond_surv, gate_open = self._run_bh_forward_core(
+                ring_b, ring_h, ring_m, latest_h, bonus_blen, bonus_ids, k_eff_cap
+            )
+            if accumulate_stats:
+                tl = emit_lens[:1].to(torch.int64).clamp(0, self.num_speculative_steps)
+                self._gpu_t2_k_hist.scatter_add_(0, tl, self._gpu_ones_1)
+                self._gpu_t2_conf_tokens.add_(tl)
+                self._gpu_t2_trunc_zero.add_((tl == 0).to(torch.int64))
+            return draft_toks, cond_surv, gate_open
+
+        def _get_or_capture_fused_b1_bh_graph(self, k_eff_cap: int) -> _FusedB1ByteHorizonGraph | None:
+            if (
+                not self.enable_cudagraph
+                or self.device.type != "cuda"
+                or self.bh_header is None
+                or self.bh_bridge is None
+                or self.bh_automaton is None
+                or self.bh_ring is None
+            ):
+                return None
+            key = (int(k_eff_cap), id(self.bh_automaton))
+            g = self._fused_b1_bh_graphs.get(key)
+            if g is not None:
+                return g
+            try:
+                saved_head = self.bh_ring.head[0].clone()
+                saved_filled = self.bh_ring.filled[0].clone()
+                saved_m = self.bh_ring.m_buf[0].clone()
+                g = _FusedB1ByteHorizonGraph(
+                    hidden_size=int(self.bh_bridge["hidden_size"]),
+                    k_steps=k_eff_cap,
+                    device=self.device,
+                    max_push_toks=self._bh_max_push_toks,
+                ).capture(self._run_fused_b1_bh)
+                self.bh_ring.head[0].copy_(saved_head)
+                self.bh_ring.filled[0].copy_(saved_filled)
+                self.bh_ring.m_buf[0].copy_(saved_m)
+                self._fused_b1_bh_graphs[key] = g
+                return g
+            except Exception as exc:
+                logger.warning("UniSpec fused B=1 ByteHorizon graph fell back to split: %s", exc)
+                return None
+
+        def _get_or_capture_bh_graph(
+            self, batch_size: int, k_eff_cap: int
+        ) -> tuple[_BHHeaderGraphBucket | None, int | None]:
+            if (
+                not self.enable_cudagraph
+                or self.device.type != "cuda"
+                or self.bh_header is None
+                or self.bh_automaton is None
+            ):
+                return None, None
+            b_cap = _AFHeaderGraphPool.bucket_for(batch_size)
+            if b_cap is None:
+                return None, None
+            key = (b_cap, int(k_eff_cap))
+            g = self._bh_graph_buckets.get(key)
+            if g is not None:
+                return g, b_cap
+            try:
+                g = _BHHeaderGraphBucket(
+                    batch_cap=b_cap,
+                    k_steps=k_eff_cap,
+                    ring_bytes=self.bh_header.cfg.ring_bytes,
+                    device=self.device,
+                ).capture(self._run_bh_forward_core)
+                self._bh_graph_buckets[key] = g
+                return g, b_cap
+            except Exception as exc:
+                logger.warning("UniSpec bucketed ByteHorizon graph fell back to eager: %s", exc)
+                return None, None
+
+        def capture(self) -> None:
+            self._vllm_capture_done = True
+            # Pre-capture roofline-active B in {1, 2, 4} CUDA graphs + fused B=1 graph!
+            if self.is_byte_horizon:
+                if (
+                    self.enable_cudagraph
+                    and self.enable_tier2
+                    and self.device.type == "cuda"
+                    and self.bh_header is not None
+                    and self.bh_bridge is not None
+                    and self.bh_automaton is not None
+                ):
+                    k_max = self.num_speculative_steps
+                    if not self.enable_tier1:
+                        self._get_or_capture_fused_b1_bh_graph(k_max)
+                    for b_cap in (1, 2, 4):
+                        if b_cap <= self.max_num_reqs and k_max > 0:
+                            self._get_or_capture_bh_graph(b_cap, k_max)
+                    for b_cap in _AFHeaderGraphPool.BUCKETS:
+                        b_k = min(k_max, self.batch_scheduler.budget_for_batch(b_cap).k_max)
+                        if b_cap <= self.max_num_reqs and b_k > 0:
+                            self._get_or_capture_bh_graph(b_cap, b_k)
+                return
+            if (
+                self.enable_cudagraph
+                and self.enable_tier2
+                and self.device.type == "cuda"
+                and self.header is not None
+                and self.bridge is not None
+                and (self.target_embed_w is not None or self.target_embed_module is not None)
+            ):
+                k_max = self.num_speculative_steps
+                if not self.enable_tier1:
+                    self._get_or_capture_fused_b1_graph(k_max)
+                for b_cap in _AFHeaderGraphPool.BUCKETS:
+                    b_k = min(k_max, self.batch_scheduler.budget_for_batch(b_cap).k_max)
+                    if b_cap <= self.max_num_reqs and b_k > 0:
+                        self._get_or_capture_graph(b_cap, b_k)
+
+        def _run_fused_b1_ring_and_af(
+            self,
+            h_gather: torch.Tensor,
+            tok_gather: torch.Tensor,
+            win_tok_gather: torch.Tensor,
+            num_new: torch.Tensor,
+            slots: torch.Tensor,
+            bonus_ids: torch.Tensor,
+            adapter_ids: torch.Tensor | None,
+            k_eff_cap: int,
+            *,
+            accumulate_stats: bool = True,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            assert self.bridge is not None and self.header is not None
+            new_h = self.bridge.project_hidden(h_gather, win_token_ids=win_tok_gather)
+            new_e = self._project_embed(tok_gather)
+            new_blen = self.bridge.get_byte_lens(tok_gather)
+            self.history_ring.push_direct_slots_gpu(slots, new_h, new_e, new_blen, num_new)
+            ring_h, ring_e, ring_blen, ring_valid_mask = self.history_ring.gather_direct_slots_gpu(slots)
+            af_out = self._run_af_forward_core(
+                ring_h, ring_e, ring_blen, ring_valid_mask, bonus_ids, adapter_ids, k_eff_cap
+            )
+            if accumulate_stats:
+                tl = af_out.truncated_lengths[:1].to(torch.int64).clamp(0, self.num_speculative_steps)
+                self._gpu_t2_k_hist.scatter_add_(0, tl, self._gpu_ones_1)
+                self._gpu_t2_conf_tokens.add_(tl)
+                self._gpu_t2_trunc_zero.add_((tl == 0).to(torch.int64))
+            return af_out.draft_tokens, af_out.cond_survival
+
+        def _get_or_capture_fused_b1_graph(self, k_eff_cap: int) -> _FusedB1RingAFGraph | None:
+            if not self.enable_cudagraph or self.device.type != "cuda" or self.bridge is None:
+                return None
+            embed_key = id(self.target_embed_w) if self.target_embed_w is not None else id(self.target_embed_module)
+            key = (int(k_eff_cap), int(embed_key))
+            g = self._fused_b1_graphs.get(key)
+            if g is not None:
+                return g
+            try:
+                # Snapshot ring slot 0 before warmup/capture so dummy capture never pollutes live state
+                saved_cnt = self.history_ring.step_counts[0].clone()
+                g = _FusedB1RingAFGraph(
+                    hidden_size=self.bridge.target_hidden_size,
+                    k_steps=k_eff_cap,
+                    device=self.device,
+                    has_slora=(self.slora_pool is not None),
+                    default_adapter_slot=self.default_adapter_slot,
+                ).capture(self._run_fused_b1_ring_and_af)
+                self.history_ring.step_counts[0].copy_(saved_cnt)
+                self._fused_b1_graphs[key] = g
+                return g
+            except Exception as exc:
+                logger.warning("UniSpec fused B=1 ring+AF graph fell back to split graph: %s", exc)
+                return None
+
+        def load_model(self, target_model: Any) -> None:
+            self.on_target_model_loaded(target_model)
+
+        def _run_af_forward_core(
+            self,
+            ring_h: torch.Tensor,
+            ring_e: torch.Tensor,
+            ring_blen: torch.Tensor,
+            ring_valid_mask: torch.Tensor,
+            bonus_ids: torch.Tensor,
+            adapter_ids: torch.Tensor | None,
+            k_eff_cap: int,
+        ) -> Any:
+            assert self.header is not None and self.bridge is not None
+            bonus_e = self._project_embed(bonus_ids)
+            return self.header(
+                self.bridge,
+                ring_h=ring_h,
+                ring_e=ring_e,
+                ring_blen=ring_blen,
+                bonus_e=bonus_e,
+                bonus_token_ids=bonus_ids,
+                num_steps=k_eff_cap,
+                break_even_thresholds=self._thr_gpu[:k_eff_cap],
+                k_max=k_eff_cap,
+                adapter_ids=adapter_ids,
+                slora_pool=self.slora_pool,
+                ring_valid_mask=ring_valid_mask,
+                mode="cluster",
+            )
+
+        def _get_or_capture_graph(
+            self, batch_size: int, k_eff_cap: int
+        ) -> tuple[_AFHeaderGraphBucket | None, int | None]:
+            if not self.enable_cudagraph or self.device.type != "cuda":
+                return None, None
+            try:
+                return self._graph_pool.get_or_capture(
+                    batch_size=batch_size,
+                    k_steps=k_eff_cap,
+                    embed_key=(
+                        id(self.target_embed_w)
+                        if self.target_embed_w is not None
+                        else id(self.target_embed_module)
+                    ),
+                    device=self.device,
+                    has_slora=(self.slora_pool is not None),
+                    default_adapter_slot=self.default_adapter_slot,
+                    run_fn=self._run_af_forward_core,
+                )
+            except Exception as exc:
+                logger.warning("UniSpec bucketed CUDA graph capture fell back to eager: %s", exc)
+                self.enable_cudagraph = False
+                return None, None
+
+        def add_request(self, req_index: int, new_req_data: Any = None) -> None:
+            """Bind or reset slot `req_index` in history ring & Rust Suffix tree."""
+            idx = int(req_index)
+            self.history_ring.clear_direct_slot(idx)
+            if self.bh_ring is not None:
+                self.bh_ring.clear_direct_slot(idx)
+            self._req_ingested_len[idx] = 0
+            if self.suffix_engine is not None:
+                self.suffix_engine.clear_active(self.default_tenant_id, idx)
+            req_id = getattr(new_req_data, "req_id", None) if new_req_data is not None else None
+            if req_id is not None:
+                self._req_id_to_index[str(req_id)] = idx
+
+        def on_requests_finished(self, finished_req_ids: set[str]) -> None:
+            """Promote finished request responses into tenant global suffix store & scrub ring."""
+            if self._v2_shim is not None:
+                if hasattr(self, "_v2_warmed_rids"):
+                    for rid_f in finished_req_ids:
+                        self._v2_warmed_rids.discard(rid_f)
+                self._v2_shim.on_requests_finished_or_preempted(list(finished_req_ids))
+                if getattr(self, "_v2_stats_path", None):
+                    try:
+                        rt = self._v2_shim.runtime
+                        ema_c = int(rt.core.bridge.ema_count.item()) if (rt.core is not None and rt.core.bridge is not None) else 0
+                        swaps = int(rt.trainer._swaps_applied) if rt.trainer is not None else 0
+                        ingested = int(rt.trainer._total_ingested_cpu) if rt.trainer is not None else 0
+                        alpha_e = float(rt.alpha_ema.item()) if rt.alpha_ema is not None else 1.0
+                        p_raw = str(self._v2_stats_path)
+                        if "{rank}" in p_raw:
+                            p_out = Path(p_raw.format(rank=rt.tp_rank))
+                        elif rt.tp_rank == 0:
+                            p_out = Path(p_raw)
+                        else:
+                            p_base = Path(p_raw)
+                            p_out = p_base.with_name(f"{p_base.stem}_rank{rt.tp_rank}{p_base.suffix}")
+                        p_out.write_text(
+                            json.dumps(
+                                {
+                                    "tp_rank": int(rt.tp_rank),
+                                    "is_tp_master": bool(rt.is_tp_master),
+                                    "first_real_req_ema_count": self._v2_first_real_req_ema,
+                                    "ema_count": ema_c,
+                                    "swaps_applied": swaps,
+                                    "total_ingested": ingested,
+                                    "graph_capture_count": int(rt.graph_capture_count),
+                                    "mount_vram_delta_mb": round(float(getattr(self, "_v2_mount_vram_delta_mb", 0.0)), 2),
+                                    "alpha_ema": round(alpha_e, 4),
+                                    "prof_calls": int(getattr(self, "_v2_prof_calls", 0)),
+                                    "avg_observe_ms": round(float(getattr(self, "_v2_prof_obs_ms", 0.0)) / max(1, int(getattr(self, "_v2_prof_calls", 0))), 3),
+                                    "avg_propose_ms": round(float(getattr(self, "_v2_prof_prop_ms", 0.0)) / max(1, int(getattr(self, "_v2_prof_calls", 0))), 3),
+                                },
+                                indent=2,
+                            ),
+                            encoding="utf-8",
+                        )
+                    except Exception:
+                        pass
+                return
+            req_map = getattr(self.req_states, "req_id_to_index", None) if self.req_states is not None else None
+            corpus_dirty = False
+            adapter_feeds_this_cb = 0
+            finished_slots_oc: list[int] = []
+            for rid in sorted(finished_req_ids):
+                req_index = self._req_id_to_index.pop(str(rid), None)
+                if req_index is None and isinstance(req_map, dict):
+                    req_index = req_map.get(rid)
+                if req_index is None:
+                    continue
+                if not str(rid).startswith(("dummy", "__dummy", "warmup")):
+                    finished_slots_oc.append(int(req_index))
+                if self.gpu_suffix is not None and self.req_states is not None and not self.freeze_global_corpus and self.enable_tier1_corpus:
+                    try:
+                        lora_map_f = getattr(self._runner_ref, "_lora_id_by_req_id", None) if self._runner_ref is not None else None
+                        lora_id_f = int(lora_map_f.get(rid, 0) or 0) if isinstance(lora_map_f, dict) else 0
+                        tkey_f = composite_tenant_lora_key(self.default_tenant_id, lora_id_f)
+                        seq_len_f = int(self.req_states.total_len.gpu[req_index].item())
+                        if seq_len_f >= 4:
+                            self.gpu_suffix.ingest_tokens_gpu(
+                                self.req_states.all_token_ids.gpu[req_index, :seq_len_f], tkey_f
+                            )
+                            self._gpu_corpus_tokens += int(seq_len_f)
+                        if (
+                            adapter_feeds_this_cb < 2
+                            and seq_len_f >= 12
+                            and self.enable_online_byte_adapter
+                            and self.bh_header is not None
+                            and self.bh_automaton is not None
+                        ):
+                            self._feed_online_byte_adapter(
+                                self.req_states.all_token_ids.gpu[req_index, :seq_len_f].detach().cpu().tolist(),
+                                tenant_lora_key=tkey_f,
+                            )
+                            adapter_feeds_this_cb += 1
+                    except Exception as exc:
+                        logger.warning("UniSpec online adapter feed error: %s", exc)
+                if self.gpu_suffix is None and self.suffix_engine is not None and self.req_states is not None:
+                    if not self.freeze_global_corpus:
+                        try:
+                            seq_len = int(self.req_states.total_len.gpu[req_index].item())
+                            if seq_len > 0:
+                                toks = (
+                                    self.req_states.all_token_ids.gpu[req_index, :seq_len]
+                                    .detach()
+                                    .cpu()
+                                    .tolist()
+                                )
+                                self._tenant_corpus_tokens.extend(int(t) for t in toks if int(t) >= 0)
+                                if len(self._tenant_corpus_tokens) > 200_000:
+                                    self._tenant_corpus_tokens = self._tenant_corpus_tokens[-200_000:]
+                                corpus_dirty = True
+                        except Exception:
+                            pass
+                    self.suffix_engine.clear_active(self.default_tenant_id, req_index)
+                self._req_ingested_len.pop(req_index, None)
+                self._t2_cooldown.reset_slot(req_index)
+                self.history_ring.clear_direct_slot(req_index)
+                if self.bh_ring is not None:
+                    self.bh_ring.clear_direct_slot(req_index)
+            if corpus_dirty and self.suffix_engine is not None:
+                self.suffix_engine.build_tenant_global(
+                    self.default_tenant_id, self._tenant_corpus_tokens
+                )
+            if self._oc_driver is not None and finished_slots_oc and self._vllm_capture_done:
+                try:
+                    for s_f in finished_slots_oc:
+                        if 0 <= int(s_f) < int(self._prev_oc_has_draft.shape[0]):
+                            self._prev_oc_has_draft[int(s_f)] = False
+                    oc_meta = self._oc_driver.on_requests_finished(
+                        finished_slots_oc, k_graph_depth=max(1, int(self.num_speculative_steps))
+                    )
+                    if oc_meta is not None:
+                        self.stats["online_causal_active"] = bool(oc_meta["active"])
+                        self.stats["online_causal_val_top1"] = float(oc_meta["val_top1"])
+                        self.stats["online_causal_chunks"] = int(oc_meta["chunks"])
+                except Exception as exc:
+                    logger.warning("UniSpec OnlineCausalVllmDriver train step warning: %s", exc)
+            self._flush_stats()
+
+        def _ensure_online_byte_adapter(self) -> None:
+            """Pre-initialize `OnlineDecoderAdapter` + pre-fed UTF-8 manifold replay anchors ONCE at
+            engine startup (eliminating ~450 ms lazy-init latency on the first completed request!)."""
+            if self._online_session is not None or self.bh_header is None or self.bh_automaton is None:
+                return
+            from unispec.session import OnlineDecoderAdapter, UniSpecSession
+
+            with torch.inference_mode(False):
+                sess = UniSpecSession(
+                    device=self.device,
+                    dtype=torch.bfloat16,
+                    enable_tier1=False,
+                    enable_tier2=True,
+                    enable_online_ridge=False,
+                    enable_online_byte_adapter=True,
+                )
+                sess.header = self.bh_header
+                sess.segmenter = self.bh_automaton
+                sess._blen_np = self.bh_automaton.tok_to_bytes_len.detach().cpu().numpy()
+                sess._btbl_np = self.bh_automaton.tok_to_bytes_table.detach().cpu().numpy()
+                sess._base_byte_head_weight = self.bh_header.byte_head.weight.detach().clone()
+                sess._base_byte_head_bias = (
+                    self.bh_header.byte_head.bias.detach().clone()
+                    if self.bh_header.byte_head.bias is not None
+                    else None
+                )
+                sess._base_z_to_dec_weight = self.bh_header.z_to_dec.weight.detach().clone()
+                sess._base_z_to_dec_bias = (
+                    self.bh_header.z_to_dec.bias.detach().clone()
+                    if self.bh_header.z_to_dec.bias is not None
+                    else None
+                )
+                sess.byte_adapter = OnlineDecoderAdapter(
+                    self.bh_header,
+                    lr=sess.adapter_lr,
+                ).to(self.device)
+                # Pre-warm cuDNN GRU backward kernels ONCE at startup (~950 ms) and immediately reset
+                # to exact cold base weights so the first live request batch has ZERO cuDNN backward stall!
+                try:
+                    R = int(self.bh_header.cfg.ring_bytes)
+                    rb_w = torch.randint(32, 122, (16, R), dtype=torch.long, device=self.device)
+                    bl_w = torch.full((16,), 4, dtype=torch.long, device=self.device)
+                    tb_w = torch.randint(32, 122, (16, 16), dtype=torch.long, device=self.device)
+                    sh_w, hi_w = self.bh_header.encode_frozen_slot_context(rb_w, None, None, None, bl_w, horizon_bytes=16)
+                    sess.byte_adapter.update_from_slot_context(self.bh_header, sh_w, hi_w, rb_w, tb_w)
+                    # Reset adapter back to bit-exact cold base weights & steps=0
+                    sess.byte_adapter = OnlineDecoderAdapter(
+                        self.bh_header,
+                        lr=sess.adapter_lr,
+                    ).to(self.device)
+                except Exception:
+                    pass
+                sess.byte_adapter.eval()
+                sess._mounted = True
+                self._online_session = sess
+
+        def _feed_online_byte_adapter(self, token_ids: list[int], *, tenant_lora_key: int = 1) -> None:
+            """Delegate finished-request Tier-2 online adaptation to `UniSpecSession` with 0 us decode overhead.
+
+            Automatically freezes global weight mutation whenever multiple `(tenant_id, lora_id)` keys
+            or multi-LoRA configs share this engine (preventing cross-LoRA drift and acceptance-timing
+            side-channels), and synchronizes weight `.copy_()` explicitly on the graph-replay CUDA stream.
+            """
+            if self.bh_header is None or self.bh_automaton is None:
+                return
+            tkey = int(tenant_lora_key)
+            self._observed_adapter_keys.add(tkey)
+            if len(self._observed_adapter_keys) > 1 and not self._multi_tenant_adapter_frozen:
+                self._multi_tenant_adapter_frozen = True
+                if self._online_session is not None:
+                    replay_stream = torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
+                    self._online_session._multi_tenant_adapter_frozen = True
+                    self._online_session.set_online_adapter_active(False, stream=replay_stream)
+                self.stats["multi_tenant_adapter_frozen"] = True
+            if self._multi_tenant_adapter_frozen:
+                self.stats["multi_tenant_adapter_frozen"] = True
+                return
+            self._ensure_online_byte_adapter()
+            assert self._online_session is not None
+            clean_toks = [int(t) for t in token_ids if int(t) >= 0]
+            if len(clean_toks) >= 12:
+                with torch.inference_mode(False):
+                    self._online_session._ingest_adapter_boundaries(clean_toks)
+                if self._online_session.byte_adapter is not None:
+                    self.stats["online_byte_adapter_steps"] = int(self._online_session.byte_adapter.steps)
+                    self.stats["multi_tenant_adapter_frozen"] = False
+
+        def reset_state(self) -> None:
+            """Reset slotted anchor history, GPU suffix ring, & per-phase stats cleanly."""
+            self.history_ring.reset()
+            if self.bh_ring is not None:
+                self.bh_ring.reset()
+            if self.gpu_suffix is not None:
+                self.gpu_suffix.reset_corpus()
+            self._gpu_corpus_tokens = 0
+            self._live_tau_ema = 1.50
+            self._prev_comp_by_slot.clear()
+            self._req_id_to_index.clear()
+            self._req_ingested_len.clear()
+            self._t2_cooldown.reset_all()
+            self._init_stats()
+            self._flush_stats()
+
+        def _flush_stats(self) -> None:
+            if not self.stats_json_path:
+                return
+            try:
+                hist_cpu = self._gpu_t2_k_hist.detach().cpu().tolist()
+                conf_toks = int(self._gpu_t2_conf_tokens.detach().cpu().item())
+                trunc_zero = int(self._gpu_t2_trunc_zero.detach().cpu().item())
+                out = dict(self.stats)
+                out["tier2_confident_tokens_diag"] = conf_toks
+                out["tier2_truncated_zero_diag"] = trunc_zero
+                out["tier2_k_hist_diag"] = {str(k): int(hist_cpu[k]) for k in range(len(hist_cpu))}
+                # Legacy key alias for backward-compatible dashboards while explicitly distinguishing diag vs verified
+                out["tier2_k_hist"] = out["tier2_k_hist_diag"]
+                t2_h = max(1, int(out["tier2_hits"]))
+                out["mean_tier2_confident_k_diag"] = (
+                    round(float(conf_toks) / t2_h, 4) if out["tier2_hits"] > 0 else 0.0
+                )
+                out["mean_tier2_verified_k"] = (
+                    round(float(out["tier2_verified_tokens"]) / t2_h, 4) if out["tier2_hits"] > 0 else 0.0
+                )
+                if self._oc_driver is not None:
+                    oc_t1_p = int(self._gpu_oc_t1_proposed.detach().cpu().item())
+                    oc_t1_a = int(self._gpu_oc_t1_accepted.detach().cpu().item())
+                    oc_t2_p = int(self._gpu_oc_t2b_proposed.detach().cpu().item())
+                    oc_t2_a = int(self._gpu_oc_t2b_accepted.detach().cpu().item())
+                    oc_t1_k1p = int(self._gpu_oc_t1_k1_proposed.detach().cpu().item())
+                    oc_t1_k1a = int(self._gpu_oc_t1_k1_accepted.detach().cpu().item())
+                    oc_t2_k1p = int(self._gpu_oc_t2b_k1_proposed.detach().cpu().item())
+                    oc_t2_k1a = int(self._gpu_oc_t2b_k1_accepted.detach().cpu().item())
+                    out["oc_t1_slots_proposed"] = oc_t1_p
+                    out["oc_t1_slots_accepted"] = oc_t1_a
+                    out["oc_t1_slot_acc_rate"] = round(float(oc_t1_a) / max(1, oc_t1_p), 4) if oc_t1_p > 0 else 0.0
+                    out["oc_t1_k1_proposed"] = oc_t1_k1p
+                    out["oc_t1_k1_accepted"] = oc_t1_k1a
+                    out["oc_t1_k1_acc_rate"] = round(float(oc_t1_k1a) / max(1, oc_t1_k1p), 4) if oc_t1_k1p > 0 else 0.0
+                    out["oc_t2b_slots_proposed"] = oc_t2_p
+                    out["oc_t2b_slots_accepted"] = oc_t2_a
+                    out["oc_t2b_slot_acc_rate"] = round(float(oc_t2_a) / max(1, oc_t2_p), 4) if oc_t2_p > 0 else 0.0
+                    out["oc_t2b_k1_proposed"] = oc_t2_k1p
+                    out["oc_t2b_k1_accepted"] = oc_t2_k1a
+                    out["oc_t2b_k1_acc_rate"] = round(float(oc_t2_k1a) / max(1, oc_t2_k1p), 4) if oc_t2_k1p > 0 else 0.0
+                p = Path(self.stats_json_path)
+                tmp = p.parent / f"{p.name}.tmp.{os.getpid()}"
+                tmp.write_text(json.dumps(out, indent=2), encoding="utf-8")
+                os.replace(str(tmp), str(p))
+            except OSError:
+                pass
+
+        @torch.inference_mode()
+        def _return_safe_drafts(
+            self, num_reqs: int, max_k: int, *, zero_fill: bool = False
+        ) -> torch.Tensor:
+            """Return an isolated non-negative draft tensor `[num_reqs, max_k]`.
+
+            Upstream vLLM V1 (`model_runner.py:2395`) mutates the returned `draft_tokens`
+            in-place with `-1` whenever `num_spec_tokens < self.num_speculative_steps`
+            (e.g. `BatchRooflineScheduler` `B >= 3 -> K = 0`). Returning a raw view of
+            `self.drafts` would poison `self.drafts` with `-1` and crash `embed_tokens`
+            on the next early-return step (`structured_output`, `ewma_cooldown`, etc.)."""
+            if zero_fill:
+                return torch.zeros((num_reqs, max_k), dtype=self.drafts.dtype, device=self.device)
+            return self.drafts[:num_reqs, :max_k].clamp(min=0).clone()
+
+        def _propose_byte_horizon(
+            self,
+            *,
+            input_batch: Any,
+            last_hidden_states: torch.Tensor,
+            num_sampled: torch.Tensor | None,
+            num_rejected: torch.Tensor | None,
+            idx_mapping: torch.Tensor,
+            last_tok_vec: torch.Tensor,
+            vocab_lim: int,
+            num_reqs: int,
+            k_eff_cap: int,
+            max_k: int,
+            budget: Any,
+        ) -> torch.Tensor:
+            """Zero-W_up Byte-Horizon (`byte_horizon_v1`) `propose()` path (Tier-1 Rust + Tier-2 BH-Header)."""
+            # Helper to gather right-aligned 64-token byte stream & 8-token hidden states lazily on GPU
+            def _gather_bh_inputs(
+                idx_m: torch.Tensor,
+                bonus_v: torch.Tensor,
+                batch_rows: torch.Tensor | None = None,
+            ):
+                q_loc = input_batch.query_start_loc.to(torch.long)
+                if batch_rows is None:
+                    n_r = int(idx_m.shape[0])
+                    s0, s1 = q_loc[:n_r], q_loc[1 : n_r + 1]
+                    n_rej = (
+                        num_rejected[:n_r].to(torch.long)
+                        if num_rejected is not None
+                        else torch.zeros(n_r, dtype=torch.long, device=self.device)
+                    )
+                    has_s = (num_sampled[:n_r] > 0) if num_sampled is not None else None
+                else:
+                    s0, s1 = q_loc[batch_rows], q_loc[batch_rows + 1]
+                    n_rej = (
+                        num_rejected[batch_rows].to(torch.long)
+                        if num_rejected is not None
+                        else torch.zeros(batch_rows.shape[0], dtype=torch.long, device=self.device)
+                    )
+                    has_s = (num_sampled[batch_rows] > 0) if num_sampled is not None else None
+                span = (s1 - s0 - n_rej).clamp(min=1)
+                L_h = span.clamp(max=8)
+                max_t = self._bh_max_push_toks
+                L_tok = span.clamp(max=max_t)
+                if has_s is not None:
+                    L_h = torch.where(has_s, L_h, torch.zeros_like(L_h))
+                    L_tok = torch.where(has_s, L_tok, torch.zeros_like(L_tok))
+                offset_h = (self._ring_pos - (8 - L_h).unsqueeze(1)).clamp(min=0)
+                h_idx = ((s0 + span - L_h).unsqueeze(1) + offset_h).clamp(
+                    0, max(0, last_hidden_states.shape[0] - 1)
+                )
+                h_gather = last_hidden_states[h_idx]  # [B_sub, 8, d_T]
+                all_tok_gpu = self.req_states.all_token_ids.gpu
+                max_col = max(0, all_tok_gpu.shape[1] - 1)
+                seq_lens = self.req_states.total_len.gpu[idx_m].to(torch.long)
+                # Backfill trailing 256B (up to 64 tokens) on un-throttle / stale probe / fresh slot (`filled == 0`)
+                # from vLLM's GPU `all_token_ids` (< 5 us on transition, zero steady-state cost, 0 D2H syncs!)
+                if self.bh_ring is not None:
+                    empty_ring = self.bh_ring.filled[idx_m] == 0
+                    backfill_t = (seq_lens - 1).clamp(min=0, max=max_t)
+                    L_tok = torch.where(empty_ring, torch.maximum(L_tok, backfill_t), L_tok)
+                tok_end = torch.maximum(L_tok, seq_lens - 1)
+                offset_t = (self._bh_tok_pos - (max_t - L_tok).unsqueeze(1)).clamp(min=0)
+                tok_col = ((tok_end - L_tok).unsqueeze(1) + offset_t).clamp(0, max_col)
+                tok_gather = all_tok_gpu[idx_m.unsqueeze(1), tok_col].to(torch.long).clamp(0, vocab_lim)
+                win_col = (tok_col[:, -8:] + 1).clamp(0, max_col)
+                win_tok_gather = all_tok_gpu[idx_m.unsqueeze(1), win_col].to(torch.long).clamp(0, vocab_lim)
+                win_tok_gather[:, -1] = bonus_v
+                return h_gather, tok_gather, win_tok_gather, L_tok, L_h
+
+            def _clear_stale_bh_slots(slots_cpu: Sequence[int]) -> None:
+                if self.bh_ring is None:
+                    return
+                stale = [s for s in slots_cpu if s in self._t2_cooldown.stale_ring_slots]
+                if stale:
+                    for s in stale:
+                        self._t2_cooldown.stale_ring_slots.discard(s)
+                    # Zeros head, filled, m_buf (no stale shifted ring_h anchors!) & latest_h
+                    # so _gather_bh_inputs immediately backfills exact 256B + fresh latest_h!
+                    self.bh_ring.clear_direct_slots_gpu(
+                        torch.tensor(stale, dtype=torch.long, device=self.device)
+                    )
+
+            bh_ready = (
+                self.enable_tier2
+                and budget.allow_neural
+                and self.bh_header is not None
+                and self.bh_bridge is not None
+                and self.bh_automaton is not None
+                and self.bh_ring is not None
+                and self.req_states is not None
+            )
+
+            # 0. Zero-sync CPU EWMA cooldown observation (sync & async_scheduling FIFO + post-trim q + slot-reuse reset)
+            idx_np = getattr(input_batch, "idx_mapping_np", None)
+            if idx_np is not None:
+                req_indices = [int(x) for x in idx_np[:num_reqs]]
+            else:
+                req_indices = idx_mapping.detach().cpu().tolist()
+            req_ids_l = list(getattr(input_batch, "req_ids", ()))
+            comp_np = getattr(self.req_states, "num_computed_tokens_np", None) if self.req_states is not None else None
+            comp_toks_cpu = [
+                int(comp_np[r_i]) if (comp_np is not None and 0 <= r_i < len(comp_np)) else 0
+                for r_i in req_indices
+            ]
+            # Zero-sync live tau EMA from CPU `num_computed_tokens_np` deltas (feeds RooflineKSelector!)
+            for b_i, r_i in enumerate(req_indices):
+                rid = str(req_ids_l[b_i]) if b_i < len(req_ids_l) else str(r_i)
+                cur_c = comp_toks_cpu[b_i]
+                prev_pair = self._prev_comp_by_slot.get(r_i)
+                if prev_pair is not None and prev_pair[0] == rid and cur_c > prev_pair[1]:
+                    step_tau = cur_c - prev_pair[1]
+                    if 1 <= step_tau <= max_k + 1:
+                        self._live_tau_ema = 0.92 * self._live_tau_ema + 0.08 * float(step_tau)
+                self._prev_comp_by_slot[r_i] = (rid, cur_c)
+            # Post-trim draft token counts actually verified on this step (`num_draft_tokens_per_req` from vLLM V1)
+            ndraft_np = getattr(input_batch, "num_draft_tokens_per_req", None)
+            if self._enable_ewma_cooldown:
+                for b_i, r_i in enumerate(req_indices):
+                    rid = str(req_ids_l[b_i]) if b_i < len(req_ids_l) else None
+                    q_act = (
+                        int(ndraft_np[b_i]) + 1
+                        if (ndraft_np is not None and b_i < len(ndraft_np))
+                        else None
+                    )
+                    self._t2_cooldown.observe_step(r_i, rid, comp_toks_cpu[b_i], actual_q_verified=q_act)
+
+            # Skip mid-chunked-prefill steps cleanly: do not fire SlottedByteHorizonRing until final prefill chunk!
+            is_pref_np = getattr(input_batch, "is_prefilling_np", None)
+            if is_pref_np is not None and num_reqs > 0 and all(bool(is_pref_np[b_i]) for b_i in range(min(num_reqs, len(is_pref_np)))):
+                for r_i in req_indices:
+                    self._t2_cooldown.mark_ring_stale(r_i)
+                self._last_binary_gate_k_per_req = [0] * num_reqs
+                return self._return_safe_drafts(num_reqs, max_k, zero_fill=True)
+
+            # One-shot paired-KL gamma* in {0.0, 0.5, 1.0} calibration on the very first prefill (span >= 12)
+            # BEFORE locking into CUDA graphs (~10-15 ms once, 0 ms steady-state, guarantees real_h >= zero_h!).
+            if (
+                not self._bh_h_gamma_calibrated
+                and bh_ready
+                and self.bh_header is not None
+                and self.bh_bridge is not None
+                and self.bh_automaton is not None
+                and self.req_states is not None
+                and float(self.bh_bridge.get("r2_out", 0.0)) >= 0.05
+            ):
+                q_loc_c = input_batch.query_start_loc[: num_reqs + 1].detach().cpu().tolist()
+                for b_c in range(num_reqs):
+                    s0_c, s1_c = int(q_loc_c[b_c]), int(q_loc_c[b_c + 1])
+                    span_c = s1_c - s0_c
+                    if span_c >= 12 and s1_c <= int(last_hidden_states.shape[0]):
+                        r_c = req_indices[b_c]
+                        L_cal = min(64, span_c)
+                        h_cal_raw = last_hidden_states[s1_c - L_cal : s1_c]
+                        # Project with unscaled gamma=1.0 Wiener pi_in
+                        saved_g = self._bh_h_gamma
+                        self._bh_h_gamma = 1.0
+                        try:
+                            # `all_token_ids[tot_c - 1]` is the newly sampled bonus token produced BY `h_cal_raw[-1]`;
+                            # align `tok_cal` 1-to-1 with the prefill input span ending at `tot_c - 1`!
+                            tot_c = int(self.req_states.total_len.gpu[r_c].item())
+                            prefill_end = max(L_cal, tot_c - 1)
+                            tok_cal = self.req_states.all_token_ids.gpu[r_c, prefill_end - L_cal : prefill_end].to(torch.long)
+                            h_cal_proj = self._project_bh_hidden(h_cal_raw, tok_cal)
+                            tgt_next = None
+                            if self.bh_lm_weight_view is not None:
+                                # Exact on-policy target greedy next token argmax(h_t @ W_lm^T)
+                                tgt_next = F.linear(
+                                    h_cal_raw.to(self.bh_lm_weight_view.dtype), self.bh_lm_weight_view
+                                ).argmax(dim=-1)
+                            best_g, losses_g = self.bh_header.calibrate_h_gamma_paired_kl(
+                                self.bh_automaton,
+                                token_ids=tok_cal,
+                                projected_h=h_cal_proj,
+                                target_next_ids=tgt_next,
+                            )
+                            self._bh_h_gamma = float(best_g)
+                            self._bh_h_gamma_losses = losses_g
+                            self._bh_h_gamma_calibrated = True
+                            self.stats["bh_h_gamma"] = self._bh_h_gamma
+                            self.stats["bh_h_gamma_calibrated"] = True
+                            self.stats["bh_h_gamma_losses"] = {str(k): round(v, 5) for k, v in losses_g.items()}
+                            if self._bh_h_gamma != saved_g:
+                                self._fused_b1_bh_graphs.clear()
+                                self._bh_graph_buckets.clear()
+                            logger.info(
+                                "UniSpec paired-KL calibration locked bh_h_gamma=%.2f (losses=%s)",
+                                self._bh_h_gamma,
+                                self.stats["bh_h_gamma_losses"],
+                            )
+                        except Exception as exc:
+                            self._bh_h_gamma = saved_g
+                            self._bh_h_gamma_calibrated = True
+                            logger.debug("UniSpec paired-KL calibration skipped: %s", exc)
+                        break
+
+            # 0.5 ZERO-SYNC GPU-RESIDENT TRITON TIER-1 + FUSED TIER-2 HYBRID PATH (0 `.cpu()` syncs!)
+            if (
+                self.enable_tier1
+                and budget.allow_suffix
+                and self.gpu_suffix is not None
+                and self.req_states is not None
+            ):
+                lora_mapping = getattr(self._runner_ref, "_lora_id_by_req_id", None) if self._runner_ref is not None else None
+                if isinstance(lora_mapping, dict) and lora_mapping:
+                    t1_keys_list = [
+                        composite_tenant_lora_key(
+                            self.default_tenant_id,
+                            int(lora_mapping.get(req_ids_l[b_l], 0) or 0) if b_l < len(req_ids_l) else 0,
+                        )
+                        for b_l in range(num_reqs)
+                    ]
+                    t1_keys_arg: torch.Tensor | int = (
+                        t1_keys_list[0]
+                        if all(k == t1_keys_list[0] for k in t1_keys_list)
+                        else torch.tensor(t1_keys_list, dtype=torch.int64, device=self.device)
+                    )
+                else:
+                    t1_keys_arg = self.default_tenant_id
+
+                t1_drafts, t1_valid, t1_match = self.gpu_suffix.propose_gpu(
+                    self.req_states.all_token_ids.gpu,
+                    self.req_states.total_len.gpu,
+                    idx_mapping,
+                    k_steps=k_eff_cap,
+                    vocab_lim=vocab_lim,
+                    tenant_lora_keys=t1_keys_arg,
+                    use_corpus=self.enable_tier1_corpus,
+                )
+                k_ar_gpu = self._k_ar_i32[:, :k_eff_cap]
+                t1_has_valid = k_ar_gpu < t1_valid.unsqueeze(1)
+
+                # Case A: Tier-1-Only (`enable_tier2=False` or Roofline `tier1_only`): 100% GPU, ~25 us, 0 D2H syncs!
+                if not bh_ready:
+                    self.stats["tier1_hits"] += num_reqs
+                    self._last_binary_gate_k_per_req = None
+                    self.drafts[:num_reqs, :k_eff_cap] = t1_drafts
+                    return self._return_safe_drafts(num_reqs, max_k)
+
+                # Case B: Full Hybrid (GPU Tier-1 + Fused B=1 / Bucketed Tier-2 ByteHorizon, ZERO host syncs!)
+                # Confidence-aware GPU blend:
+                #   - Multi-token suffix match (`t1_match >= 2`): Tier-1 exact suffix always wins.
+                #   - Single-token suffix match (`t1_match == 1`): Tier-1 wins when ByteHorizon survival
+                #     confidence is uncertain (`cond_surv < 0.45`, e.g. CJK/prose/boilerplate), while
+                #     ByteHorizon wins on high-confidence structured syntax (`swe_code`)!
+                if num_reqs == 1:
+                    r0 = req_indices[0]
+                    if self._enable_ewma_cooldown and self._t2_cooldown.is_in_cooldown(r0):
+                        self._t2_cooldown.consume_skip(r0)
+                        self._t2_cooldown.record_step_action(r0, comp_toks_cpu[0], q_submitted=1, tier2_opened=False)
+                        self._last_binary_gate_k_per_req = [0]
+                        self.stats["ewma_cooldown_skips"] += 1
+                        self.stats["binary_gate_closed_steps"] += 1
+                        return self._return_safe_drafts(1, max_k, zero_fill=True)
+                    fg = self._get_or_capture_fused_b1_bh_graph(k_eff_cap)
+                    if fg is not None:
+                        _clear_stale_bh_slots((r0,))
+                        h_g, tok_g, win_g, L_tok, L_h = _gather_bh_inputs(idx_mapping, last_tok_vec)
+                        t2_drafts, cond_surv, gate_open = fg.replay(
+                            h_g, tok_g, win_g, L_tok, L_h, idx_mapping, last_tok_vec
+                        )
+                        t2_clamped = t2_drafts[:, :k_eff_cap].to(torch.int64).clamp(0, vocab_lim)
+                        cs_k = cond_surv[:, :k_eff_cap].float()
+                        # Pure zero-sync GPU probability arbitration: pick Tier-1 iff E[tau_T1] > E[tau_T2]
+                        t1_m_f = t1_match.float()
+                        p_t1 = torch.where(t1_match >= 2, t1_m_f / (t1_m_f + 1.0), torch.zeros_like(t1_m_f))
+                        e_t1 = 1.0 + (torch.pow(p_t1.unsqueeze(1), k_ar_gpu.float() + 1.0) * t1_has_valid.float()).sum(dim=1)
+                        e_t2 = 1.0 + torch.cumprod(cs_k, dim=1).sum(dim=1)
+                        use_t1_mask = (e_t1 > e_t2).unsqueeze(1) & t1_has_valid
+                        self.drafts[:1, :k_eff_cap] = torch.where(use_t1_mask, t1_drafts, t2_clamped)
+                        self.draft_token_confidence_probs[idx_mapping, :k_eff_cap] = cs_k
+                        self._last_binary_gate_k_per_req = (
+                            [k_eff_cap] if (k_eff_cap < max_k or self._enable_ewma_cooldown) else None
+                        )
+                        if self._enable_ewma_cooldown:
+                            self._t2_cooldown.record_step_action(
+                                r0, comp_toks_cpu[0], q_submitted=(1 + k_eff_cap), tier2_opened=True
+                            )
+                        self.stats["tier2_verified_tokens"] += k_eff_cap
+                        self.stats["cuda_graph_replays"] += 1
+                        self.stats["cuda_graph_replays_by_bucket"]["1"] = (
+                            self.stats["cuda_graph_replays_by_bucket"].get("1", 0) + 1
+                        )
+                        self.stats["tier2_hits"] += 1
+                        return self._return_safe_drafts(1, max_k)
+
+                # Multi-request (B >= 2) or eager fallback: bucketed CUDA graph + zero-sync GPU Tier-1 blend!
+                assert self.bh_ring is not None and self.bh_automaton is not None
+                _clear_stale_bh_slots(req_indices)
+                h_g, tok_g, win_g, L_tok, L_h = _gather_bh_inputs(idx_mapping, last_tok_vec)
+                new_h = self._project_bh_hidden(h_g, win_g)
+                ring_b, ring_h, ring_m, latest_h, bonus_blen = self.bh_ring.push_and_gather_gpu(
+                    idx_mapping, tok_g, L_tok, new_h, L_h, last_tok_vec, self.bh_automaton
+                )
+                g, b_cap = self._get_or_capture_bh_graph(num_reqs, k_eff_cap)
+                if g is not None and b_cap is not None:
+                    t2_drafts, emit_lens, cond_surv, gate_open = g.replay(
+                        ring_b, ring_h, ring_m, latest_h, bonus_blen, last_tok_vec
+                    )
+                    self.stats["cuda_graph_replays"] += 1
+                    bk = str(b_cap)
+                    self.stats["cuda_graph_replays_by_bucket"][bk] = (
+                        self.stats["cuda_graph_replays_by_bucket"].get(bk, 0) + 1
+                    )
+                else:
+                    eff_h, eff_bw = ByteHorizonHeader.select_adaptive_horizon_and_beam(
+                        ring_b,
+                        default_beam_width=self._resolved_beam_width,
+                        max_horizon_bytes=int(self.bh_header.horizon_queries.shape[1]),
+                        ascii_horizon_bytes=int(self.bh_header.cfg.horizon_bytes),
+                    )
+                    t2_drafts, emit_lens, cond_surv, gate_open = self._run_bh_forward_core(
+                        ring_b, ring_h, ring_m, latest_h, bonus_blen, last_tok_vec, k_eff_cap,
+                        beam_width=eff_bw, horizon_bytes=eff_h,
+                    )
+                t2_clamped = t2_drafts[:, :k_eff_cap].to(torch.int64).clamp(0, vocab_lim)
+                cs_k = cond_surv[:, :k_eff_cap].float()
+                # Pure zero-sync GPU probability arbitration: pick Tier-1 iff E[tau_T1] > E[tau_T2]
+                t1_m_f = t1_match.float()
+                p_t1 = torch.where(t1_match >= 2, t1_m_f / (t1_m_f + 1.0), torch.zeros_like(t1_m_f))
+                e_t1 = 1.0 + (torch.pow(p_t1.unsqueeze(1), k_ar_gpu.float() + 1.0) * t1_has_valid.float()).sum(dim=1)
+                e_t2 = 1.0 + torch.cumprod(cs_k, dim=1).sum(dim=1)
+                use_t1_mask = (e_t1 > e_t2).unsqueeze(1) & t1_has_valid
+                self.drafts[:num_reqs, :k_eff_cap] = torch.where(use_t1_mask, t1_drafts, t2_clamped)
+                self.draft_token_confidence_probs[idx_mapping, :k_eff_cap] = cs_k
+                self.stats["tier2_hits"] += num_reqs
+                self.stats["tier2_verified_tokens"] += num_reqs * k_eff_cap
+                self._last_binary_gate_k_per_req = (
+                    [k_eff_cap] * num_reqs if (k_eff_cap < max_k or self._enable_ewma_cooldown) else None
+                )
+                if self._enable_ewma_cooldown:
+                    for b_i, r_i in enumerate(req_indices):
+                        self._t2_cooldown.record_step_action(
+                            r_i, comp_toks_cpu[b_i], q_submitted=(1 + k_eff_cap), tier2_opened=True
+                        )
+                return self._return_safe_drafts(num_reqs, max_k)
+
+            # 1. ULTRA-FAST FUSED B=1 TIER-2-ONLY BYTE-HORIZON GRAPH (1 CUDA graph replay!)
+            if (
+                num_reqs == 1
+                and bh_ready
+                and (not self.enable_tier1 or self.suffix_engine is None or not budget.allow_suffix)
+            ):
+                r0 = req_indices[0]
+                if self._enable_ewma_cooldown and self._t2_cooldown.is_in_cooldown(r0):
+                    self._t2_cooldown.consume_skip(r0)
+                    self._t2_cooldown.record_step_action(r0, comp_toks_cpu[0], q_submitted=1, tier2_opened=False)
+                    self._last_binary_gate_k_per_req = [0]
+                    self.stats["ewma_cooldown_skips"] += 1
+                    self.stats["binary_gate_closed_steps"] += 1
+                    return self._return_safe_drafts(1, max_k, zero_fill=True)
+                fg = self._get_or_capture_fused_b1_bh_graph(k_eff_cap)
+                if fg is not None:
+                    _clear_stale_bh_slots((r0,))
+                    h_g, tok_g, win_g, L_tok, L_h = _gather_bh_inputs(idx_mapping, last_tok_vec)
+                    draft_toks, cond_surv, gate_open = fg.replay(
+                        h_g, tok_g, win_g, L_tok, L_h, idx_mapping, last_tok_vec
+                    )
+                    self.drafts[:1, :k_eff_cap] = draft_toks[:, :k_eff_cap].to(torch.int64).clamp(0, vocab_lim)
+                    self.draft_token_confidence_probs[idx_mapping, :k_eff_cap] = cond_surv[:, :k_eff_cap].float()
+                    if self.enable_binary_gate:
+                        is_open = bool(gate_open[0].item())
+                        self._last_binary_gate_k_per_req = [k_eff_cap if is_open else 0]
+                        if self._enable_ewma_cooldown:
+                            self._t2_cooldown.record_step_action(
+                                r0,
+                                comp_toks_cpu[0],
+                                q_submitted=(1 + k_eff_cap) if is_open else 1,
+                                tier2_opened=is_open,
+                                tier2_gate_closed=(not is_open),
+                            )
+                        if is_open:
+                            self.stats["binary_gate_open_steps"] += 1
+                            self.stats["tier2_verified_tokens"] += k_eff_cap
+                        else:
+                            self.stats["binary_gate_closed_steps"] += 1
+                    else:
+                        self._last_binary_gate_k_per_req = (
+                            [k_eff_cap] if (k_eff_cap < max_k or self._enable_ewma_cooldown) else None
+                        )
+                        if self._enable_ewma_cooldown:
+                            self._t2_cooldown.record_step_action(
+                                r0, comp_toks_cpu[0], q_submitted=(1 + k_eff_cap), tier2_opened=True
+                            )
+                        self.stats["tier2_verified_tokens"] += k_eff_cap
+                    self.stats["cuda_graph_replays"] += 1
+                    self.stats["cuda_graph_replays_by_bucket"]["1"] = (
+                        self.stats["cuda_graph_replays_by_bucket"].get("1", 0) + 1
+                    )
+                    self.stats["tier2_hits"] += 1
+                    return self._return_safe_drafts(1, max_k)
+
+            # 2. Tier-2-Only fast path (bucketed B={1,2,4} CUDA graph + lazy W_proj + binary {0, K} gate)
+            if not self.enable_tier1 or self.suffix_engine is None or not budget.allow_suffix:
+                if bh_ready:
+                    if self._enable_ewma_cooldown and all(
+                        self._t2_cooldown.is_in_cooldown(r_i) for r_i in req_indices
+                    ):
+                        for b_i, r_i in enumerate(req_indices):
+                            self._t2_cooldown.consume_skip(r_i)
+                            self._t2_cooldown.record_step_action(
+                                r_i, comp_toks_cpu[b_i], q_submitted=1, tier2_opened=False
+                            )
+                        self._last_binary_gate_k_per_req = [0] * num_reqs
+                        self.stats["ewma_cooldown_skips"] += num_reqs
+                        self.stats["binary_gate_closed_steps"] += num_reqs
+                        return self._return_safe_drafts(num_reqs, max_k, zero_fill=True)
+                    assert self.bh_ring is not None and self.bh_automaton is not None
+                    _clear_stale_bh_slots(req_indices)
+                    h_g, tok_g, win_g, L_tok, L_h = _gather_bh_inputs(idx_mapping, last_tok_vec)
+                    new_h = self._project_bh_hidden(h_g, win_g)
+                    ring_b, ring_h, ring_m, latest_h, bonus_blen = self.bh_ring.push_and_gather_gpu(
+                        idx_mapping, tok_g, L_tok, new_h, L_h, last_tok_vec, self.bh_automaton
+                    )
+                    g, b_cap = self._get_or_capture_bh_graph(num_reqs, k_eff_cap)
+                    if g is not None and b_cap is not None:
+                        draft_toks, emit_lens, cond_surv, gate_open = g.replay(
+                            ring_b, ring_h, ring_m, latest_h, bonus_blen, last_tok_vec
+                        )
+                        self.stats["cuda_graph_replays"] += 1
+                        bk = str(b_cap)
+                        self.stats["cuda_graph_replays_by_bucket"][bk] = (
+                            self.stats["cuda_graph_replays_by_bucket"].get(bk, 0) + 1
+                        )
+                    else:
+                        eff_h, eff_bw = ByteHorizonHeader.select_adaptive_horizon_and_beam(
+                            ring_b,
+                            default_beam_width=self._resolved_beam_width,
+                            max_horizon_bytes=int(self.bh_header.horizon_queries.shape[1]),
+                            ascii_horizon_bytes=int(self.bh_header.cfg.horizon_bytes),
+                        )
+                        draft_toks, emit_lens, cond_surv, gate_open = self._run_bh_forward_core(
+                            ring_b,
+                            ring_h,
+                            ring_m,
+                            latest_h,
+                            bonus_blen,
+                            last_tok_vec,
+                            k_eff_cap,
+                            beam_width=eff_bw,
+                            horizon_bytes=eff_h,
+                        )
+                    self.drafts[:num_reqs, :k_eff_cap] = draft_toks[:, :k_eff_cap].to(torch.int64).clamp(0, vocab_lim)
+                    self.draft_token_confidence_probs[idx_mapping, :k_eff_cap] = cond_surv[:, :k_eff_cap].float()
+                    tl = emit_lens.to(torch.int64).clamp(0, self.num_speculative_steps)
+                    self._gpu_t2_k_hist.scatter_add_(
+                        0, tl, self._gpu_ones_1 if num_reqs == 1 else torch.ones_like(tl)
+                    )
+                    self._gpu_t2_conf_tokens.add_(tl.sum())
+                    self._gpu_t2_trunc_zero.add_((tl == 0).to(torch.int64).sum())
+                    self.stats["tier2_hits"] += num_reqs
+                    if self.enable_binary_gate:
+                        open_list = gate_open.detach().cpu().tolist()
+                        n_open = sum(1 for ok in open_list if ok)
+                        # Batch-uniform {0, K} gating when B > 1 so vLLM V1 never sees mixed query_lens!
+                        batch_open = (n_open * 2 >= num_reqs) if num_reqs > 1 else bool(n_open > 0)
+                        k_batch = k_eff_cap if batch_open else 0
+                        self._last_binary_gate_k_per_req = [k_batch] * num_reqs
+                        if self._enable_ewma_cooldown:
+                            for b_i, r_i in enumerate(req_indices):
+                                self._t2_cooldown.record_step_action(
+                                    r_i,
+                                    comp_toks_cpu[b_i],
+                                    q_submitted=(1 + k_batch),
+                                    tier2_opened=batch_open,
+                                    tier2_gate_closed=(not batch_open),
+                                )
+                        if batch_open:
+                            self.stats["binary_gate_open_steps"] += num_reqs
+                            self.stats["tier2_verified_tokens"] += num_reqs * k_eff_cap
+                        else:
+                            self.stats["binary_gate_closed_steps"] += num_reqs
+                    else:
+                        self._last_binary_gate_k_per_req = (
+                    [k_eff_cap] * num_reqs if (k_eff_cap < max_k or self._enable_ewma_cooldown) else None
+                )
+                        if self._enable_ewma_cooldown:
+                            for b_i, r_i in enumerate(req_indices):
+                                self._t2_cooldown.record_step_action(
+                                    r_i, comp_toks_cpu[b_i], q_submitted=(1 + k_eff_cap), tier2_opened=True
+                                )
+                        self.stats["tier2_verified_tokens"] += num_reqs * k_eff_cap
+                return self._return_safe_drafts(num_reqs, max_k)
+
+            # 3. Tier-1 Rust TenantSuffixEngine + LAZY Tier-2 ByteHorizon fallback (zero W_proj on Tier-1 hits or EWMA skips!)
+            seq_lens_cpu = (
+                self.req_states.total_len.gpu[idx_mapping].detach().cpu().tolist()
+                if self.req_states is not None
+                else [0] * num_reqs
+            )
+
+            # Resolve per-request composite `(tenant_id, lora_int_id)` keys for strict Tier-1 isolation
+            lora_ids_by_row: list[int] = [0] * num_reqs
+            lora_mapping = getattr(self._runner_ref, "_lora_id_by_req_id", None) if self._runner_ref is not None else None
+            if isinstance(lora_mapping, dict):
+                for b_l in range(num_reqs):
+                    rid_l = req_ids_l[b_l] if b_l < len(req_ids_l) else None
+                    if rid_l is not None and rid_l in lora_mapping:
+                        lora_ids_by_row[b_l] = int(lora_mapping[rid_l] or 0)
+
+            tier1_batch_rows: list[int] = []
+            tier2_batch_rows: list[int] = []
+            tier2_req_indices: list[int] = []
+            for b, req_idx in enumerate(req_indices):
+                hit_tier1 = False
+                t1_key = composite_tenant_lora_key(self.default_tenant_id, lora_ids_by_row[b])
+                if self.req_states is not None:
+                    seq_len = int(seq_lens_cpu[b])
+                    prev_len = self._req_ingested_len.get(req_idx, 0)
+                    if seq_len >= 2 or seq_len > prev_len:
+                        tail_start = max(0, seq_len - 64)
+                        fetch_start = min(prev_len, tail_start) if seq_len > prev_len else tail_start
+                        span_toks = (
+                            self.req_states.all_token_ids.gpu[req_idx, fetch_start:seq_len]
+                            .detach()
+                            .cpu()
+                            .tolist()
+                        )
+                        if seq_len > prev_len:
+                            delta_off = prev_len - fetch_start
+                            delta = span_toks[delta_off:]
+                            if prev_len == 0:
+                                self.suffix_engine.update_active(t1_key, req_idx, delta)
+                            else:
+                                self.suffix_engine.append_active(t1_key, req_idx, delta)
+                            self._req_ingested_len[req_idx] = seq_len
+                        if seq_len >= 2:
+                            tail = span_toks[tail_start - fetch_start :]
+                            prop = self.suffix_engine.propose(
+                                t1_key, req_idx, tail, k_eff_cap, self.tau_suffix
+                            )
+                            is_shallow_global = (
+                                int(prop.source) == 2 and int(prop.match_len) < self.min_global_match_len
+                            )
+                            if (
+                                not is_shallow_global
+                                and prop.confidence >= self.tau_suffix
+                                and len(prop.draft_tokens) > 0
+                            ):
+                                k_eff = min(len(prop.draft_tokens), k_eff_cap)
+                                t1_toks = [max(0, min(vocab_lim, int(t))) for t in prop.draft_tokens[:k_eff]]
+                                # Penalty-safe distinct padding on short 1..K-1 Tier-1 suffix drafts -> uniform q=1+K!
+                                if k_eff < k_eff_cap:
+                                    anchor_t1 = t1_toks[-1]
+                                    mod_v = max(2, vocab_lim)
+                                    for pad_i in range(1, k_eff_cap - k_eff + 1):
+                                        t1_toks.append((anchor_t1 + pad_i) % mod_v)
+                                self.drafts[b, :k_eff_cap] = torch.tensor(
+                                    t1_toks,
+                                    dtype=torch.int64,
+                                    device=self.device,
+                                )
+                                self.draft_token_confidence_probs[req_idx, :k_eff] = float(prop.confidence)
+                                self.stats["tier1_hits"] += 1
+                                if int(prop.source) == 2:
+                                    self.stats["tier1_global_hits"] += 1
+                                else:
+                                    self.stats["tier1_active_hits"] += 1
+                                self.stats["tier1_tokens"] += k_eff
+                                hit_tier1 = True
+                if hit_tier1:
+                    tier1_batch_rows.append(b)
+                    # Skip W_proj + bh_ring push on Tier-1 hits; backfill lazily on next Tier-2 miss!
+                    self._t2_cooldown.mark_ring_stale(req_idx)
+                else:
+                    tier2_batch_rows.append(b)
+                    tier2_req_indices.append(req_idx)
+
+            n_t1_hits = len(tier1_batch_rows)
+            gate_ks = [k_eff_cap] * num_reqs
+            if tier2_batch_rows and bh_ready:
+                # Batch-uniform pre-drafter EWMA probe cooldown:
+                # Skip W_proj + ByteHorizon ONLY when n_t1_hits == 0 AND all Tier-2 requests are in cooldown
+                # (preserves B=2 uniform_decode when a Tier-1 hit coexists with a cooled-down peer!).
+                if (
+                    self._enable_ewma_cooldown
+                    and n_t1_hits == 0
+                    and all(self._t2_cooldown.is_in_cooldown(r_i) for r_i in tier2_req_indices)
+                ):
+                    for b_i, r_i in zip(tier2_batch_rows, tier2_req_indices):
+                        self._t2_cooldown.consume_skip(r_i)
+                        self._t2_cooldown.record_step_action(
+                            r_i, comp_toks_cpu[b_i], q_submitted=1, tier2_opened=False
+                        )
+                    self._last_binary_gate_k_per_req = [0] * num_reqs
+                    self.stats["ewma_cooldown_skips"] += len(tier2_req_indices)
+                    self.stats["binary_gate_closed_steps"] += len(tier2_req_indices)
+                    return self._return_safe_drafts(num_reqs, max_k, zero_fill=True)
+
+                assert self.bh_ring is not None and self.bh_automaton is not None
+                _clear_stale_bh_slots(tier2_req_indices)
+                t2_rows = torch.tensor(tier2_batch_rows, dtype=torch.long, device=self.device)
+                t2_slots = torch.tensor(tier2_req_indices, dtype=torch.long, device=self.device)
+                t2_bonus = last_tok_vec[t2_rows]
+                n_t2 = len(tier2_batch_rows)
+                # LAZY @ W_proj + bh_ring push strictly on active Tier-2 rows!
+                h_g, tok_g, win_g, L_tok, L_h = _gather_bh_inputs(
+                    t2_slots, t2_bonus, batch_rows=None if n_t2 == num_reqs else t2_rows
+                )
+                new_h = self._project_bh_hidden(h_g, win_g)
+                ring_b, ring_h, ring_m, latest_h, bonus_blen = self.bh_ring.push_and_gather_gpu(
+                    t2_slots, tok_g, L_tok, new_h, L_h, t2_bonus, self.bh_automaton
+                )
+                g, b_cap = self._get_or_capture_bh_graph(n_t2, k_eff_cap)
+                if g is not None and b_cap is not None:
+                    draft_toks, emit_lens, cond_surv, gate_open = g.replay(
+                        ring_b, ring_h, ring_m, latest_h, bonus_blen, t2_bonus
+                    )
+                    self.stats["cuda_graph_replays"] += 1
+                    bk = str(b_cap)
+                    self.stats["cuda_graph_replays_by_bucket"][bk] = (
+                        self.stats["cuda_graph_replays_by_bucket"].get(bk, 0) + 1
+                    )
+                else:
+                    eff_h, eff_bw = ByteHorizonHeader.select_adaptive_horizon_and_beam(
+                        ring_b,
+                        default_beam_width=self._resolved_beam_width,
+                        max_horizon_bytes=int(self.bh_header.horizon_queries.shape[1]),
+                        ascii_horizon_bytes=int(self.bh_header.cfg.horizon_bytes),
+                    )
+                    draft_toks, emit_lens, cond_surv, gate_open = self._run_bh_forward_core(
+                        ring_b,
+                        ring_h,
+                        ring_m,
+                        latest_h,
+                        bonus_blen,
+                        t2_bonus,
+                        k_eff_cap,
+                        beam_width=eff_bw,
+                        horizon_bytes=eff_h,
+                    )
+                self.drafts[t2_rows, :k_eff_cap] = draft_toks[:, :k_eff_cap].to(torch.int64).clamp(0, vocab_lim)
+                self.draft_token_confidence_probs[t2_slots, :k_eff_cap] = cond_surv[:, :k_eff_cap].float()
+                tl = emit_lens.to(torch.int64).clamp(0, self.num_speculative_steps)
+                self._gpu_t2_k_hist.scatter_add_(0, tl, torch.ones_like(tl))
+                self._gpu_t2_conf_tokens.add_(tl.sum())
+                self._gpu_t2_trunc_zero.add_((tl == 0).to(torch.int64).sum())
+                self.stats["tier2_hits"] += n_t2
+                if self.enable_binary_gate:
+                    open_list = gate_open.detach().cpu().tolist()
+                    n_open_total = n_t1_hits + sum(1 for ok in open_list if ok)
+                    # Batch-uniform {0, K} gating when B > 1 so vLLM V1 never sees mixed query_lens!
+                    batch_open = (n_open_total * 2 >= num_reqs) if num_reqs > 1 else bool(n_open_total > 0)
+                    k_batch = k_eff_cap if batch_open else 0
+                    gate_ks = [k_batch] * num_reqs
+                    if self._enable_ewma_cooldown:
+                        for b_i, r_i in zip(tier2_batch_rows, tier2_req_indices):
+                            self._t2_cooldown.record_step_action(
+                                r_i,
+                                comp_toks_cpu[b_i],
+                                q_submitted=(1 + k_batch),
+                                tier2_opened=batch_open,
+                                tier2_gate_closed=(not batch_open),
+                            )
+                        for b_i in tier1_batch_rows:
+                            # Tier-1 hit: keep FIFO q_t exact for async settlement, NEVER credit Tier-2 EWMA!
+                            self._t2_cooldown.record_step_action(
+                                req_indices[b_i], comp_toks_cpu[b_i], q_submitted=(1 + k_batch), tier2_opened=False
+                            )
+                    if batch_open:
+                        self.stats["binary_gate_open_steps"] += n_t2
+                        self.stats["tier2_verified_tokens"] += n_t2 * k_eff_cap
+                    else:
+                        self.stats["binary_gate_closed_steps"] += n_t2
+                else:
+                    if self._enable_ewma_cooldown:
+                        for b_i, r_i in zip(tier2_batch_rows, tier2_req_indices):
+                            self._t2_cooldown.record_step_action(
+                                r_i, comp_toks_cpu[b_i], q_submitted=(1 + k_eff_cap), tier2_opened=True
+                            )
+                        for b_i in tier1_batch_rows:
+                            self._t2_cooldown.record_step_action(
+                                req_indices[b_i], comp_toks_cpu[b_i], q_submitted=(1 + k_eff_cap), tier2_opened=False
+                            )
+                    self.stats["tier2_verified_tokens"] += n_t2 * k_eff_cap
+            elif tier2_batch_rows and not bh_ready:
+                gate_ks = [0] * num_reqs
+            elif self._enable_ewma_cooldown:
+                # 100% Tier-1 suffix hits across batch: record q_t for async FIFO, never credit Tier-2 EWMA!
+                for b_i in tier1_batch_rows:
+                    self._t2_cooldown.record_step_action(
+                        req_indices[b_i], comp_toks_cpu[b_i], q_submitted=(1 + k_eff_cap), tier2_opened=False
+                    )
+
+            self._last_binary_gate_k_per_req = gate_ks if (self.enable_binary_gate or self._enable_ewma_cooldown) else None
+            return self._return_safe_drafts(num_reqs, max_k)
+
+        @torch.inference_mode()
+        def propose(
+            self,
+            input_batch: Any,
+            attn_metadata: Any = None,
+            slot_mappings: Any = None,
+            last_hidden_states: torch.Tensor | None = None,
+            aux_hidden_states: list[torch.Tensor] | None = None,
+            num_sampled: torch.Tensor | None = None,
+            num_rejected: torch.Tensor | None = None,
+            last_sampled: torch.Tensor | None = None,
+            next_prefill_tokens: torch.Tensor | None = None,
+            temperature: torch.Tensor | None = None,
+            seeds: torch.Tensor | None = None,
+            dp_sync_state: Any = None,
+            dummy_run: bool = False,
+            skip_attn_for_dummy_run: bool = False,
+            mm_inputs: Any = None,
+            is_profile: bool = False,
+            num_speculative_tokens: int | None = None,
+        ) -> torch.Tensor:
+            num_reqs = int(getattr(input_batch, "num_reqs", 1))
+            max_k = self.num_speculative_steps
+            k_steps = int(num_speculative_tokens if num_speculative_tokens is not None else max_k)
+            k_steps = max(0, min(k_steps, max_k))
+            # vLLM always assigns the returned tensor into `req_states.draft_tokens[idx_mapping]`
+            # which has static width `self.num_speculative_steps` (and slices `[:, :num_spec_tokens]`
+            # itself). Always return shape `[num_reqs, self.num_speculative_steps]`!
+            if dummy_run or is_profile or num_reqs <= 0 or last_hidden_states is None:
+                if self._v2_shim is not None and self._v2_shim.runtime.trainer is not None:
+                    self._v2_shim.runtime.trainer.wait_idle()
+                return self._return_safe_drafts(max(0, num_reqs), max_k, zero_fill=True)
+
+            if self._v2_shim is not None:
+                raw_rids = getattr(input_batch, "req_ids", None)
+                req_ids_v2 = raw_rids[:num_reqs] if raw_rids is not None else [f"r{i}" for i in range(num_reqs)]
+                # Reap any aborted/preempted/max_tokens=1 req_ids no longer tracked by vLLM req_states
+                if self.req_states is not None and self._v2_shim.slots._req_to_slot:
+                    rs_rids = getattr(self.req_states, "req_ids", None)
+                    if rs_rids is not None:
+                        live_set = set(rs_rids)
+                        live_set.update(req_ids_v2)
+                        stale_rids = [r for r in self._v2_shim.slots._req_to_slot if r not in live_set]
+                        if stale_rids:
+                            if hasattr(self, "_v2_warmed_rids"):
+                                for sr in stale_rids:
+                                    self._v2_warmed_rids.discard(sr)
+                            self._v2_shim.on_requests_finished_or_preempted(stale_rids)
+                # Only scan dummy prefixes until real Request #1 arrives (saves O(B) string ops every step!)
+                if getattr(self, "_v2_first_real_req_ema", None) is None:
+                    if any(str(r).startswith(("dummy", "__dummy", "warmup", "cmpl-warmup")) for r in req_ids_v2):
+                        if self._v2_shim.runtime.trainer is not None:
+                            self._v2_shim.runtime.trainer.wait_idle()
+                        return torch.zeros((num_reqs, max_k), dtype=torch.long, device=self.device)
+                    rt_v2 = self._v2_shim.runtime
+                    self._v2_first_real_req_ema = (
+                        int(rt_v2.core.bridge.ema_count.item())
+                        if (rt_v2.core is not None and rt_v2.core.bridge is not None)
+                        else 0
+                    )
+                    logger.info("UniSpec runtime_v2 real Request #1 ema_count=%d", self._v2_first_real_req_ema)
+                # Slice frontier hidden states strictly at verified/frontier indices (skipping rejected draft positions!)
+                # Guard against TP=4/8 sequence-parallel sharded hidden states (shape[0] < total scheduled tokens).
+                tot_sched_v2 = int(getattr(input_batch, "num_tokens", 0) or 0)
+                if last_hidden_states.shape[0] >= num_reqs and (
+                    tot_sched_v2 <= 0 or last_hidden_states.shape[0] >= tot_sched_v2
+                ):
+                    q_lens = getattr(input_batch, "query_start_loc", None)
+                    if q_lens is not None and len(q_lens) > num_reqs:
+                        front_idx = q_lens[1 : num_reqs + 1].to(device=last_hidden_states.device, dtype=torch.long) - 1
+                        if num_rejected is not None and num_rejected.numel() >= num_reqs:
+                            front_idx = front_idx - num_rejected[:num_reqs].to(device=last_hidden_states.device, dtype=torch.long).clamp(min=0)
+                        front_idx = front_idx.clamp(0, last_hidden_states.shape[0] - 1)
+                        h_front = last_hidden_states.index_select(0, front_idx)
+                    else:
+                        h_front = last_hidden_states[:num_reqs]
+                else:
+                    h_front = None
+                # Cold-slot bounded prompt warmup + exact zero-sync GPU m+1 burst gather
+                # NOTE: In vLLM V1, `postprocess_sampled()` has ALREADY updated `all_token_ids.gpu`
+                # and `total_len.gpu` with the current step's `num_sampled` (`m + 1`) tokens, while
+                # `total_len.np` holds the pre-step prompt/sequence length on CPU.
+                prompt_by_req: dict[Any, torch.Tensor] | None = None
+                idx_m_v2 = getattr(input_batch, "idx_mapping", None)
+                im_v2 = (
+                    idx_m_v2[:num_reqs].to(device=self.device, dtype=torch.long)
+                    if (idx_m_v2 is not None and idx_m_v2.numel() >= num_reqs)
+                    else None
+                )
+                if last_sampled is not None and im_v2 is not None:
+                    toks_front = (last_sampled[im_v2, -1] if last_sampled.ndim > 1 else last_sampled[im_v2]).to(torch.int32)
+                elif last_sampled is not None:
+                    toks_front = (last_sampled[:num_reqs, -1] if last_sampled.ndim > 1 else last_sampled[:num_reqs]).to(torch.int32)
+                else:
+                    toks_front = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
+
+                committed_v2: torch.Tensor = toks_front.unsqueeze(1)  # default [B, 1]
+                if self.req_states is not None:
+                    idx_np_v2 = getattr(input_batch, "idx_mapping_np", None)
+                    all_tok_gpu = self.req_states.all_token_ids.gpu
+                    tot_np = getattr(self.req_states.total_len, "np", None)
+                    tot_gpu_buf = getattr(self.req_states.total_len, "gpu", None)
+                    warmed_rids = getattr(self, "_v2_warmed_rids", None)
+                    if warmed_rids is None:
+                        warmed_rids = set()
+                        self._v2_warmed_rids = warmed_rids
+                    # Pure-GPU zero-sync gather of exact [B, 1 + k_eff] newly sampled burst (right-padded with -1)
+                    n_samp_v2: torch.Tensor | None = None
+                    tot_g_v2: torch.Tensor | None = None
+                    if im_v2 is not None and tot_gpu_buf is not None and num_sampled is not None and num_sampled.numel() >= num_reqs:
+                        k_win = min(max_k, max(1, k_steps)) + 1
+                        tot_g_v2 = tot_gpu_buf[im_v2].to(device=self.device, dtype=torch.long)
+                        n_samp_v2 = num_sampled[:num_reqs].to(device=self.device, dtype=torch.long).clamp(1, k_win)
+                        starts = (tot_g_v2 - n_samp_v2).clamp(min=0)
+                        offs = torch.arange(k_win, device=self.device, dtype=torch.long).unsqueeze(0)
+                        pos = (starts.unsqueeze(1) + offs).clamp(0, all_tok_gpu.shape[1] - 1)
+                        raw_burst = all_tok_gpu[im_v2.unsqueeze(1), pos].to(torch.int32)
+                        committed_v2 = torch.where(offs < n_samp_v2.unsqueeze(1), raw_burst, torch.full_like(raw_burst, -1))
+                    # Cold-slot prompt warmup (fires ONCE per new req_id; batched D2H read, works on vLLM 0.35 & 0.36+!)
+                    new_b_indices = [b_i for b_i, rid in enumerate(req_ids_v2) if rid not in warmed_rids]
+                    if new_b_indices:
+                        pref_buf = getattr(getattr(self.req_states, "prefill_len", None), "np", None)
+                        need_gpu_ridx = idx_np_v2 is None or len(idx_np_v2) < num_reqs
+                        im_list = im_v2.tolist() if (need_gpu_ridx and im_v2 is not None) else None
+                        need_gpu_pre = (tot_np is None) and (pref_buf is None)
+                        tot_g_list = tot_g_v2.tolist() if (need_gpu_pre and tot_g_v2 is not None) else None
+                        ns_list = n_samp_v2.tolist() if (need_gpu_pre and n_samp_v2 is not None) else None
+                        for b_i in new_b_indices:
+                            rid = req_ids_v2[b_i]
+                            warmed_rids.add(rid)
+                            if not need_gpu_ridx:
+                                r_idx = int(idx_np_v2[b_i])
+                            elif im_list is not None:
+                                r_idx = int(im_list[b_i])
+                            else:
+                                continue
+                            pre_len = 0
+                            if tot_np is not None and r_idx < len(tot_np):
+                                pre_len = int(tot_np[r_idx])
+                            if pre_len <= 0 and pref_buf is not None and r_idx < len(pref_buf):
+                                pre_len = int(pref_buf[r_idx])
+                            if pre_len <= 0 and tot_g_list is not None and ns_list is not None:
+                                pre_len = max(0, int(tot_g_list[b_i]) - int(ns_list[b_i]))
+                            elif pre_len <= 0 and tot_g_v2 is not None and n_samp_v2 is not None:
+                                pre_len = max(0, int(tot_g_v2[b_i].item()) - int(n_samp_v2[b_i].item()))
+                            if pre_len > 0:
+                                if prompt_by_req is None:
+                                    prompt_by_req = {}
+                                prompt_by_req[rid] = all_tok_gpu[r_idx, :pre_len]
+
+                acc_mask_v2: torch.Tensor | None = None
+                was_bypass = bool(getattr(self, "_v2_last_was_bypass", False))
+                if (
+                    not was_bypass
+                    and num_sampled is not None
+                    and num_rejected is not None
+                    and num_sampled.numel() >= num_reqs
+                    and num_rejected.numel() >= num_reqs
+                ):
+                    n_acc = (num_sampled[:num_reqs].to(device=self.device, dtype=torch.float32) - 1.0).clamp(min=0.0)
+                    n_rej = num_rejected[:num_reqs].to(device=self.device, dtype=torch.float32).clamp(min=0.0)
+                    n_prop = n_acc + n_rej
+                    acc_mask_v2 = torch.where(
+                        n_prop > 0.0,
+                        (n_acc / n_prop.clamp(min=1.0)).clamp(0.0, 1.0),
+                        torch.full_like(n_prop, -1.0),
+                    )
+                # Zero-overhead ridge bypass when vLLM native scheduler sets `k_steps == 0`
+                # Still shadow-observes 4 subsampled rows every 8th step (<0.02 ms amortized) so adapter warms silently!
+                if k_steps == 0:
+                    self._v2_last_was_bypass = True
+                    sh_ctr = int(getattr(self, "_v2_shadow_ctr", 0)) + 1
+                    self._v2_shadow_ctr = sh_ctr
+                    if (sh_ctr % 8) == 0 and num_reqs > 0:
+                        n_sh = min(4, num_reqs)
+                        self._v2_shim.observe_step(
+                            req_ids_v2[:n_sh],
+                            committed_v2[:n_sh],
+                            prompt_tokens_by_req=prompt_by_req,
+                            accepted_mask=None,
+                            frontier_hidden_states=h_front[:n_sh] if h_front is not None else None,
+                        )
+                    return torch.zeros((num_reqs, max_k), dtype=torch.long, device=self.device)
+
+                _t_obs0 = time.perf_counter()
+                if os.environ.get("UNISPEC_DEBUG_V2") == "1" and int(getattr(self, "_v2_dbg_n", 0)) < 5:
+                    self._v2_dbg_n = int(getattr(self, "_v2_dbg_n", 0)) + 1
+                    print(
+                        f"[V2DBG step={self._v2_dbg_n}] B={num_reqs} k_steps={k_steps} "
+                        f"h_shape={tuple(last_hidden_states.shape)} h_front_norm={float(h_front[0].float().norm().item()) if h_front is not None else -1:.2f} "
+                        f"toks_front={toks_front[:2].tolist()} committed_v2={committed_v2[:2].tolist()} "
+                        f"num_samp={num_sampled[:2].tolist() if num_sampled is not None else None} "
+                        f"num_rej={num_rejected[:2].tolist() if num_rejected is not None else None} "
+                        f"pre_lens={[len(v) for v in (prompt_by_req or {}).values()][:2]} "
+                        f"topk0={self._v2_shim._pending_topk_ids[0, 0, :4].tolist() if self._v2_shim._pending_topk_ids is not None else None}",
+                        flush=True,
+                    )
+                try:
+                    self._v2_shim.observe_step(
+                        req_ids_v2,
+                        committed_v2,
+                        prompt_tokens_by_req=prompt_by_req,
+                        accepted_mask=acc_mask_v2,
+                        frontier_hidden_states=h_front,
+                    )
+                    _t_prop0 = time.perf_counter()
+                    n_pf_chunk = 0
+                    if self.runtime_v2_enable_knapsack:
+                        n_tok_no_spec = int(getattr(input_batch, "num_tokens_no_spec", 0) or 0)
+                        n_pf_chunk = max(0, n_tok_no_spec - num_reqs)
+                    drafts_v2 = self._v2_shim.propose_step(req_ids_v2, K=k_steps, n_prefill_chunk=n_pf_chunk)
+                except Exception as exc_v2:
+                    logger.warning("UniSpec runtime_v2 step degraded gracefully to Vanilla AR (%s)", exc_v2)
+                    return torch.zeros((num_reqs, max_k), dtype=torch.long, device=self.device)
+                _t_prop1 = time.perf_counter()
+                self._v2_prof_calls = int(getattr(self, "_v2_prof_calls", 0)) + 1
+                self._v2_prof_obs_ms = float(getattr(self, "_v2_prof_obs_ms", 0.0)) + (_t_prop0 - _t_obs0) * 1000.0
+                self._v2_prof_prop_ms = float(getattr(self, "_v2_prof_prop_ms", 0.0)) + (_t_prop1 - _t_prop0) * 1000.0
+                self._v2_last_was_bypass = (
+                    (not self.runtime_v2_enable_knapsack)
+                    and (num_reqs > int(self._v2_shim.runtime.cfg.max_draft_batch))
+                )
+                if self.runtime_v2_enable_knapsack and num_reqs > 1:
+                    self._last_binary_gate_k_per_req = (
+                        (drafts_v2 >= 0).sum(dim=1).to(dtype=torch.int32).tolist()
+                    )
+                else:
+                    self._last_binary_gate_k_per_req = None
+                out_d = drafts_v2.clamp(min=0).to(dtype=torch.long)
+                if out_d.shape[1] < max_k:
+                    pad = torch.zeros((num_reqs, max_k - out_d.shape[1]), dtype=torch.long, device=self.device)
+                    out_d = torch.cat([out_d, pad], dim=1)
+                return out_d
+
+            # Auto-clamp to K = 0 whenever stateful SSM/ShortConv/KDA layers lack verified rollback!
+            if self._ssm_rollback_unsafe_clamped:
+                self._last_binary_gate_k_per_req = [0] * num_reqs
+                return self._return_safe_drafts(num_reqs, max_k, zero_fill=True)
+
+            # Structured-output guard: vLLM V1 calls `trim_spec_tokens()` on grammar-constrained drafts,
+            # which schedules arbitrary query_len in {2,3,4} -> PIECEWISE graph fallback for the entire
+            # batch. Clamp K = 0 cleanly whenever `has_structured_output_reqs=True` and mark slots stale.
+            if bool(getattr(input_batch, "has_structured_output_reqs", False)):
+                idx_np_so = getattr(input_batch, "idx_mapping_np", None)
+                if idx_np_so is not None:
+                    for r_so in idx_np_so[:num_reqs]:
+                        self._t2_cooldown.mark_ring_stale(int(r_so))
+                self.stats["structured_output_clamped_steps"] = (
+                    int(self.stats.get("structured_output_clamped_steps", 0)) + 1
+                )
+                self._last_binary_gate_k_per_req = [0] * num_reqs
+                return self._return_safe_drafts(num_reqs, max_k, zero_fill=True)
+
+            # Zero-tax q=1 (K=0) fast-path: short-circuit BEFORE wall-clock EMA, hidden projection,
+            # or per-step ring scatter whenever vLLM dynamic schedule (k_steps==0) or BatchRooflineScheduler
+            # (explicit `(B, mean_L_kv)` weight+KV bandwidth roofline) selects K=0!
+            kv_usage = getattr(input_batch, "kv_cache_usage", None)
+            mean_seq_len: float | None = None
+            seq_ub = getattr(input_batch, "seq_lens_cpu_upper_bound", None)
+            if seq_ub is not None and len(seq_ub) > 0:
+                try:
+                    mean_seq_len = float(sum(int(x) for x in seq_ub[:num_reqs])) / float(max(1, num_reqs))
+                except Exception:
+                    mean_seq_len = None
+            # Closed-form GPU Roofline Physics: K* = argmax E[tau(K)] / (c_verify(B, K, L_kv) + c_draft(K))
+            # Keeps OOM KV-pressure clamp (`kv_usage >= 0.92`) from BatchRooflineScheduler for safety.
+            budget = self.batch_scheduler.budget_for_batch(
+                num_reqs,
+                kv_cache_usage=kv_usage,
+                mean_seq_len=mean_seq_len,
+                model_weight_bytes=self._model_weight_bytes,
+                kv_bytes_per_token=self._kv_bytes_per_token,
+            )
+            if kv_usage is not None and float(kv_usage) >= 0.92:
+                k_eff_cap = 0
+            else:
+                # 3-Action Closed-Form GPU Roofline Physics (keeps FULL_AND_PIECEWISE CUDA graphs!):
+                # Under static-K AsyncScheduler (q=5 pre-allocated), both `full` and `tier1_only` pay
+                # identical `t_verify(B, K)`, so `full` beats `tier1_only` iff:
+                #   E[tau_full] / E[tau_T1] > 1 + (t_draft_T2(B) - t_draft_T1(B)) / (t_verify + t_draft_T1).
+                # Active-window GpuTenantSuffixMatcher yields ~1.28 cold (rising to ~0.85 * live_tau warm),
+                # routing small-model B >= 8 (e.g. Qwen-1.5B, req=1.203x) to 0.023 ms `tier1_only` while
+                # keeping B=1/4 and 3B+ models on `full` with FULL CUDA graphs everywhere!
+                eff_full_tau = max(1.50, float(self._live_tau_ema))
+                warm_frac = min(1.0, float(self._gpu_corpus_tokens) / 512.0)
+                eff_t1_tau = 1.28 + max(0.0, 0.85 * eff_full_tau - 1.28) * warm_frac
+                dec = self._roofline.select_optimal_action(
+                    tau_t1_k4=eff_t1_tau,
+                    tau_full_k4=eff_full_tau,
+                    batch_size=num_reqs,
+                    mean_kv_len=int(mean_seq_len or 512),
+                    k_max=k_steps,
+                    allow_k0=(not self._async_scheduling),
+                    allow_tier1=bool(self.enable_tier1 and self.gpu_suffix is not None),
+                    allow_full=bool(self.enable_tier2),
+                    fixed_k_verify=(k_steps if self._async_scheduling else None),
+                )
+                k_eff_cap = min(k_steps, int(dec.k_star))
+                if dec.mode == "tier1_only" and k_eff_cap > 0:
+                    self.stats["roofline_tier1_only_steps"] = (
+                        int(self.stats.get("roofline_tier1_only_steps", 0)) + 1
+                    )
+                    budget = type(budget)(
+                        batch_size=num_reqs,
+                        k_max=k_eff_cap,
+                        tier_mode="suffix_only",
+                        allow_neural=False,
+                        allow_suffix=True,
+                    )
+                elif dec.mode == "full" and k_eff_cap > 0:
+                    budget = type(budget)(
+                        batch_size=num_reqs,
+                        k_max=k_eff_cap,
+                        tier_mode="hybrid",
+                        allow_neural=True,
+                        allow_suffix=True,
+                    )
+            if k_eff_cap <= 0:
+                if not self._q1_throttled_ring_cleared:
+                    self.history_ring.step_counts.zero_()
+                    if self.bh_ring is not None:
+                        self.bh_ring.reset()
+                    self._q1_throttled_ring_cleared = True
+                self.stats["kv_throttled_steps"] += 1
+                self._last_binary_gate_k_per_req = [0] * num_reqs
+                return self._return_safe_drafts(num_reqs, max_k, zero_fill=True)
+            self._q1_throttled_ring_cleared = False
+
+            # Lightweight wall-clock step-latency EMA for auto-beam selection (`t_AR < 25ms -> beam=1`)
+            now_ts = time.perf_counter()
+            if not self._auto_beam_calibrated and num_reqs == 1:
+                if self._last_step_ts is not None:
+                    dt_ms = (now_ts - self._last_step_ts) * 1000.0
+                    if 0.5 <= dt_ms <= 500.0:
+                        self._step_ms_ema = dt_ms if self._step_ms_ema is None else (0.8 * self._step_ms_ema + 0.2 * dt_ms)
+                        self._step_ms_samples += 1
+                        if self._step_ms_samples >= 8:
+                            rec_bw = HardwareCostTable.recommend_beam_width(self._step_ms_ema)
+                            if rec_bw != self._resolved_beam_width:
+                                self._resolved_beam_width = rec_bw
+                                self._fused_b1_bh_graphs.clear()
+                                self._bh_graph_buckets.clear()
+                            self.stats["resolved_beam_width"] = self._resolved_beam_width
+                            self._auto_beam_calibrated = True
+            self._last_step_ts = now_ts
+
+            # Gate-2 audit override: 100% forced-rejection or 0% oracle AR draft replay!
+            if self._force_reject_audit or self._oracle_draft_tokens is not None:
+                idx_m = input_batch.idx_mapping[:num_reqs].to(torch.long)
+                vocab_lim_a = int(self.bh_bridge["vocab_size"]) - 1 if self.bh_bridge else 32000
+                if self._force_reject_audit:
+                    base_tok = (last_sampled[idx_m, -1] if (last_sampled is not None and last_sampled.ndim > 1) else (last_sampled[idx_m] if last_sampled is not None else torch.zeros(num_reqs, dtype=torch.long, device=self.device)))
+                    bad_tok = ((base_tok.to(torch.long) + 17) % max(2, vocab_lim_a)).unsqueeze(1).expand(num_reqs, max_k)
+                    self.drafts[:num_reqs, :max_k] = bad_tok
+                elif self._oracle_draft_tokens is not None:
+                    req_ids_l = list(getattr(input_batch, "req_ids", ()))
+                    seq_lens_c = (
+                        self.req_states.total_len.gpu[idx_m].detach().cpu().tolist()
+                        if self.req_states is not None
+                        else [0] * num_reqs
+                    )
+                    prompt_lens_c = (
+                        self.req_states.prompt_len.np[idx_m.detach().cpu().numpy()].tolist()
+                        if (self.req_states is not None and hasattr(self.req_states, "prompt_len"))
+                        else [0] * num_reqs
+                    )
+                    for b_i in range(num_reqs):
+                        rid = str(req_ids_l[b_i]) if b_i < len(req_ids_l) else str(b_i)
+                        oracle_seq = self._oracle_draft_tokens.get(rid) or self._oracle_draft_tokens.get(str(b_i)) or []
+                        gen_pos = max(0, int(seq_lens_c[b_i]) - int(prompt_lens_c[b_i]))
+                        for k_i in range(max_k):
+                            tok_v = int(oracle_seq[gen_pos + k_i]) if (gen_pos + k_i) < len(oracle_seq) else 0
+                            self.drafts[b_i, k_i] = max(0, min(vocab_lim_a, tok_v))
+                self._last_binary_gate_k_per_req = [k_steps] * num_reqs
+                return self._return_safe_drafts(num_reqs, max_k)
+
+            self.stats["total_steps"] += 1
+            self.stats["total_reqs_proposed"] += num_reqs
+
+            idx_mapping = input_batch.idx_mapping[:num_reqs].to(torch.long)
+            if self.is_byte_horizon and self.bh_bridge is not None:
+                vocab_lim = max(0, int(self.bh_bridge["vocab_size"]) - 1)
+            elif self.bridge is not None:
+                vocab_lim = max(0, int(self.bridge.vocab_size) - 1)
+            else:
+                model_cfg_v = getattr(self.vllm_config, "model_config", None) if self.vllm_config is not None else None
+                v_sz = 0
+                if model_cfg_v is not None:
+                    if hasattr(model_cfg_v, "get_vocab_size"):
+                        try:
+                            v_sz = int(model_cfg_v.get_vocab_size())
+                        except Exception:
+                            v_sz = 0
+                    if v_sz <= 0:
+                        hf_v = getattr(model_cfg_v, "hf_text_config", None)
+                        v_sz = int(getattr(hf_v, "vocab_size", 0) or 0)
+                vocab_lim = max(0, v_sz - 1) if v_sz > 0 else 32000
+            if last_sampled is not None:
+                ls = last_sampled[idx_mapping]
+                if ls.ndim > 1:
+                    ls = ls[:, -1]
+                last_tok_vec = ls.to(torch.long).clamp(0, vocab_lim)
+            else:
+                last_tok_vec = torch.zeros(num_reqs, dtype=torch.long, device=self.device)
+
+            # Reset fallback slots with penalty-safe distinct IDs & confidence probs (100% pure GPU, 0 allocs)
+            self.drafts[:num_reqs, :k_steps] = (
+                (last_tok_vec[:, None].to(torch.int64) + self._pad_offs_i64[:, :k_steps]) % max(2, vocab_lim)
+            )
+            self.draft_token_confidence_probs[idx_mapping, :k_steps] = 0.0
+
+            # TIER-2B: Zero-teacher OnlineRoPECausalDraftHead + Native CUDA-Graph Replay (auto-promoted)
+            _is_capturing = self.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+            req_ids_oc = list(getattr(input_batch, "req_ids", ()))
+            _is_real_req = bool(req_ids_oc) and not any(
+                str(r).startswith(("dummy", "__dummy", "warmup")) for r in req_ids_oc
+            )
+            if (
+                self._oc_driver is not None
+                and self._oc_driver.head is not None
+                and self._vllm_capture_done
+                and (not _is_capturing)
+                and _is_real_req
+            ):
+                q_loc_t = getattr(input_batch, "query_start_loc", None)
+                if q_loc_t is not None:
+                    q_loc_oc: Any = q_loc_t[: num_reqs + 1]
+                else:
+                    q_loc_oc = getattr(input_batch, "query_start_loc_np", None)
+                    if q_loc_oc is None:
+                        q_loc_oc = list(range(num_reqs + 1))
+                total_h_oc = int(last_hidden_states.shape[0])
+                # Resolve real flat token IDs aligned 1:1 with `last_hidden_states` (NO silent zeros fallback!):
+                #   1. `input_batch.input_ids` (unit tests / mocks)
+                #   2. MRV2 `runner.input_buffers.input_ids[:num_tokens]` (1:1 flat with positions & hidden states)
+                #   3. Gather from `req_states.all_token_ids.gpu[slot, positions]` indexed via persistent `idx_mapping`
+                in_ids_oc = getattr(input_batch, "input_ids", None)
+                tok_src_oc = "input_batch"
+                if in_ids_oc is None and self._runner_ref is not None:
+                    ibufs = getattr(self._runner_ref, "input_buffers", None)
+                    buf_ids = getattr(ibufs, "input_ids", None) if ibufs is not None else None
+                    if buf_ids is not None and hasattr(buf_ids, "gpu"):
+                        buf_ids = buf_ids.gpu
+                    if isinstance(buf_ids, torch.Tensor) and int(buf_ids.shape[0]) >= total_h_oc:
+                        in_ids_oc = buf_ids[:total_h_oc]
+                        tok_src_oc = "runner_input_buffers"
+                if in_ids_oc is None and self.req_states is not None:
+                    pos_oc = getattr(input_batch, "positions", None)
+                    if pos_oc is not None and hasattr(pos_oc, "gpu"):
+                        pos_oc = pos_oc.gpu
+                    if isinstance(pos_oc, torch.Tensor):
+                        if pos_oc.ndim == 2:
+                            pos_oc = pos_oc[0]
+                        q_loc_g_oc = (
+                            q_loc_oc.to(device=self.device, dtype=torch.long)
+                            if isinstance(q_loc_oc, torch.Tensor)
+                            else torch.tensor([int(x) for x in q_loc_oc[: num_reqs + 1]], device=self.device, dtype=torch.long)
+                        )
+                        q_lens_g_oc = (q_loc_g_oc[1:] - q_loc_g_oc[:-1]).clamp(min=0)
+                        n_tok_oc = int(getattr(input_batch, "num_tokens", total_h_oc) or total_h_oc)
+                        req_row_for_tok = torch.repeat_interleave(
+                            idx_mapping, q_lens_g_oc, output_size=n_tok_oc
+                        )
+                        n_flat_oc = int(req_row_for_tok.shape[0])
+                        all_tok_oc = self.req_states.all_token_ids.gpu
+                        max_col_oc = max(0, int(all_tok_oc.shape[1]) - 1)
+                        pos_slice_oc = pos_oc[:n_flat_oc].to(device=self.device, dtype=torch.long).clamp(0, max_col_oc)
+                        in_ids_oc = all_tok_oc[req_row_for_tok, pos_slice_oc].to(torch.long)
+                        tok_src_oc = "req_states_positions"
+                if in_ids_oc is None:
+                    raise RuntimeError(
+                        "OnlineCausalVllmDriver: cannot resolve live token IDs from input_batch.input_ids, "
+                        "runner.input_buffers.input_ids, or req_states.all_token_ids.gpu + positions."
+                    )
+                if self.stats.get("online_causal_token_source") != tok_src_oc:
+                    self.stats["online_causal_token_source"] = tok_src_oc
+                    logger.info("UniSpec OnlineCausalVllmDriver token source active: %s", tok_src_oc)
+                idx_np_oc = getattr(input_batch, "idx_mapping_np", None)
+                if idx_np_oc is not None:
+                    slots_oc = [int(x) for x in idx_np_oc[:num_reqs]]
+                else:
+                    slots_oc = idx_mapping.detach().cpu().tolist()
+                # Safety net: detect slot req_id transitions in case engine skips on_requests_finished
+                if not hasattr(self, "_oc_slot_req_id"):
+                    self._oc_slot_req_id: dict[int, str] = {}
+                switched_slots: list[int] = []
+                for b_oc, s_oc in enumerate(slots_oc):
+                    rid_oc = str(req_ids_oc[b_oc]) if b_oc < len(req_ids_oc) else ""
+                    if rid_oc:
+                        prev_rid = self._oc_slot_req_id.get(s_oc)
+                        if prev_rid is not None and prev_rid != rid_oc:
+                            switched_slots.append(s_oc)
+                        self._oc_slot_req_id[s_oc] = rid_oc
+                if switched_slots:
+                    for s_sw in switched_slots:
+                        if 0 <= int(s_sw) < int(self._prev_oc_has_draft.shape[0]):
+                            self._prev_oc_has_draft[int(s_sw)] = False
+                    try:
+                        oc_meta = self._oc_driver.on_requests_finished(
+                            switched_slots, k_graph_depth=max(1, int(self.num_speculative_steps))
+                        )
+                        if oc_meta is not None:
+                            self.stats["online_causal_active"] = bool(oc_meta["active"])
+                            self.stats["online_causal_val_top1"] = float(oc_meta["val_top1"])
+                            self.stats["online_causal_chunks"] = int(oc_meta["chunks"])
+                            logger.info(
+                                "UniSpec OnlineCausalVllmDriver step: active=%s val_top1=%.3f chunks=%d",
+                                oc_meta["active"],
+                                float(oc_meta["val_top1"]),
+                                int(oc_meta["chunks"]),
+                            )
+                        self._flush_stats()
+                    except Exception as exc:
+                        logger.warning("UniSpec OnlineCausalVllmDriver slot-transition train warning: %s", exc)
+                # Zero-sync GPU attribution of previous step's Tier-1 vs Tier-2B slot acceptances
+                if num_rejected is not None and isinstance(q_loc_oc, torch.Tensor):
+                    prev_cap = int(self._prev_oc_has_draft.shape[0])
+                    in_prev = (idx_mapping >= 0) & (idx_mapping < prev_cap)
+                    safe_prev = idx_mapping.clamp(0, prev_cap - 1)
+                    had_prev = in_prev & self._prev_oc_has_draft.index_select(0, safe_prev)
+                    q_loc_attr = q_loc_oc.to(device=self.device, dtype=torch.long)
+                    q_len_attr = (q_loc_attr[1:] - q_loc_attr[:-1]).clamp(min=0)
+                    k_ver_attr = (q_len_attr - 1).clamp(min=0, max=max_k)
+                    n_rej_attr = num_rejected[:num_reqs].to(device=self.device, dtype=torch.long).clamp(min=0)
+                    n_acc_attr = (k_ver_attr - n_rej_attr).clamp(min=0, max=max_k)
+                    has_s_attr = (
+                        (num_sampled[:num_reqs].to(device=self.device) > 0)
+                        if num_sampled is not None
+                        else torch.ones(num_reqs, dtype=torch.bool, device=self.device)
+                    )
+                    valid_req = had_prev & has_s_attr & (k_ver_attr > 0)
+                    k_grid = self._k_ar_i32[:, :max_k].to(torch.long)
+                    was_prop = valid_req.unsqueeze(1) & (k_grid < k_ver_attr.unsqueeze(1))
+                    was_acc = was_prop & (k_grid < n_acc_attr.unsqueeze(1))
+                    prev_t1 = self._prev_oc_is_t1.index_select(0, safe_prev)[:, :max_k]
+                    self._gpu_oc_t1_proposed += (was_prop & prev_t1).sum()
+                    self._gpu_oc_t1_accepted += (was_acc & prev_t1).sum()
+                    self._gpu_oc_t2b_proposed += (was_prop & (~prev_t1)).sum()
+                    self._gpu_oc_t2b_accepted += (was_acc & (~prev_t1)).sum()
+                    self._gpu_oc_t1_k1_proposed += (was_prop[:, 0] & prev_t1[:, 0]).sum()
+                    self._gpu_oc_t1_k1_accepted += (was_acc[:, 0] & prev_t1[:, 0]).sum()
+                    self._gpu_oc_t2b_k1_proposed += (was_prop[:, 0] & (~prev_t1[:, 0])).sum()
+                    self._gpu_oc_t2b_k1_accepted += (was_acc[:, 0] & (~prev_t1[:, 0])).sum()
+                ndraft_oc = getattr(input_batch, "num_draft_tokens_per_req", None)
+                if ndraft_oc is not None:
+                    max_dec_toks = sum(
+                        1 + max(0, int(ndraft_oc[b_oc])) for b_oc in range(min(num_reqs, len(ndraft_oc)))
+                    )
+                else:
+                    max_dec_toks = num_reqs * (max_k + 1)
+                w_oc = int(self._oc_driver.window_size)
+                allow_ingest_oc = (total_h_oc >= w_oc + 5) and (
+                    total_h_oc > max_dec_toks or (max_k + 1) >= w_oc + 5
+                )
+                self._oc_driver.observe_batch_step(
+                    slots_oc,
+                    q_loc_oc,
+                    in_ids_oc,
+                    last_hidden_states,
+                    last_tok_vec,
+                    num_rejected=num_rejected,
+                    num_sampled=num_sampled,
+                    slot_indices_gpu=idx_mapping,
+                    allow_ingest=allow_ingest_oc,
+                )
+                self._oc_driver._apply_pending_weights(k_graph_depth=max(1, int(self.num_speculative_steps)))
+                self.stats["online_causal_active"] = bool(self._oc_driver.active)
+                self.stats["online_causal_val_top1"] = float(self._oc_driver._last_val_top1)
+                if self.stats["total_steps"] % 100 == 0:
+                    self._flush_stats()
+                if self._oc_driver.active and budget.allow_neural:
+                    # Phase 1A + 1B: run Tier-1 consensus matcher BEFORE Tier-2B, gate Tier-1 strictly
+                    # on analytical continuation consensus (no hardcoded tau_margin), and stitch winning
+                    # Tier-1 tokens inline inside the static Tier-2B rollout graph!
+                    t1_d_oc: torch.Tensor | None = None
+                    use_t1_oc: torch.Tensor | None = None
+                    if (
+                        self.enable_tier1
+                        and budget.allow_suffix
+                        and self.gpu_suffix is not None
+                        and self.req_states is not None
+                    ):
+                        t1_d_oc, t1_v, t1_m, t1_mc, t1_ac, t1_src = self.gpu_suffix.propose_gpu_with_consensus(
+                            self.req_states.all_token_ids.gpu,
+                            self.req_states.total_len.gpu,
+                            idx_mapping,
+                            k_steps=k_eff_cap,
+                            vocab_lim=vocab_lim,
+                            tenant_lora_keys=self.default_tenant_id,
+                            use_corpus=self.enable_tier1_corpus,
+                        )
+                        agree_ratio = t1_ac.float() / t1_mc.clamp(min=1).float()
+                        t1_allowed = (
+                            (t1_m >= 4)
+                            | ((t1_m == 3) & (agree_ratio >= 0.67))
+                            | ((t1_m == 2) & (t1_src == 1) & (agree_ratio >= 0.999))
+                        )
+                        k_ar_oc = self._k_ar_i32[:, :k_eff_cap]
+                        use_t1_oc = t1_allowed.unsqueeze(1) & (k_ar_oc < t1_v.unsqueeze(1))
+                        self.stats["tier1_overlay_steps"] = int(self.stats.get("tier1_overlay_steps", 0)) + 1
+                    filled = self._oc_driver.propose_batch(
+                        slots_oc,
+                        k_steps=k_eff_cap,
+                        drafts_out=self.drafts[:num_reqs, :k_eff_cap],
+                        conf_out=self.draft_token_confidence_probs,
+                        t1_drafts=t1_d_oc,
+                        t1_mask=use_t1_oc,
+                    )
+                    prev_cap = int(self._prev_oc_has_draft.shape[0])
+                    safe_prev = idx_mapping.clamp(0, prev_cap - 1)
+                    if filled:
+                        if use_t1_oc is not None:
+                            self._prev_oc_is_t1[safe_prev, :k_eff_cap] = use_t1_oc
+                        else:
+                            self._prev_oc_is_t1[safe_prev, :k_eff_cap] = False
+                        self._prev_oc_has_draft[safe_prev] = True
+                        self.stats["online_causal_draft_steps"] = int(self.stats.get("online_causal_draft_steps", 0)) + 1
+                        self._last_binary_gate_k_per_req = [k_eff_cap] * num_reqs
+                        return self._return_safe_drafts(num_reqs, max_k)
+                    self._prev_oc_has_draft[safe_prev] = False
+
+            # BYTE-HORIZON (`byte_horizon_v2`) / GPU-RESIDENT TIER-1 ZERO-SYNC PATH
+            if self.is_byte_horizon or (
+                self.enable_tier1
+                and self.gpu_suffix is not None
+                and (not self.enable_tier2 or (self.header is None and self.bh_header is None))
+            ):
+                return self._propose_byte_horizon(
+                    input_batch=input_batch,
+                    last_hidden_states=last_hidden_states,
+                    num_sampled=num_sampled,
+                    num_rejected=num_rejected,
+                    idx_mapping=idx_mapping,
+                    last_tok_vec=last_tok_vec,
+                    vocab_lim=vocab_lim,
+                    num_reqs=num_reqs,
+                    k_eff_cap=k_eff_cap,
+                    max_k=max_k,
+                    budget=budget,
+                )
+
+            # ULTRA-FAST FUSED B=1 TIER-2-ONLY PATH: ONE single CUDA graph replay covers
+            # project_hidden + _project_embed + ring push + ring gather + AFHeader + GPU stats!
+            if (
+                num_reqs == 1
+                and (not self.enable_tier1 or self.suffix_engine is None or not budget.allow_suffix)
+                and self.enable_tier2
+                and budget.allow_neural
+                and self.header is not None
+                and self.bridge is not None
+                and self.req_states is not None
+            ):
+                fg = self._get_or_capture_fused_b1_graph(k_eff_cap)
+                if fg is not None:
+                    q_loc = input_batch.query_start_loc[:2].to(torch.long)
+                    s0, s1 = q_loc[:1], q_loc[1:2]
+                    n_rej = num_rejected[:1].to(torch.long) if num_rejected is not None else self._gpu_ones_1 * 0
+                    span = (s1 - s0 - n_rej).clamp(min=1)
+                    L = span.clamp(max=8)
+                    if num_sampled is not None:
+                        L = torch.where(num_sampled[:1] > 0, L, torch.zeros_like(L))
+                    offset = (self._ring_pos - (8 - L).unsqueeze(1)).clamp(min=0)
+                    h_idx = (s0 + span - L).unsqueeze(1) + offset
+                    h_gather = last_hidden_states[h_idx.clamp(0, max(0, last_hidden_states.shape[0] - 1))]
+                    all_tok_gpu = self.req_states.all_token_ids.gpu
+                    seq_lens = self.req_states.total_len.gpu[idx_mapping].to(torch.long)
+                    tok_end = torch.maximum(L, seq_lens - 1)
+                    tok_col = ((tok_end - L).unsqueeze(1) + offset).clamp(0, max(0, all_tok_gpu.shape[1] - 1))
+                    tok_gather = all_tok_gpu[idx_mapping.unsqueeze(1), tok_col].to(torch.long).clamp(0, vocab_lim)
+                    win_col = (tok_col + 1).clamp(0, max(0, all_tok_gpu.shape[1] - 1))
+                    win_tok_gather = all_tok_gpu[idx_mapping.unsqueeze(1), win_col].to(torch.long).clamp(0, vocab_lim)
+                    win_tok_gather[:, -1] = last_tok_vec
+
+                    draft_toks, cond_surv = fg.replay(
+                        h_gather, tok_gather, win_tok_gather, L, idx_mapping, last_tok_vec
+                    )
+                    self.drafts[:1, :k_eff_cap] = draft_toks[:, :k_eff_cap].to(torch.int64).clamp(0, vocab_lim)
+                    self.draft_token_confidence_probs[idx_mapping, :k_eff_cap] = cond_surv[:, :k_eff_cap].float()
+                    self.stats["cuda_graph_replays"] += 1
+                    self.stats["cuda_graph_replays_by_bucket"]["1"] = (
+                        self.stats["cuda_graph_replays_by_bucket"].get("1", 0) + 1
+                    )
+                    self.stats["tier2_hits"] += 1
+                    self.stats["tier2_verified_tokens"] += k_eff_cap
+                    return self.drafts[:1, :max_k]
+
+            # 1. 100% PURE-GPU ZERO-SYNC SlottedAnchorHistoryRing update (ZERO .item() / .tolist()!)
+            if self.bridge is not None and self.req_states is not None:
+                q_loc = input_batch.query_start_loc[: num_reqs + 1].to(torch.long)
+                s0 = q_loc[:-1]
+                s1 = q_loc[1:]
+                if num_rejected is not None:
+                    n_rej = num_rejected[:num_reqs].to(torch.long)
+                else:
+                    n_rej = torch.zeros(num_reqs, dtype=torch.long, device=self.device)
+                span = (s1 - s0 - n_rej).clamp(min=1)
+                L = span.clamp(max=8)
+                if num_sampled is not None:
+                    has_s = num_sampled[:num_reqs] > 0
+                    L = torch.where(has_s, L, torch.zeros_like(L))
+                h_end = s0 + span
+                keep = 8 - L
+                offset = (self._ring_pos - keep.unsqueeze(1)).clamp(min=0)
+                h_idx = (h_end.unsqueeze(1) - L.unsqueeze(1) + offset).clamp(
+                    0, max(0, last_hidden_states.shape[0] - 1)
+                )
+                h_gather = last_hidden_states[h_idx]  # [B, 8, d_T]
+                all_tok_gpu = self.req_states.all_token_ids.gpu
+                seq_lens = self.req_states.total_len.gpu[idx_mapping].to(torch.long)
+                tok_end = torch.maximum(L, seq_lens - 1)
+                tok_col = (tok_end.unsqueeze(1) - L.unsqueeze(1) + offset).clamp(
+                    0, max(0, all_tok_gpu.shape[1] - 1)
+                )
+                tok_gather = all_tok_gpu[idx_mapping.unsqueeze(1), tok_col].to(torch.long).clamp(0, vocab_lim)
+                win_col = (tok_col + 1).clamp(0, max(0, all_tok_gpu.shape[1] - 1))
+                win_tok_gather = all_tok_gpu[idx_mapping.unsqueeze(1), win_col].to(torch.long).clamp(0, vocab_lim)
+                win_tok_gather[:, -1] = last_tok_vec
+                new_h = self.bridge.project_hidden(h_gather, win_token_ids=win_tok_gather)  # [B, 8, 512]
+                new_e = self._project_embed(tok_gather)  # Exact GPU Pi_emb!
+                new_blen = self.bridge.get_byte_lens(tok_gather)
+                self.history_ring.push_direct_slots_gpu(idx_mapping, new_h, new_e, new_blen, L)
+
+            # FAST PATH: Tier-2-Only (enable_tier1=False) -> ZERO GPU->CPU SYNCS, BUCKETED CUDA GRAPH REPLAY!
+            if not self.enable_tier1 or self.suffix_engine is None or not budget.allow_suffix:
+                if self.enable_tier2 and budget.allow_neural and self.header is not None and self.bridge is not None:
+                    ring_h, ring_e, ring_blen, ring_valid_mask = self.history_ring.gather_direct_slots_gpu(idx_mapping)
+                    g, b_cap = self._get_or_capture_graph(num_reqs, k_eff_cap)
+                    if g is not None and b_cap is not None:
+                        draft_toks, trunc_lens, cond_surv = g.replay(
+                            ring_h, ring_e, ring_blen, ring_valid_mask, last_tok_vec
+                        )
+                        self.stats["cuda_graph_replays"] += 1
+                        bk = str(b_cap)
+                        self.stats["cuda_graph_replays_by_bucket"][bk] = (
+                            self.stats["cuda_graph_replays_by_bucket"].get(bk, 0) + 1
+                        )
+                    else:
+                        adapter_ids = (
+                            torch.full((num_reqs,), self.default_adapter_slot, dtype=torch.long, device=self.device)
+                            if self.slora_pool is not None
+                            else None
+                        )
+                        af_out = self._run_af_forward_core(
+                            ring_h, ring_e, ring_blen, ring_valid_mask, last_tok_vec, adapter_ids, k_eff_cap
+                        )
+                        draft_toks, trunc_lens, cond_surv = (
+                            af_out.draft_tokens,
+                            af_out.truncated_lengths,
+                            af_out.cond_survival,
+                        )
+                    self.drafts[:num_reqs, :k_eff_cap] = draft_toks[:, :k_eff_cap].to(torch.int64).clamp(0, vocab_lim)
+                    # vLLM's AdaptiveVerificationManager multiplies conditional step probs `c_k`
+                    # across steps to compute running survival `a_k = prod_{j<=k} c_j`.
+                    self.draft_token_confidence_probs[idx_mapping, :k_eff_cap] = cond_surv[:, :k_eff_cap].float()
+                    tl = trunc_lens.to(torch.int64).clamp(0, self.num_speculative_steps)
+                    self._gpu_t2_k_hist.scatter_add_(
+                        0, tl, self._gpu_ones_1 if num_reqs == 1 else torch.ones_like(tl)
+                    )
+                    self._gpu_t2_conf_tokens.add_(tl.sum())
+                    self._gpu_t2_trunc_zero.add_((tl == 0).to(torch.int64).sum())
+                    self.stats["tier2_hits"] += num_reqs
+                    self.stats["tier2_verified_tokens"] += num_reqs * k_eff_cap
+                    return self.drafts[:num_reqs, :max_k]
+                return self.drafts[:num_reqs, :max_k]
+
+            # 2. Tier-1: Rust TenantSuffixEngine (minimized single-slice CPU copy, CPU idx_mapping_np!)
+            idx_np = getattr(input_batch, "idx_mapping_np", None)
+            if idx_np is not None:
+                req_indices = [int(x) for x in idx_np[:num_reqs]]
+            else:
+                req_indices = idx_mapping.detach().cpu().tolist()
+
+            seq_lens_cpu = (
+                self.req_states.total_len.gpu[idx_mapping].detach().cpu().tolist()
+                if self.req_states is not None
+                else [0] * num_reqs
+            )
+
+            tier2_batch_rows: list[int] = []
+            tier2_req_indices: list[int] = []
+            for b, req_idx in enumerate(req_indices):
+                hit_tier1 = False
+                if self.req_states is not None:
+                    seq_len = int(seq_lens_cpu[b])
+                    prev_len = self._req_ingested_len.get(req_idx, 0)
+                    # Single combined GPU->CPU slice covering both new delta and 64-token tail!
+                    if seq_len >= 2 or seq_len > prev_len:
+                        tail_start = max(0, seq_len - 64)
+                        fetch_start = min(prev_len, tail_start) if seq_len > prev_len else tail_start
+                        span_toks = (
+                            self.req_states.all_token_ids.gpu[req_idx, fetch_start:seq_len]
+                            .detach()
+                            .cpu()
+                            .tolist()
+                        )
+                        if seq_len > prev_len:
+                            delta_off = prev_len - fetch_start
+                            delta = span_toks[delta_off:]
+                            if prev_len == 0:
+                                self.suffix_engine.update_active(self.default_tenant_id, req_idx, delta)
+                            else:
+                                self.suffix_engine.append_active(self.default_tenant_id, req_idx, delta)
+                            self._req_ingested_len[req_idx] = seq_len
+                        if seq_len >= 2:
+                            tail_off = tail_start - fetch_start
+                            tail = span_toks[tail_off:]
+                            prop = self.suffix_engine.propose(
+                                self.default_tenant_id, req_idx, tail, k_eff_cap, self.tau_suffix
+                            )
+                            is_shallow_global = (
+                                int(prop.source) == 2 and int(prop.match_len) < self.min_global_match_len
+                            )
+                            if (
+                                not is_shallow_global
+                                and prop.confidence >= self.tau_suffix
+                                and len(prop.draft_tokens) > 0
+                            ):
+                                k_eff = min(len(prop.draft_tokens), k_eff_cap)
+                                t1_toks = [max(0, min(vocab_lim, int(t))) for t in prop.draft_tokens[:k_eff]]
+                                # Pad short 1..3-token Tier-1 suffix drafts by repeating last draft token -> uniform q=1+K!
+                                if k_eff < k_eff_cap:
+                                    t1_toks.extend([t1_toks[-1]] * (k_eff_cap - k_eff))
+                                self.drafts[b, :k_eff_cap] = torch.tensor(
+                                    t1_toks,
+                                    dtype=torch.int64,
+                                    device=self.device,
+                                )
+                                self.draft_token_confidence_probs[req_idx, :k_eff] = float(prop.confidence)
+                                self.stats["tier1_hits"] += 1
+                                if int(prop.source) == 2:
+                                    self.stats["tier1_global_hits"] += 1
+                                else:
+                                    self.stats["tier1_active_hits"] += 1
+                                self.stats["tier1_tokens"] += k_eff
+                                hit_tier1 = True
+                if not hit_tier1:
+                    tier2_batch_rows.append(b)
+                    tier2_req_indices.append(req_idx)
+
+            # 3. Tier-2 Fallback: B=1 CUDA Graph (or single batched forward for B>1)
+            if (
+                tier2_req_indices
+                and self.enable_tier2
+                and budget.allow_neural
+                and self.header is not None
+                and self.bridge is not None
+            ):
+                t2_slots = torch.tensor(tier2_req_indices, dtype=torch.long, device=self.device)
+                t2_rows = torch.tensor(tier2_batch_rows, dtype=torch.long, device=self.device)
+                ring_h, ring_e, ring_blen, ring_valid_mask = self.history_ring.gather_direct_slots_gpu(t2_slots)
+                bonus_ids = last_tok_vec[t2_rows]
+                n_t2 = len(tier2_req_indices)
+                g, b_cap = self._get_or_capture_graph(n_t2, k_eff_cap)
+                if g is not None and b_cap is not None:
+                    draft_toks, trunc_lens, cond_surv = g.replay(
+                        ring_h, ring_e, ring_blen, ring_valid_mask, bonus_ids
+                    )
+                    self.stats["cuda_graph_replays"] += 1
+                    bk = str(b_cap)
+                    self.stats["cuda_graph_replays_by_bucket"][bk] = (
+                        self.stats["cuda_graph_replays_by_bucket"].get(bk, 0) + 1
+                    )
+                else:
+                    adapter_ids = (
+                        torch.full((n_t2,), self.default_adapter_slot, dtype=torch.long, device=self.device)
+                        if self.slora_pool is not None
+                        else None
+                    )
+                    af_out = self._run_af_forward_core(
+                        ring_h, ring_e, ring_blen, ring_valid_mask, bonus_ids, adapter_ids, k_eff_cap
+                    )
+                    draft_toks, trunc_lens, cond_surv = (
+                        af_out.draft_tokens,
+                        af_out.truncated_lengths,
+                        af_out.cond_survival,
+                    )
+
+                self.drafts[t2_rows, :k_eff_cap] = draft_toks[:, :k_eff_cap].to(torch.int64).clamp(0, vocab_lim)
+                self.draft_token_confidence_probs[t2_slots, :k_eff_cap] = cond_surv[:, :k_eff_cap].float()
+                tl = trunc_lens.to(torch.int64).clamp(0, self.num_speculative_steps)
+                self._gpu_t2_k_hist.scatter_add_(0, tl, torch.ones_like(tl))
+                self._gpu_t2_conf_tokens.add_(tl.sum())
+                self._gpu_t2_trunc_zero.add_((tl == 0).to(torch.int64).sum())
+                self.stats["tier2_hits"] += n_t2
+                self.stats["tier2_verified_tokens"] += n_t2 * k_eff_cap
+
+            return self.drafts[:num_reqs, :max_k]
+
+    _UniSpecVllmPluginSpeculator.__name__ = "UniSpecVllmPluginSpeculator"
+    _UniSpecVllmPluginSpeculator.__qualname__ = "UniSpecVllmPluginSpeculator"
+    return _UniSpecVllmPluginSpeculator
+
+
+UniSpecSpeculatorConfig = _make_speculator_config_subclass()
+UniSpecVllmPluginSpeculator = _make_base_speculator_subclass()
+
+
+def _install_gpu_model_runner_hook() -> bool:
+    """Idempotently attach a non-invasive post-hook to `GPUModelRunner.load_model` so
+    `UniSpecVllmPluginSpeculator` receives live GPU `self.model` (`0 B` extra VRAM embed binding)
+    and `self.rejection_sampler` (pre-`parse_output` `ShmVerifyRing` hook) without patching vLLM."""
+    global _RUNNER_HOOK_INSTALLED
+    if _RUNNER_HOOK_INSTALLED:
+        return True
+    try:
+        from vllm.v1.worker.gpu.model_runner import GPUModelRunner  # type: ignore[import-not-found]
+    except Exception:
+        return False
+
+    if getattr(GPUModelRunner.load_model, "_unispec_hooked", False):
+        _RUNNER_HOOK_INSTALLED = True
+        return True
+
+    orig_load_model = GPUModelRunner.load_model
+
+    def _unispec_post_load_model(runner_self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = orig_load_model(runner_self, *args, **kwargs)
+        spec = getattr(runner_self, "speculator", None)
+        if spec is not None and hasattr(spec, "on_target_model_loaded"):
+            try:
+                spec.on_target_model_loaded(
+                    getattr(runner_self, "model", None),
+                    getattr(runner_self, "rejection_sampler", None),
+                    runner=runner_self,
+                )
+            except TypeError:
+                spec.on_target_model_loaded(
+                    getattr(runner_self, "model", None),
+                    getattr(runner_self, "rejection_sampler", None),
+                )
+            except Exception as exc:
+                logger.warning("UniSpec post-load_model hook warning: %s", exc)
+        return result
+
+    _unispec_post_load_model._unispec_hooked = True  # type: ignore[attr-defined]
+    GPUModelRunner.load_model = _unispec_post_load_model  # type: ignore[method-assign]
+    _RUNNER_HOOK_INSTALLED = True
+    return True
+
+
+def register_unispec_plugin() -> dict[str, Any]:
+    """Idempotent `vllm.general_plugins` entrypoint invoked by `vllm.plugins.load_general_plugins()`."""
+    global _PLUGIN_REGISTERED
+    configure_cgroup_thread_limits()
+    status: dict[str, Any] = {
+        "plugin": "unispec",
+        "method": UNISPEC_METHOD_NAME,
+        "architecture": UNISPEC_ARCHITECTURE_NAME,
+        "speculator_config_class": "unispec.vllm_plugin.UniSpecSpeculatorConfig",
+        "speculator_class": "unispec.vllm_plugin.UniSpecVllmPluginSpeculator",
+        "registered_speculative_method": False,
+        "registered_model_registry": False,
+        "base_speculator_subclass": False,
+        "installed_runner_hook": False,
+    }
+
+    try:
+        from vllm.v1.worker.gpu.spec_decode.speculator_config import (  # type: ignore[import-not-found]
+            register_speculative_method,
+            registered_speculative_methods,
+        )
+
+        if UNISPEC_METHOD_NAME not in registered_speculative_methods():
+            register_speculative_method(
+                UNISPEC_METHOD_NAME,
+                "unispec.vllm_plugin.UniSpecSpeculatorConfig",
+            )
+        status["registered_speculative_method"] = True
+    except Exception as exc:
+        logger.debug("vLLM register_speculative_method unavailable in standalone mode: %s", exc)
+
+    try:
+        from vllm.v1.worker.gpu.spec_decode.speculator import (  # type: ignore[import-not-found]
+            BaseSpeculator,
+        )
+
+        status["base_speculator_subclass"] = issubclass(
+            UniSpecVllmPluginSpeculator, BaseSpeculator
+        )
+    except Exception:
+        pass
+
+    try:
+        from vllm.model_executor.models.registry import ModelRegistry  # type: ignore[import-not-found]
+
+        if UNISPEC_ARCHITECTURE_NAME not in ModelRegistry.get_supported_archs():
+            ModelRegistry.register_model(
+                UNISPEC_ARCHITECTURE_NAME,
+                "unispec.models.af_header:UniSpecAFHeader",
+            )
+        status["registered_model_registry"] = True
+    except Exception as exc:
+        logger.debug("vLLM ModelRegistry unavailable in standalone mode: %s", exc)
+
+    status["installed_runner_hook"] = _install_gpu_model_runner_hook()
+
+    # One-time vLLM V1 ABI contract probe (relies on native vLLM SpecDecodingStats / vllm:spec_decode_*
+    # metrics across the EngineCore ZMQ boundary rather than worker-side prometheus_client gauges).
+    abi_warnings: list[str] = []
+    vllm_ver = "standalone"
+    try:
+        import vllm  # type: ignore[import-not-found]
+
+        vllm_ver = str(getattr(vllm, "__version__", "unknown"))
+        from vllm.v1.worker.gpu.input_batch import InputBatch  # type: ignore[import-not-found]
+
+        ib_fields = set(getattr(InputBatch, "__dataclass_fields__", {}).keys())
+        for req_f in ("idx_mapping", "num_draft_tokens_per_req", "has_structured_output_reqs", "seq_lens_cpu_upper_bound"):
+            if req_f not in ib_fields:
+                abi_warnings.append(f"InputBatch missing expected field '{req_f}'")
+        try:
+            from vllm.v1.spec_decode.metrics import SpecDecodingStats  # type: ignore[import-not-found]
+
+            status["native_spec_decode_metrics"] = SpecDecodingStats is not None
+        except Exception:
+            status["native_spec_decode_metrics"] = False
+            abi_warnings.append("vllm.v1.spec_decode.metrics.SpecDecodingStats unavailable")
+    except Exception:
+        status["native_spec_decode_metrics"] = False
+
+    status["vllm_version"] = vllm_ver
+    status["abi_warnings"] = abi_warnings
+    status["abi_ok"] = len(abi_warnings) == 0
+    if abi_warnings:
+        logger.warning("UniSpec vLLM V1 ABI probe warnings (vllm=%s): %s", vllm_ver, "; ".join(abi_warnings))
+
+    _PLUGIN_REGISTERED = True
+    return status
+
+
+def is_plugin_registered() -> bool:
+    return _PLUGIN_REGISTERED

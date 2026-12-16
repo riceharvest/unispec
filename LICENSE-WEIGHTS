@@ -1,0 +1,71 @@
+UniSpec Community & Enterprise Weights License (v1.0)
+Copyright (c) 2026 UniSpec Authors. All rights reserved.
+
+This license governs the use, reproduction, modification, and distribution of
+the pretrained UniSpec model weights (`unispec-v1` and any checkpoint files or
+quantized/converted derivatives thereof, collectively the "Weights").
+
+1. FREE COMMUNITY & LOCAL AI USE (NO PERMISSION REQUIRED)
+   You are granted a worldwide, non-exclusive, royalty-free license to download,
+   use, run, and evaluate the Weights WITHOUT contacting us or paying any fee,
+   provided you meet EITHER (a) OR (b), AND you meet (c):
+
+   (a) Personal, Local, Academic, or Research Use:
+       You are an individual running local AI on your own hardware, a student,
+       an academic or non-profit researcher, or an open-source contributor; OR
+
+   (b) Small-Business Internal Use:
+       You are a legal entity with LESS THAN USD $1,000,000 in annual gross
+       revenue AND LESS THAN USD $1,000,000 in total external funding (equity
+       or debt raised), using the Weights strictly for your own internal
+       development or internal workflows; AND
+
+   (c) No Hosted Inference / Multi-Tenant API Serving:
+       You do NOT use the Weights to provide a hosted inference API, cloud GPU
+       serving platform, multi-tenant LLM endpoint, or commercial SaaS/product
+       serving external third-party customers.
+
+   Enterprise Evaluation / PoC Carve-Out:
+   Organizations with USD $1,000,000 or more in annual revenue or funding may
+   internally evaluate and benchmark the Weights in non-production environments
+   for up to 30 days without a Commercial License. Production deployment or
+   external serving requires a Commercial License under Section 2.
+
+2. COMMERCIAL & ENTERPRISE LICENSE REQUIRED
+   You MUST obtain a separate written Commercial License from the Licensor
+   before using the Weights if ANY of the following apply:
+
+   (a) Organization Scale:
+       You (or your parent/affiliated corporate group) have USD $1,000,000 or
+       more in annual gross revenue OR USD $1,000,000 or more in total external
+       funding; OR
+
+   (b) Hosted Inference & Commercial Products:
+       You use the Weights to accelerate any hosted inference API, cloud
+       service, multi-tenant serving endpoint, or commercially distributed
+       software/hardware appliance for external users or customers, regardless
+       of revenue or organization size; OR
+
+   (c) Commercial Redistribution:
+       You redistribute, resell, or bundle the Weights (or fine-tuned/adapted
+       derivatives of the Weights) as part of a commercial offering.
+
+   To request a Commercial or Enterprise License, contact:
+     Email:  dev@darioa.nl
+     X:      @imdariotoo (https://x.com/imdariotoo)
+     GitHub: https://github.com/riceharvest/unispec
+
+3. RESTRICTIONS
+   - You must retain this license file with any permitted copy or derivative
+     of the Weights.
+   - You may not use the Weights to train or distill a competing universal
+     speculative decoding model for commercial redistribution without written
+     permission.
+   - This license does not grant any trademark rights in "UniSpec".
+
+4. DISCLAIMER OF WARRANTY & LIMITATION OF LIABILITY
+   THE WEIGHTS ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT. IN NO EVENT SHALL
+   THE LICENSOR BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING
+   FROM, OUT OF, OR IN CONNECTION WITH THE WEIGHTS OR THEIR USE.

@@ -1,0 +1,362 @@
+{
+  "suite": "qwen4_batch",
+  "batches": "1,8,16,32,64",
+  "results": {
+    "RadixArk/Qwen4-35B-A3B-NVFP4": {
+      "vanilla_ar": {
+        "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
+        "mode": "vanilla_ar",
+        "k_val": 0,
+        "init_s": 499.2,
+        "alloc_mb": 26003.3,
+        "online_log": {},
+        "batches": {
+          "1": {
+            "batch_size": 1,
+            "tok_s": 146.6,
+            "tau": 0.985,
+            "mean_step_ms": 6.57,
+            "p99_tpot_ms": 6.63,
+            "tot_toks": 640,
+            "tot_steps": 650,
+            "sample_texts": [
+              "{\"service_id\": \"svc-1160\", \"status\": \"healthy\", \"replicas\": 4, \"cpu_millicores\": 500, \"memory_mb\": 1024, \"endpoints\": [{\"path\": \"/healthz\", \"method\": \"GET\",",
+              "\n\nThe evolution of urban architecture in coastal cities during the 19th century was profoundly shaped by the dual forces of global maritime trade and the unforgiving realities of a marine climate. As port cities expanded into vital commercial hubs, their architectural landscapes transformed to accommodate the massive influx of goods, capital, and people,",
+              "        return {\n            \"worker_id\": self.worker_id,\n            \"batch_size\": self.batch_size,\n            \"tokens_per_sec\": self.tokens_per_sec,\n            \"p50_tpot_ms\": self.p50_tpot_ms,\n            \"p99_tpot_ms\": self",
+              "\n\nThe autumn gale battered the stone walls of Lighthouse #1163, a lonely sentinel perched on the edge of the North Atlantic. Elias, the keeper, had long since grown accustomed to the symphony of crashing waves and howling wind. But tonight, the storm seemed to carry a different rhythm"
+            ]
+          },
+          "8": {
+            "batch_size": 8,
+            "continuous": true,
+            "total_reqs": 24,
+            "tok_s": 820.5,
+            "tau": 0.985,
+            "mean_step_ms": 9.44,
+            "p99_tpot_ms": 12.07,
+            "tot_toks": 1536,
+            "tot_steps": 195
+          },
+          "16": {
+            "batch_size": 16,
+            "continuous": true,
+            "total_reqs": 48,
+            "tok_s": 1407.5,
+            "tau": 0.985,
+            "mean_step_ms": 11.0,
+            "p99_tpot_ms": 13.82,
+            "tot_toks": 3072,
+            "tot_steps": 195
+          },
+          "32": {
+            "batch_size": 32,
+            "continuous": true,
+            "total_reqs": 96,
+            "tok_s": 2278.8,
+            "tau": 0.985,
+            "mean_step_ms": 13.51,
+            "p99_tpot_ms": 32.97,
+            "tot_toks": 6144,
+            "tot_steps": 195
+          },
+          "64": {
+            "batch_size": 64,
+            "continuous": true,
+            "total_reqs": 192,
+            "tok_s": 3266.2,
+            "tau": 0.985,
+            "mean_step_ms": 18.61,
+            "p99_tpot_ms": 63.36,
+            "tot_toks": 12288,
+            "tot_steps": 195
+          }
+        }
+      },
+      "native_mtp": {
+        "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
+        "mode": "native_mtp",
+        "k_val": 3,
+        "init_s": 67.1,
+        "alloc_mb": 28620.9,
+        "online_log": {},
+        "batches": {
+          "1": {
+            "batch_size": 1,
+            "tok_s": 254.7,
+            "tau": 2.56,
+            "mean_step_ms": 9.57,
+            "p99_tpot_ms": 4.05,
+            "tot_toks": 640,
+            "tot_steps": 250,
+            "sample_texts": [
+              "{\"service_id\": \"svc-1160\", \"status\": \"healthy\", \"replicas\": 4, \"cpu_millicores\": 500, \"memory_mb\": 1024, \"endpoints\": [{\"path\": \"/healthz\", \"method\": \"GET\",",
+              "\n\n# The Stone and the Sea: The Evolution of Urban Architecture in Coastal City #1161 During the 19th Century\n\nIn the annals of urban development, few cities have undergone as dramatic a transformation as Coastal City #1161. Situated on a temperate, wind-swe",
+              "        return {\n            \"worker_id\": self.worker_id,\n            \"batch_size\": self.batch_size,\n            \"tokens_per_sec\": self.tokens_per_sec,\n            \"p50_tpot_ms\": self.p50_tpot_ms,\n            \"p99_tpot_ms\": self",
+              "\n\nThe autumn storm battered Island #1163 with relentless fury, throwing salt spray against the lantern room windows as Elias, the keeper, monitored the sweeping beam. Inside the cramped control room, the usual static of the maritime band was suddenly pierced by a voice\u2014not speaking coordinates or weather warnings, but reciting a"
+            ]
+          },
+          "8": {
+            "batch_size": 8,
+            "continuous": true,
+            "total_reqs": 24,
+            "tok_s": 887.9,
+            "tau": 2.783,
+            "mean_step_ms": 17.33,
+            "p99_tpot_ms": 8.13,
+            "tot_toks": 1536,
+            "tot_steps": 81
+          },
+          "16": {
+            "batch_size": 16,
+            "continuous": true,
+            "total_reqs": 48,
+            "tok_s": 1814.4,
+            "tau": 2.768,
+            "mean_step_ms": 22.07,
+            "p99_tpot_ms": 14.9,
+            "tot_toks": 3072,
+            "tot_steps": 82
+          },
+          "32": {
+            "batch_size": 32,
+            "continuous": true,
+            "total_reqs": 96,
+            "tok_s": 2735.7,
+            "tau": 2.794,
+            "mean_step_ms": 29.35,
+            "p99_tpot_ms": 20.78,
+            "tot_toks": 6144,
+            "tot_steps": 86
+          },
+          "64": {
+            "batch_size": 64,
+            "continuous": true,
+            "total_reqs": 192,
+            "tok_s": 3770.7,
+            "tau": 2.765,
+            "mean_step_ms": 43.29,
+            "p99_tpot_ms": 29.16,
+            "tot_toks": 12288,
+            "tot_steps": 86
+          }
+        }
+      },
+      "unispec_warm_k3": {
+        "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
+        "mode": "unispec_warm_gear2",
+        "k_val": 3,
+        "init_s": 65.1,
+        "alloc_mb": 26616.8,
+        "online_log": {
+          "ema_count": 10240,
+          "gear2_loaded": true
+        },
+        "batches": {
+          "1": {
+            "batch_size": 1,
+            "tok_s": 239.2,
+            "tau": 2.37,
+            "mean_step_ms": 9.43,
+            "p99_tpot_ms": 4.27,
+            "tot_toks": 640,
+            "tot_steps": 270,
+            "sample_texts": [
+              "{\"service_id\": \"svc-1160\", \"status\": \"healthy\", \"replicas\": 4, \"cpu_millicores\": 500, \"memory_mb\": 1024, \"endpoints\": [{\"path\": \"/healthz\", \"method\": \"GET\",",
+              "\n\n# The Stone and the Sea: The Evolution of Urban Architecture in Coastal City #1161 During the 19th Century\n\nIn the annals of urban development, few cities have undergone as dramatic a transformation as Coastal City #1161. Situated on a temperate, wind-swe",
+              "        return {\n            \"worker_id\": self.worker_id,\n            \"batch_size\": self.batch_size,\n            \"tokens_per_sec\": self.tokens_per_sec,\n            \"p50_tpot_ms\": self.p50_tpot_ms,\n            \"p99_tpot_ms\": self",
+              "\n\nThe autumn storm battered Island #1163 with relentless fury, throwing salt spray against the lantern room windows as Elias, the keeper, monitored the sweeping beam. Inside the cramped control room, the usual static of the maritime band was suddenly pierced by a voice\u2014not speaking coordinates or weather warnings, but reciting a"
+            ]
+          },
+          "8": {
+            "batch_size": 8,
+            "continuous": true,
+            "total_reqs": 24,
+            "tok_s": 937.0,
+            "tau": 2.242,
+            "mean_step_ms": 17.35,
+            "p99_tpot_ms": 19.69,
+            "tot_toks": 1536,
+            "tot_steps": 102
+          },
+          "16": {
+            "batch_size": 16,
+            "continuous": true,
+            "total_reqs": 48,
+            "tok_s": 1557.4,
+            "tau": 2.383,
+            "mean_step_ms": 22.99,
+            "p99_tpot_ms": 23.37,
+            "tot_toks": 3072,
+            "tot_steps": 94
+          },
+          "32": {
+            "batch_size": 32,
+            "continuous": true,
+            "total_reqs": 96,
+            "tok_s": 2213.7,
+            "tau": 2.378,
+            "mean_step_ms": 30.87,
+            "p99_tpot_ms": 28.5,
+            "tot_toks": 6144,
+            "tot_steps": 108
+          },
+          "64": {
+            "batch_size": 64,
+            "continuous": true,
+            "total_reqs": 192,
+            "tok_s": 3143.5,
+            "tau": 2.381,
+            "mean_step_ms": 44.29,
+            "p99_tpot_ms": 34.26,
+            "tot_toks": 12288,
+            "tot_steps": 106
+          }
+        }
+      },
+      "unispec_warm_k4": {
+        "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
+        "mode": "unispec_warm_gear2",
+        "k_val": 4,
+        "init_s": 60.4,
+        "alloc_mb": 26624.4,
+        "online_log": {
+          "ema_count": 10240,
+          "gear2_loaded": true
+        },
+        "batches": {
+          "1": {
+            "batch_size": 1,
+            "tok_s": 224.3,
+            "tau": 2.481,
+            "mean_step_ms": 10.56,
+            "p99_tpot_ms": 4.58,
+            "tot_toks": 640,
+            "tot_steps": 258,
+            "sample_texts": [
+              "{\"service_id\": \"svc-1160\", \"status\": \"healthy\", \"replicas\": 4, \"cpu_millicores\": 500, \"memory_mb\": 1024, \"endpoints\": [{\"path\": \"/healthz\", \"method\": \"GET\",",
+              "\n\nThe evolution of urban architecture in coastal cities during the 19th century was a profound reflection of the interplay between economic ambition, environmental adaptation, and the shifting social fabric of the era. As global maritime trade expanded, coastal urban centers transformed from modest port settlements into bustling, cosmopolitan hubs. This rapid urban",
+              "        return {\n            \"worker_id\": self.worker_id,\n            \"batch_size\": self.batch_size,\n            \"tokens_per_sec\": self.tokens_per_sec,\n            \"p50_tpot_ms\": self.p50_tpot_ms,\n            \"p99_tpot_ms\": self",
+              "\n\nThe autumn gale howled against the stone walls of Lighthouse #1163, throwing spray over the gallery and drowning out the crash of the waves below. Elias, the keeper, climbed the spiral stairs, his boots echoing in the lantern room where the great beam swept the dark, churning sea."
+            ]
+          },
+          "8": {
+            "batch_size": 8,
+            "continuous": true,
+            "total_reqs": 24,
+            "tok_s": 889.6,
+            "tau": 2.367,
+            "mean_step_ms": 18.98,
+            "p99_tpot_ms": 18.73,
+            "tot_toks": 1536,
+            "tot_steps": 96
+          },
+          "16": {
+            "batch_size": 16,
+            "continuous": true,
+            "total_reqs": 48,
+            "tok_s": 1363.8,
+            "tau": 2.44,
+            "mean_step_ms": 25.02,
+            "p99_tpot_ms": 21.9,
+            "tot_toks": 3072,
+            "tot_steps": 103
+          },
+          "32": {
+            "batch_size": 32,
+            "continuous": true,
+            "total_reqs": 96,
+            "tok_s": 2088.0,
+            "tau": 2.589,
+            "mean_step_ms": 34.5,
+            "p99_tpot_ms": 26.99,
+            "tot_toks": 6144,
+            "tot_steps": 108
+          },
+          "64": {
+            "batch_size": 64,
+            "continuous": true,
+            "total_reqs": 192,
+            "tok_s": 2985.1,
+            "tau": 2.539,
+            "mean_step_ms": 50.8,
+            "p99_tpot_ms": 38.18,
+            "tot_toks": 12288,
+            "tot_steps": 99
+          }
+        }
+      },
+      "unispec_warm_k5": {
+        "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
+        "mode": "unispec_warm_gear2",
+        "k_val": 5,
+        "init_s": 63.2,
+        "alloc_mb": 26632.9,
+        "online_log": {
+          "ema_count": 10240,
+          "gear2_loaded": true
+        },
+        "batches": {
+          "1": {
+            "batch_size": 1,
+            "tok_s": 231.2,
+            "tau": 2.656,
+            "mean_step_ms": 10.99,
+            "p99_tpot_ms": 4.49,
+            "tot_toks": 640,
+            "tot_steps": 241,
+            "sample_texts": [
+              "{\"service_id\": \"svc-1160\", \"status\": \"healthy\", \"replicas\": 4, \"cpu_millicores\": 500, \"memory_mb\": 1024, \"endpoints\": [{\"path\": \"/healthz\", \"method\": \"GET\",",
+              "\n\nThe evolution of urban architecture in coastal cities during the 19th century was profoundly shaped by the dual forces of global maritime trade and the harsh realities of a marine climate. As port cities expanded into vital commercial hubs, their architectural landscapes transformed to accommodate the massive logistical demands of the Industrial Revolution while simultaneously adapting to the",
+              "        return {\n            \"worker_id\": self.worker_id,\n            \"batch_size\": self.batch_size,\n            \"tokens_per_sec\": self.tokens_per_sec,\n            \"p50_tpot_ms\": self.p50_tpot_ms,\n            \"p99_tpot_ms\": self",
+              "\n\nThe autumn gale battered the stone walls of Lighthouse Island #1163, a remote speck in the northern sea. Elias, the keeper for the past decade, had long since made peace with the isolation, finding comfort in the rhythmic sweep of the beam and the crackle of the old vacuum"
+            ]
+          },
+          "8": {
+            "batch_size": 8,
+            "continuous": true,
+            "total_reqs": 24,
+            "tok_s": 873.2,
+            "tau": 2.699,
+            "mean_step_ms": 20.46,
+            "p99_tpot_ms": 17.21,
+            "tot_toks": 1536,
+            "tot_steps": 98
+          },
+          "16": {
+            "batch_size": 16,
+            "continuous": true,
+            "total_reqs": 48,
+            "tok_s": 1499.6,
+            "tau": 2.824,
+            "mean_step_ms": 27.57,
+            "p99_tpot_ms": 19.75,
+            "tot_toks": 3072,
+            "tot_steps": 85
+          },
+          "32": {
+            "batch_size": 32,
+            "continuous": true,
+            "total_reqs": 96,
+            "tok_s": 2119.7,
+            "tau": 2.77,
+            "mean_step_ms": 37.49,
+            "p99_tpot_ms": 26.52,
+            "tot_toks": 6144,
+            "tot_steps": 93
+          },
+          "64": {
+            "batch_size": 64,
+            "continuous": true,
+            "total_reqs": 192,
+            "tok_s": 3079.0,
+            "tau": 2.924,
+            "mean_step_ms": 56.5,
+            "p99_tpot_ms": 35.96,
+            "tot_toks": 12288,
+            "tot_steps": 88
+          }
+        }
+      }
+    }
+  }
+}

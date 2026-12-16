@@ -1,0 +1,185 @@
+//! Safe Rust wrapper around `metal/unispec_metal.mm` + `metal/unispec_metal.metal` (`--features metal`).
+//! Compiles natively on macOS (Apple Silicon M1–M5 unified memory / SLC-resident W8A32);
+//! compiles as a clean zero-cost `None` stub on non-macOS hosts.
+
+use crate::core_1d_s2::{Core1DS2Weights, OnlineAdapter};
+use crate::vocab_trie::VocabByteTrie;
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct UniSpecMetalCtx {
+    _private: [u8; 0],
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn unispec_metal_create(
+        d_u: i32, n_layers: i32, mlp_inter: i32, byte_head_dim: i32, every_step_z: i32,
+        block_n1: *const *const f32, block_w_ih: *const *const f32, block_b_ih: *const *const f32,
+        block_w_hh: *const *const f32, block_b_hh: *const *const f32, block_n2: *const *const f32,
+        block_w13: *const *const f32, block_w2: *const *const f32,
+        out_norm_w: *const f32, z_to_gru_w: *const f32, sub_byte_emb: *const f32,
+        byte_gru_w_ih: *const f32, byte_gru_b_ih: *const f32,
+        byte_gru_w_hh: *const f32, byte_gru_b_hh: *const f32,
+        byte_norm_w: *const f32, byte_head_w: *const f32, byte_head_b: *const f32,
+        e_q8: *const i8, e_scale: *const f32, vocab_size: i32,
+        trie_tok: *const i32, num_trie_nodes: usize, trie_child_bits: *const u64,
+        edge_keys: *const i64, edge_vals: *const i32, hash_cap: usize,
+        max_probe: i32, primary_eos_id: i32, max_walk_steps: i32, hidden_dim: i32,
+    ) -> *mut UniSpecMetalCtx;
+
+    fn unispec_metal_sync_adapter(
+        c: *mut UniSpecMetalCtx,
+        w_res: *const f32, byte_lora_a: *const f32, byte_lora_b: *const f32,
+        bridge_fc1: *const f32, bridge_fc2: *const f32,
+        bridge_ema_mu: *const f32, bridge_ema_var: *const f32, bridge_ema_count: i64,
+    );
+
+    fn unispec_metal_reset_state(c: *mut UniSpecMetalCtx);
+
+    fn unispec_metal_observe_tokens(
+        c: *mut UniSpecMetalCtx, token_ids: *const i32, num_tokens: usize, out_z_steps: *mut f32,
+    );
+
+    fn unispec_metal_propose(
+        c: *mut UniSpecMetalCtx, k: i32, h_raw_or_null: *const f32,
+        t1_buf: *const i32, t1_len: i32,
+        out_drafts: *mut i32, out_logps_or_null: *mut f32, out_z_eff_or_null: *mut f32,
+    );
+
+    fn unispec_metal_destroy(c: *mut UniSpecMetalCtx);
+}
+
+pub struct MetalCore1DS2 {
+    #[cfg(target_os = "macos")]
+    ptr: *mut UniSpecMetalCtx,
+    #[cfg(target_os = "macos")]
+    d_u: usize,
+    #[cfg(target_os = "macos")]
+    last_synced_swaps: usize,
+    #[cfg(target_os = "macos")]
+    ever_synced: bool,
+}
+
+unsafe impl Send for MetalCore1DS2 {}
+
+impl MetalCore1DS2 {
+    #[cfg(target_os = "macos")]
+    pub fn try_new(
+        core: &Core1DS2Weights,
+        trie: &VocabByteTrie,
+        e_q8: &[i8],
+        e_scale: &[f32],
+        hidden_dim: usize,
+    ) -> Option<Self> {
+        let dims = core.dims;
+        let n1: Vec<*const f32> = core.blocks.iter().map(|b| b.n1_w.as_ptr()).collect();
+        let w_ih: Vec<*const f32> = core.blocks.iter().map(|b| b.w_ih.as_ptr()).collect();
+        let b_ih: Vec<*const f32> = core.blocks.iter().map(|b| b.b_ih.as_ptr()).collect();
+        let w_hh: Vec<*const f32> = core.blocks.iter().map(|b| b.w_hh.as_ptr()).collect();
+        let b_hh: Vec<*const f32> = core.blocks.iter().map(|b| b.b_hh.as_ptr()).collect();
+        let n2: Vec<*const f32> = core.blocks.iter().map(|b| b.n2_w.as_ptr()).collect();
+        let w13: Vec<*const f32> = core.blocks.iter().map(|b| b.w13.as_ptr()).collect();
+        let w2: Vec<*const f32> = core.blocks.iter().map(|b| b.w2.as_ptr()).collect();
+        let ptr = unsafe {
+            unispec_metal_create(
+                dims.d_u as i32, dims.n_layers as i32, dims.mlp_inter as i32,
+                dims.byte_head_dim as i32, if dims.every_step_z { 1 } else { 0 },
+                n1.as_ptr(), w_ih.as_ptr(), b_ih.as_ptr(), w_hh.as_ptr(), b_hh.as_ptr(),
+                n2.as_ptr(), w13.as_ptr(), w2.as_ptr(),
+                core.out_norm_w.as_ptr(), core.z_to_gru_w.as_ptr(), core.sub_byte_emb.as_ptr(),
+                core.byte_gru_w_ih.as_ptr(), core.byte_gru_b_ih.as_ptr(),
+                core.byte_gru_w_hh.as_ptr(), core.byte_gru_b_hh.as_ptr(),
+                core.byte_norm_w.as_ptr(), core.byte_head_w.as_ptr(), core.byte_head_b.as_ptr(),
+                e_q8.as_ptr(), e_scale.as_ptr(), trie.vocab_size as i32,
+                trie.trie_tok.as_ptr(), trie.trie_tok.len(), trie.trie_child_bits.as_ptr(),
+                trie.edge_keys.as_ptr(), trie.edge_vals.as_ptr(), trie.edge_keys.len(),
+                trie.max_probe as i32, trie.primary_eos_id, trie.max_walk_steps as i32, hidden_dim as i32,
+            )
+        };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr, d_u: dims.d_u, last_synced_swaps: 0, ever_synced: false })
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn try_new(
+        _core: &Core1DS2Weights,
+        _trie: &VocabByteTrie,
+        _e_q8: &[i8],
+        _e_scale: &[f32],
+        _hidden_dim: usize,
+    ) -> Option<Self> {
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn sync_adapter_if_needed(&mut self, adapter: &OnlineAdapter, swaps: usize) {
+        if self.ever_synced && swaps == self.last_synced_swaps { return; }
+        unsafe {
+            unispec_metal_sync_adapter(
+                self.ptr, adapter.w_res.as_ptr(), adapter.byte_lora_a.as_ptr(), adapter.byte_lora_b.as_ptr(),
+                adapter.bridge_fc1.as_ptr(), adapter.bridge_fc2.as_ptr(),
+                adapter.bridge_ema_mu.as_ptr(), adapter.bridge_ema_var.as_ptr(), adapter.bridge_ema_count,
+            );
+        }
+        self.last_synced_swaps = swaps;
+        self.ever_synced = true;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn sync_adapter_if_needed(&mut self, _adapter: &OnlineAdapter, _swaps: usize) {}
+
+    #[cfg(target_os = "macos")]
+    pub fn reset_state(&mut self) { unsafe { unispec_metal_reset_state(self.ptr) }; }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn reset_state(&mut self) {}
+
+    #[cfg(target_os = "macos")]
+    pub fn observe_tokens(&mut self, token_ids: &[i32], want_z: bool) -> Vec<Vec<f32>> {
+        if token_ids.is_empty() { return Vec::new(); }
+        if !want_z {
+            unsafe { unispec_metal_observe_tokens(self.ptr, token_ids.as_ptr(), token_ids.len(), std::ptr::null_mut()); }
+            return Vec::new();
+        }
+        let mut flat = vec![0.0f32; token_ids.len() * self.d_u];
+        unsafe { unispec_metal_observe_tokens(self.ptr, token_ids.as_ptr(), token_ids.len(), flat.as_mut_ptr()); }
+        (0..token_ids.len()).map(|i| flat[i * self.d_u..(i + 1) * self.d_u].to_vec()).collect()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn observe_tokens(&mut self, _token_ids: &[i32], _want_z: bool) -> Vec<Vec<f32>> { Vec::new() }
+
+    #[cfg(target_os = "macos")]
+    pub fn propose_with_conf(
+        &mut self, k: usize, h_raw: Option<&[f32]>, t1_buf: &[i32], t1_len: usize,
+        out_drafts: &mut [i32], out_logps: &mut [f32], out_z_eff: &mut [f32],
+    ) {
+        let h_ptr = h_raw.map(|s| s.as_ptr()).unwrap_or(std::ptr::null());
+        unsafe {
+            unispec_metal_propose(
+                self.ptr, k as i32, h_ptr, t1_buf.as_ptr(), t1_len as i32,
+                out_drafts.as_mut_ptr(), out_logps.as_mut_ptr(), out_z_eff.as_mut_ptr(),
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn propose_with_conf(
+        &mut self, _k: usize, _h_raw: Option<&[f32]>, _t1_buf: &[i32], _t1_len: usize,
+        _out_drafts: &mut [i32], _out_logps: &mut [f32], _out_z_eff: &mut [f32],
+    ) {}
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MetalCore1DS2 {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { unispec_metal_destroy(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}

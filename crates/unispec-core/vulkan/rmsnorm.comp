@@ -1,0 +1,71 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Single-workgroup RMSNorm (mode 0) and OpaqueFeatureBridge EMA-normalize + RMSNorm (mode 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer XBuf { float x_in[]; };
+layout(std430, binding = 1) readonly buffer WBuf { float w_in[]; };
+layout(std430, binding = 2) readonly buffer MuBuf { float ema_mu[]; };
+layout(std430, binding = 3) readonly buffer VarBuf { float ema_var[]; };
+layout(std430, binding = 4) buffer OutBuf { float out_buf[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint x_off;
+    uint w_off;
+    uint out_off;
+    uint mode; // 0: RMSNorm (with w if flags&1), 1: bridge EMA-norm + RMSNorm
+    uint flags;
+} pc;
+
+shared float s_sub[16];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float ss = 0.0;
+    if (pc.mode == 0u) {
+        for (uint i = tid; i < pc.n; i += 256u) {
+            float v = x_in[pc.x_off + i];
+            ss = fma(v, v, ss);
+        }
+    } else {
+        for (uint i = tid; i < pc.n; i += 256u) {
+            float v = x_in[pc.x_off + i];
+            if (isnan(v) || isinf(v)) v = 0.0;
+            v = clamp(v, -1e4, 1e4);
+            float std_v = sqrt(max(ema_var[i], 1e-6)) + 1e-4;
+            float hs = (v - ema_mu[i]) / std_v;
+            ss = fma(hs, hs, ss);
+        }
+    }
+    ss = subgroupAdd(ss);
+    if (gl_SubgroupInvocationID == 0) {
+        s_sub[gl_SubgroupID] = ss;
+    }
+    barrier();
+    if (tid == 0u) {
+        uint n_sub = 256u / gl_SubgroupSize;
+        float tot = 0.0;
+        for (uint j = 0u; j < n_sub; ++j) tot += s_sub[j];
+        s_sub[0] = inversesqrt(tot / float(pc.n) + 1e-6);
+    }
+    barrier();
+    float inv = s_sub[0];
+    if (pc.mode == 0u) {
+        for (uint i = tid; i < pc.n; i += 256u) {
+            float v = x_in[pc.x_off + i] * inv;
+            if ((pc.flags & 1u) != 0u) v *= w_in[pc.w_off + i];
+            out_buf[pc.out_off + i] = v;
+        }
+    } else {
+        for (uint i = tid; i < pc.n; i += 256u) {
+            float v = x_in[pc.x_off + i];
+            if (isnan(v) || isinf(v)) v = 0.0;
+            v = clamp(v, -1e4, 1e4);
+            float std_v = sqrt(max(ema_var[i], 1e-6)) + 1e-4;
+            float hs = (v - ema_mu[i]) / std_v;
+            out_buf[pc.out_off + i] = hs * inv;
+        }
+    }
+}
