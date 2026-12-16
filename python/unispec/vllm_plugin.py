@@ -2348,7 +2348,7 @@ def _make_base_speculator_subclass() -> type:
                     and spec_ref._v2_shim.runtime.cfg.enable_online_training
                     and logits is not None
                     and logits.numel() > 0
-                    and not torch.cuda.is_current_stream_capturing()
+                    and (logits.device.type != "cuda" or not torch.cuda.is_current_stream_capturing())
                 ):
                     try:
                         # Continuous low-overhead top16 Soft-KL tap:

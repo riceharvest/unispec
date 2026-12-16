@@ -208,8 +208,13 @@ class UniSpecRuntime:
 
     def __init__(self, cfg: RuntimeConfig | None = None) -> None:
         self.cfg = cfg or RuntimeConfig()
-        self.device = torch.device(self.cfg.device if (self.cfg.device != "cuda" or torch.cuda.is_available()) else "cpu")
-        self.dtype = self.cfg.dtype if self.device.type == "cuda" else torch.float32
+        req_dev = str(self.cfg.device)
+        if req_dev.startswith("cuda") and not torch.cuda.is_available():
+            req_dev = "xpu" if (hasattr(torch, "xpu") and torch.xpu.is_available()) else "cpu"
+        elif req_dev.startswith("xpu") and not (hasattr(torch, "xpu") and torch.xpu.is_available()):
+            req_dev = "cpu"
+        self.device = torch.device(req_dev)
+        self.dtype = self.cfg.dtype if self.device.type in ("cuda", "xpu") else torch.float32
 
         self.mounted: bool = False
         self.tp_group: Any = None
@@ -730,7 +735,7 @@ class UniSpecRuntime:
             self._native is not None
             and B <= 128
             and T <= 9
-            and not torch.cuda.is_current_stream_capturing()
+            and (self.device.type != "cuda" or not torch.cuda.is_current_stream_capturing())
         ):
             s_i32 = slot_ids.to(device=self.device, dtype=torch.int32).contiguous()
             toks_c = toks.contiguous()
@@ -795,7 +800,7 @@ class UniSpecRuntime:
             and self.device.type == "cuda"
             and B <= self.cfg.max_draft_batch
             and T <= 16
-            and not torch.cuda.is_current_stream_capturing()
+            and (self.device.type != "cuda" or not torch.cuda.is_current_stream_capturing())
         )
         ctx_toks_snap_cg = (
             self.tier1.hist[slot_ids.to(device=self.device, dtype=torch.long).clamp(0, self.cfg.max_slots - 1), -self.cfg.replay.gear2_ctx_len :].clone()
@@ -970,7 +975,7 @@ class UniSpecRuntime:
         use_cg = (
             self.cfg.enable_cuda_graphs
             and self.device.type == "cuda"
-            and not torch.cuda.is_current_stream_capturing()
+            and (self.device.type != "cuda" or not torch.cuda.is_current_stream_capturing())
         )
 
         def _run_neural(sel_s: torch.Tensor, sel_t1_d: torch.Tensor, sel_t1_m: torch.Tensor) -> torch.Tensor:
@@ -980,7 +985,7 @@ class UniSpecRuntime:
                 and self._native_out_scratch is not None
                 and n_sel <= 128
                 and K <= 8
-                and not torch.cuda.is_current_stream_capturing()
+                and (self.device.type != "cuda" or not torch.cuda.is_current_stream_capturing())
             ):
                 s_i32 = sel_s.to(device=self.device, dtype=torch.int32).contiguous()
                 h_in = self.slot_last_h[sel_s].contiguous() if self.slot_last_h is not None else None

@@ -157,8 +157,15 @@ class AsyncAdapterTrainer:
         self._lock = threading.Lock()
         self._training_active: bool = False
         self._swap_ready: bool = False
-        self._train_stream = torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
-        self._ready_event = torch.cuda.Event() if self.device.type == "cuda" else None
+        if self.device.type == "cuda":
+            self._train_stream: Any = torch.cuda.Stream(device=self.device)
+            self._ready_event: Any = torch.cuda.Event()
+        elif self.device.type == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
+            self._train_stream = torch.xpu.Stream(device=self.device)
+            self._ready_event = torch.xpu.Event()
+        else:
+            self._train_stream = None
+            self._ready_event = None
         self._wake_ev = threading.Event()
         self._idle_ev = threading.Event()
         self._idle_ev.set()
@@ -346,7 +353,7 @@ class AsyncAdapterTrainer:
                 ):
                     self._run_gear2_step(idx[: min(B, self.cfg.gear2_batch_size)], v_ids_lut, v_lens_lut, L_train, V_max)
 
-                if self.device.type != "cuda":
+                if self.device.type not in ("cuda", "xpu"):
                     last_loss = float(loss.item())
 
         return last_loss
@@ -613,7 +620,8 @@ class AsyncAdapterTrainer:
             self._wake_ev.clear()
             try:
                 assert self._train_stream is not None
-                with torch.cuda.stream(self._train_stream):
+                stream_ctx = torch.cuda.stream(self._train_stream) if self.device.type == "cuda" else torch.xpu.stream(self._train_stream)
+                with stream_ctx:
                     self._run_shadow_steps(self._pending_steps_per_job)
                     if not self._check_shadow_finite():
                         self._restore_lkg_snapshot("non-finite shadow weights")
@@ -663,7 +671,7 @@ class AsyncAdapterTrainer:
 
     def wait_idle(self) -> None:
         self._idle_ev.wait(timeout=10.0)
-        if self._ready_event is not None and self.device.type == "cuda":
+        if self._ready_event is not None and self.device.type in ("cuda", "xpu"):
             self._ready_event.synchronize()
         self.maybe_swap_live_weights()
 
