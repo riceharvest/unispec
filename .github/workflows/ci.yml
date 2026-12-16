@@ -25,7 +25,7 @@ jobs:
           python-version: "3.12"
       - name: Install CPU PyTorch, maturin, pytest, and build unispec._core
         run: |
-          python -m pip install --upgrade pip maturin pytest pytest-xdist safetensors tokenizers huggingface_hub
+          python -m pip install --upgrade pip maturin pytest pytest-xdist numpy safetensors tokenizers huggingface_hub
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
           maturin build --release -i python --out dist_ci
           pip install --force-reinstall --no-deps dist_ci/*.whl
