@@ -168,6 +168,30 @@ class SglangUniSpecShim:
         return drafts
 
     @torch.no_grad()
+    def draft_tree_batch(
+        self,
+        reqs: Sequence[Any],
+        *,
+        chain_len: int = 4,
+        fork_len: int = 2,
+        fork_ratio: float = 0.45,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`[4-chain + 2-fork]` 1-Fork Micro-Tree draft for SGLang FlashInfer tree verification."""
+        rid_key = tuple(getattr(r, "rid", r) for r in reqs)
+        if self._cached_rids == rid_key and self._cached_slot_t is not None:
+            slot_t = self._cached_slot_t
+        else:
+            if any(_is_dummy_req(r) for r in reqs):
+                total_n = int(chain_len) + int(fork_len)
+                dummy = torch.full((len(reqs), total_n), -1, dtype=torch.int32, device=self.runtime.device)
+                return dummy, torch.arange(-1, total_n - 1, dtype=torch.int32, device=self.runtime.device), torch.eye(total_n, dtype=torch.bool, device=self.runtime.device)
+            sids = [self.slots.get_or_alloc(rid)[0] for rid in rid_key]
+            slot_t = self.slots.stage_slots(sids)
+        return self.runtime.propose_micro_tree(
+            slot_t, chain_len=chain_len, fork_len=fork_len, fork_ratio=fork_ratio
+        )
+
+    @torch.no_grad()
     def finish_or_retract(self, reqs: Sequence[Any]) -> None:
         """Reset slots on both normal completion and RadixAttention retraction."""
         self._cached_rids = None

@@ -1144,6 +1144,220 @@ class Core1DS2(nn.Module):
 
         return torch.stack(out_cols, dim=1).to(torch.int32)
 
+    @torch.no_grad()
+    def decode_batch_trie_top2_gpu(
+        self,
+        z_eff: torch.Tensor,  # [B, d_u]
+        *,
+        fork_ratio: float = 0.45,
+        byte_lora_a: nn.Linear | None = None,
+        byte_lora_b: nn.Linear | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Top-1 + runner-up Top-2 GPU trie walk for `[4-chain + 2-fork]` 1-Fork Micro-Tree.
+
+        Splits at the first byte of the token when `p2 / p1 >= fork_ratio`, walking the runner-up
+        branch in parallel on GPU with zero host syncs.
+        Returns `(tok1: int32[B], tok2: int32[B], fork_active: bool[B])`.
+        """
+        assert self.trie is not None
+        B = z_eff.shape[0]
+        dev = z_eff.device
+        la = self.byte_lora_a if byte_lora_a is None else byte_lora_a
+        lb = self.byte_lora_b if byte_lora_b is None else byte_lora_b
+
+        z_proj = self.z_to_gru(z_eff)
+        h0 = torch.tanh(z_proj)
+        b_start = torch.full((B,), BYTE_VOCAB, dtype=torch.long, device=dev)
+        inp0 = self.sub_byte_emb(b_start) + z_proj if self.cfg.every_step_z else self.sub_byte_emb(b_start)
+        h1 = self.byte_gru(inp0, h0)
+        hn1 = self.byte_norm(h1)
+        logits0 = self.byte_head(hn1) + lb(la(hn1))
+        root_nodes = torch.zeros(B, dtype=torch.int32, device=dev)
+        mask0 = self.trie.valid_next_mask_batch(root_nodes)
+        masked0 = logits0.float().masked_fill(~mask0, -1e9)
+        top2_vals, top2_idx = torch.topk(masked0, k=2, dim=-1)  # [B, 2]
+        ratio = torch.exp((top2_vals[:, 1] - top2_vals[:, 0]).clamp(min=-20.0, max=0.0))
+        fork_active = (ratio >= float(fork_ratio)) & (top2_vals[:, 1] > -1e8)
+
+        # Walk both branches (main = 0..B-1, runner-up = B..2B-1) in one batched 2B loop
+        z_proj2 = torch.cat([z_proj, z_proj], dim=0)
+        h = torch.cat([h1, h1], dim=0)
+        b_next = torch.cat([top2_idx[:, 0], top2_idx[:, 1]], dim=0)
+        nodes = torch.zeros(2 * B, dtype=torch.int32, device=dev)
+        best_tok = torch.full((2 * B,), -1, dtype=torch.int32, device=dev)
+        eos_t = torch.full((2 * B,), self.trie.primary_eos_id, dtype=torch.int32, device=dev)
+
+        # Apply step-0 forced byte choice (top-1 for main, top-2 for fork)
+        is_eos0 = (b_next == EOS_BYTE) & (self.trie.primary_eos_id >= 0)
+        is_eot0 = b_next == EOT_BYTE
+        done = is_eos0 | is_eot0
+        best_tok = torch.where(is_eos0, eos_t, best_tok)
+        nxt0, found0 = self.trie.lookup_edge_batch(nodes, b_next)
+        step_ok0 = (~done) & (b_next < 256) & found0
+        nodes = torch.where(step_ok0, nxt0, nodes)
+        nxt_tok0 = self.trie.trie_tok[nodes]
+        best_tok = torch.where(step_ok0 & (nxt_tok0 >= 0), nxt_tok0, best_tok)
+        done = done | ((~done) & (b_next < 256) & (~found0))
+        b_in = torch.where(step_ok0, b_next, torch.full_like(b_next, BYTE_VOCAB))
+
+        if _HAS_TRITON and z_eff.is_cuda:
+            done_i8 = done.to(torch.int8)
+            bg_w_ih, bg_b_ih = self.byte_gru.weight_ih, self.byte_gru.bias_ih
+            bg_w_hh, bg_b_hh = self.byte_gru.weight_hh, self.byte_gru.bias_hh
+            for _ in range(1, self.cfg.max_walk_steps):
+                inp = self.sub_byte_emb(b_in) + z_proj2 if self.cfg.every_step_z else self.sub_byte_emb(b_in)
+                gi = F.linear(inp, bg_w_ih, bg_b_ih)
+                gh = F.linear(h, bg_w_hh, bg_b_hh)
+                h, _ = _fused_gru_step(gi, gh, h)
+                hn = self.byte_norm(h)
+                logits = self.byte_head(hn) + lb(la(hn))
+                _trie_step_fused_kernel[(2 * B,)](
+                    logits,
+                    nodes,
+                    done_i8,
+                    best_tok,
+                    b_in,
+                    self.trie.trie_child_bits,
+                    self.trie.trie_tok,
+                    self.trie.edge_keys,
+                    self.trie.edge_vals,
+                    primary_eos_id=self.trie.primary_eos_id,
+                    hash_mask=self.trie.hash_mask,
+                    MAX_PROBE=max(1, self.trie.max_probe),
+                    stride_l=logits.stride(0),
+                    B=2 * B,
+                )
+        else:
+            for _ in range(1, self.cfg.max_walk_steps):
+                inp = self.sub_byte_emb(b_in) + z_proj2 if self.cfg.every_step_z else self.sub_byte_emb(b_in)
+                h = self.byte_gru(inp, h)
+                hn = self.byte_norm(h)
+                logits = self.byte_head(hn) + lb(la(hn))
+                mask = self.trie.valid_next_mask_batch(nodes)
+                masked = logits.masked_fill(~mask, -1e9)
+                b_next = masked.argmax(dim=-1)
+
+                is_eos = (b_next == EOS_BYTE) & (nodes == 0) & (self.trie.primary_eos_id >= 0)
+                is_eot = b_next == EOT_BYTE
+                cur_tok = self.trie.trie_tok[nodes]
+                best_tok = torch.where((~done) & is_eos, eos_t, best_tok)
+                best_tok = torch.where((~done) & is_eot & (cur_tok >= 0), cur_tok, best_tok)
+                done = done | is_eos | is_eot
+
+                nxt_nodes, found = self.trie.lookup_edge_batch(nodes, b_next)
+                step_ok = (~done) & (b_next < 256) & found
+                nodes = torch.where(step_ok, nxt_nodes, nodes)
+                nxt_tok = self.trie.trie_tok[nodes]
+                best_tok = torch.where(step_ok & (nxt_tok >= 0), nxt_tok, best_tok)
+                done = done | ((~done) & (b_next < 256) & (~found))
+                b_in = torch.where(step_ok, b_next, b_in)
+
+        tok1 = best_tok[:B]
+        tok2 = torch.where(fork_active & (best_tok[B:] != tok1), best_tok[B:], torch.full_like(tok1, -1))
+        fork_active = tok2 >= 0
+        return tok1, tok2, fork_active
+
+    @torch.no_grad()
+    def rollout_micro_tree_gpu(
+        self,
+        state_in: torch.Tensor,              # [B, n_layers, d_u]
+        z_init: torch.Tensor,                # [B, d_u]
+        h_frontier: torch.Tensor | None,     # [B, D]
+        *,
+        chain_len: int = 4,
+        fork_len: int = 2,
+        fork_ratio: float = 0.45,
+        t1_drafts: torch.Tensor | None = None,
+        t1_mask: torch.Tensor | None = None,
+        ctx_ring: torch.Tensor | None = None,
+        ctx_len: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`[4-chain + 2-fork]` 1-Fork Micro-Tree rollout for FlashInfer / SGLang tree verification.
+
+        Returns:
+          - `draft_ids`: `int32[B, chain_len + fork_len]` (positions `0..chain_len-1` main chain,
+            `chain_len..chain_len+fork_len-1` runner-up fork or `-1` when inactive)
+          - `parent_idx`: `int32[chain_len + fork_len]` (`[-1, 0, 1, 2, -1, 4]` for `4+2`)
+          - `tree_mask`: `bool[chain_len + fork_len, chain_len + fork_len]` causal tree attention mask
+        """
+        B = state_in.shape[0]
+        dev = state_in.device
+        total_n = int(chain_len) + int(fork_len)
+        b_deltas = self.bridge(h_frontier) if (self.bridge is not None and h_frontier is not None) else None
+        ctx_gate = (
+            (self.bridge.ema_count >= self.bridge.ema_warmup).to(dtype=self.w_res.dtype)
+            if self.bridge is not None
+            else None
+        )
+        use_ctx = self.ctx_bridge is not None and ctx_ring is not None and ctx_len is not None
+        readout_m = self._eye_d_u.to(dtype=self.w_res.dtype) + self.w_res
+        use_stitch = t1_drafts is not None and t1_mask is not None
+
+        # Step 0: get top-1 (main chain) AND runner-up top-2 (fork root)
+        z0 = z_init
+        if b_deltas is not None:
+            z0 = z0 + b_deltas[:, 0, :]
+        if use_ctx and self.ctx_bridge is not None:
+            z0 = z0 + self.ctx_bridge(z0, ctx_ring, ctx_len, gate=ctx_gate)
+        z0_eff = z0 @ readout_m
+        tok1_0, tok2_0, fork_active = self.decode_batch_trie_top2_gpu(z0_eff, fork_ratio=fork_ratio)
+        if use_stitch and t1_drafts is not None and t1_mask is not None:
+            tok1_0 = torch.where(t1_mask[:, 0], t1_drafts[:, 0], tok1_0)
+
+        out_cols: list[torch.Tensor] = [tok1_0]
+        state_main = state_in
+        state_fork = state_in.clone() if fork_len > 0 else state_in
+
+        # Advance main chain steps 1..chain_len-1
+        tok_prev = tok1_0
+        for step in range(1, int(chain_len)):
+            e_tok = self.lookup_token_embed(tok_prev.clamp(min=0)).unsqueeze(1)
+            z_seq, state_main = self.backbone(e_tok, state_main)
+            z_step = z_seq[:, 0, :]
+            if b_deltas is not None:
+                z_step = z_step + b_deltas[:, min(step, b_deltas.shape[1] - 1), :]
+            if use_ctx and self.ctx_bridge is not None:
+                z_step = z_step + self.ctx_bridge(z_step, ctx_ring, ctx_len, gate=ctx_gate)
+            pred = self.decode_batch_trie_gpu(z_step @ readout_m)
+            if use_stitch and t1_drafts is not None and t1_mask is not None and step < t1_drafts.shape[1]:
+                tok = torch.where(t1_mask[:, step], t1_drafts[:, step], pred)
+            else:
+                tok = pred
+            out_cols.append(tok)
+            tok_prev = tok
+
+        # Advance runner-up fork branch (fork_len tokens starting with tok2_0)
+        if int(fork_len) > 0:
+            out_cols.append(tok2_0)
+            tok_f = tok2_0
+            for step in range(1, int(fork_len)):
+                e_tok = self.lookup_token_embed(tok_f.clamp(min=0)).unsqueeze(1)
+                z_seq, state_fork = self.backbone(e_tok, state_fork)
+                z_step = z_seq[:, 0, :]
+                if b_deltas is not None:
+                    z_step = z_step + b_deltas[:, min(step, b_deltas.shape[1] - 1), :]
+                if use_ctx and self.ctx_bridge is not None:
+                    z_step = z_step + self.ctx_bridge(z_step, ctx_ring, ctx_len, gate=ctx_gate)
+                pred_f = self.decode_batch_trie_gpu(z_step @ readout_m)
+                tok_f = torch.where(fork_active, pred_f, torch.full_like(pred_f, -1))
+                out_cols.append(tok_f)
+
+        parents = [-1] + list(range(int(chain_len) - 1))
+        if int(fork_len) > 0:
+            parents.append(-1)
+            for j in range(1, int(fork_len)):
+                parents.append(int(chain_len) + j - 1)
+        parent_idx = torch.tensor(parents, dtype=torch.int32, device=dev)
+
+        tree_mask = torch.zeros((total_n, total_n), dtype=torch.bool, device=dev)
+        for i in range(int(chain_len)):
+            tree_mask[i, : i + 1] = True
+        for j in range(int(fork_len)):
+            idx_j = int(chain_len) + j
+            tree_mask[idx_j, int(chain_len) : idx_j + 1] = True
+
+        return torch.stack(out_cols, dim=1).to(torch.int32), parent_idx, tree_mask
+
     def byte_sequence_nll(
         self,
         z_eff: torch.Tensor,          # [N, d_u]

@@ -1,0 +1,69 @@
+{
+  "model": "Qwen/Qwen3-8B",
+  "sglang_ar": {
+    "B=1": {
+      "tok_s": 85.4,
+      "toks": 64,
+      "sec": 0.749
+    },
+    "B=8": {
+      "tok_s": 668.5,
+      "toks": 512,
+      "sec": 0.766
+    },
+    "B=16": {
+      "tok_s": 1316.3,
+      "toks": 1024,
+      "sec": 0.778
+    },
+    "B=32": {
+      "tok_s": 1523.8,
+      "toks": 2048,
+      "sec": 1.344
+    }
+  },
+  "unispec_v1_1_sglang_eval": {
+    "metrics_after_warm": {
+      "mounted": true,
+      "tp_rank": 0,
+      "bypass_active": false,
+      "alpha_ema": 1.0,
+      "propose_steps": 0,
+      "observe_steps": 384,
+      "train_steps": 1440,
+      "gear2_trained": true,
+      "swaps_applied": 90,
+      "watchdog_resets": 0,
+      "ema_count": 384
+    },
+    "chain_k4": {
+      "mean_tau": 1.774,
+      "steps": 433,
+      "tokens": 768,
+      "draft_ms": 17.553,
+      "fork_active_rate": 0.0,
+      "fork_saves": 0,
+      "exact_match_rate": 1.0
+    },
+    "chain_k5": {
+      "mean_tau": 2.053,
+      "steps": 374,
+      "tokens": 768,
+      "draft_ms": 22.924,
+      "fork_active_rate": 0.0,
+      "fork_saves": 0,
+      "exact_match_rate": 1.0
+    },
+    "micro_tree_4_2": {
+      "mean_tau": 2.11,
+      "steps": 364,
+      "tokens": 768,
+      "draft_ms": 22.626,
+      "fork_active_rate": 0.041,
+      "fork_saves": 2,
+      "exact_match_rate": 1.0
+    },
+    "tree_tau_lift_vs_k4": 0.336,
+    "tree_tau_lift_vs_k5": 0.057
+  }
+}

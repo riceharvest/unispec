@@ -1170,6 +1170,76 @@ class UniSpecRuntime:
         return out
 
     @torch.no_grad()
+    def propose_micro_tree(
+        self,
+        slot_ids: torch.Tensor,
+        *,
+        chain_len: int = 4,
+        fork_len: int = 2,
+        fork_ratio: float = 0.45,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`[4-chain + 2-fork]` 1-Fork Micro-Tree proposal for SGLang / FlashInfer tree verification."""
+        B = int(slot_ids.shape[0])
+        total_n = int(chain_len) + int(fork_len)
+        parents = [-1] + list(range(int(chain_len) - 1)) + ([-1] + [int(chain_len) + j - 1 for j in range(1, int(fork_len))] if fork_len > 0 else [])
+        parent_idx = torch.tensor(parents, dtype=torch.int32, device=self.device)
+        tree_mask = torch.zeros((total_n, total_n), dtype=torch.bool, device=self.device)
+        for i in range(int(chain_len)):
+            tree_mask[i, : i + 1] = True
+        for j in range(int(fork_len)):
+            tree_mask[int(chain_len) + j, int(chain_len) : int(chain_len) + j + 1] = True
+
+        if not self.mounted or B == 0:
+            return torch.full((B, total_n), -1, dtype=torch.int32, device=self.device), parent_idx, tree_mask
+
+        if not self.is_tp_master:
+            out = torch.empty((B, total_n), dtype=torch.int32, device=self.device)
+            dist.broadcast(out, src=self.tp_src_rank, group=self.tp_group)
+            return out, parent_idx, tree_mask
+
+        if self.is_bypass_active():
+            out = torch.full((B, total_n), -1, dtype=torch.int32, device=self.device)
+            if self.tp_group is not None and dist.is_initialized():
+                dist.broadcast(out, src=self.tp_src_rank, group=self.tp_group)
+            return out, parent_idx, tree_mask
+
+        assert self.core is not None and self.committed_state is not None and self.committed_z is not None
+        assert self.tier1 is not None and self.trainer is not None
+        if self.cfg.enable_online_training:
+            self.trainer.maybe_swap_live_weights()
+
+        s_raw = slot_ids.to(device=self.device, dtype=torch.long)
+        valid_slot = (s_raw >= 0) & (s_raw < self.cfg.max_slots)
+        s = s_raw.clamp(0, self.cfg.max_slots - 1)
+        if self.cfg.enable_tier1:
+            t1_d, t1_m = self.tier1.propose_batch(s, int(chain_len))
+        else:
+            t1_d = torch.full((B, int(chain_len)), -1, dtype=torch.int32, device=self.device)
+            t1_m = torch.zeros((B, int(chain_len)), dtype=torch.bool, device=self.device)
+
+        st_scratch = self.committed_state[s].clone()
+        z_scratch = self.committed_z[s].clone()
+        h_scratch = self.slot_last_h[s].clone() if self.slot_last_h is not None else None
+        ctx_r = self.slot_ctx_ring[s].clone() if self.slot_ctx_ring is not None else None
+        ctx_l = self.slot_ctx_len[s].clone() if self.slot_ctx_len is not None else None
+        out, parent_idx, tree_mask = self.core.rollout_micro_tree_gpu(
+            st_scratch,
+            z_scratch,
+            h_scratch,
+            chain_len=int(chain_len),
+            fork_len=int(fork_len),
+            fork_ratio=float(fork_ratio),
+            t1_drafts=t1_d,
+            t1_mask=t1_m,
+            ctx_ring=ctx_r,
+            ctx_len=ctx_l,
+        )
+        out = torch.where(valid_slot.unsqueeze(1), out, torch.full_like(out, -1))
+        if self.tp_group is not None and dist.is_initialized():
+            dist.broadcast(out, src=self.tp_src_rank, group=self.tp_group)
+        return out, parent_idx, tree_mask
+
+    @torch.no_grad()
     def on_finish(self, slot_ids: torch.Tensor) -> None:
         """Reset finished slots' committed state & Tier-1 history (zero sync, safe on -1)."""
         if not self.mounted or not self.is_tp_master or slot_ids.numel() == 0:
