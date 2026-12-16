@@ -577,6 +577,11 @@ class OpaqueFeatureBridge(nn.Module):
         h_std = (hf - self.ema_mu) / std
         return F.rms_norm(h_std, (h_std.shape[-1],))
 
+    def project_ctx(self, h_raw: torch.Tensor) -> torch.Tensor:
+        """Project opaque target hidden state `h` -> `[..., bottleneck]` for the `W_h = 32` context ring."""
+        hn = self.normalize(h_raw).to(dtype=self.fc1.weight.dtype)
+        return F.silu(self.fc1(hn))
+
     def forward(self, h_raw: torch.Tensor | None) -> torch.Tensor | None:
         if h_raw is None:
             return None
@@ -585,6 +590,78 @@ class OpaqueFeatureBridge(nn.Module):
         gate = (self.ema_count >= self.ema_warmup).to(dtype=y.dtype)
         y = y * gate
         return y.view(*y.shape[:-1], self.k_horizons, self.d_u)
+
+
+class OpaqueContextBridge(nn.Module):
+    """`W_h = 32` Opaque Target-Hidden Cross-Attention Bridge (`~12 µs`, `4 MB` L2 ring, zero target weights).
+
+    Reads the last `W_h = 32` projected target activations `u_{t-32..t-1}` (including tail-32 prompt
+    prefill hidden states) via a single 4-head cross-attention step per draft horizon.
+    Zero-initialized `o_proj` guarantees bit-exact v1.0 Day-0 equivalence before online adaptation.
+    """
+
+    def __init__(
+        self,
+        d_u: int,
+        ctx_dim: int = 256,
+        *,
+        n_heads: int = 4,
+        window: int = 32,
+        scale: float = 0.25,
+    ) -> None:
+        super().__init__()
+        self.d_u = int(d_u)
+        self.ctx_dim = int(ctx_dim)
+        self.n_heads = int(n_heads)
+        self.head_dim = self.ctx_dim // self.n_heads
+        assert self.head_dim * self.n_heads == self.ctx_dim
+        self.window = int(window)
+        self.scale = float(scale)
+        self.inv_sqrt_d = 1.0 / math.sqrt(float(self.head_dim))
+
+        self.q_proj = nn.Linear(self.d_u, self.ctx_dim, bias=False)
+        self.v_proj = nn.Linear(self.ctx_dim, self.ctx_dim, bias=False)
+        self.o_proj = nn.Linear(self.ctx_dim, self.d_u, bias=False)
+        nn.init.orthogonal_(self.q_proj.weight, gain=1.0 / math.sqrt(max(1, self.d_u)))
+        nn.init.orthogonal_(self.v_proj.weight, gain=1.0 / math.sqrt(max(1, self.ctx_dim)))
+        nn.init.zeros_(self.o_proj.weight)
+        self.register_buffer("_w_idx", torch.arange(self.window, dtype=torch.int32).view(1, 1, 1, self.window), persistent=False)
+
+    def forward(
+        self,
+        z_step: torch.Tensor,          # [..., d_u]
+        ctx_ring: torch.Tensor | None, # [..., W, ctx_dim]
+        ctx_len: torch.Tensor | None,  # [...] int32
+        *,
+        gate: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if ctx_ring is None or ctx_len is None:
+            return torch.zeros_like(z_step)
+        orig_shape = z_step.shape
+        z2 = z_step.reshape(-1, self.d_u)
+        B = z2.shape[0]
+        W = ctx_ring.shape[-2]
+        ring = ctx_ring.reshape(B, W, self.ctx_dim).to(dtype=self.q_proj.weight.dtype)
+        clen = ctx_len.reshape(B).to(device=z2.device, dtype=torch.int32)
+
+        q = self.q_proj(z2.to(dtype=self.q_proj.weight.dtype)).view(B, self.n_heads, 1, self.head_dim)
+        k = ring.view(B, W, self.n_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(ring).view(B, W, self.n_heads, self.head_dim).transpose(1, 2)
+
+        scores = torch.matmul(q, k.transpose(-2, -1)).float() * self.inv_sqrt_d  # [B, H, 1, W]
+        w_idx = self._w_idx[..., :W].to(device=z2.device)
+        valid_pos = w_idx < clen.view(B, 1, 1, 1)
+        # Keep index 0 unmasked when clen == 0 so softmax never produces NaN, then zero out via has_ctx
+        safe_mask = valid_pos | (w_idx == 0)
+        scores = scores.masked_fill(~safe_mask, -1.0e4)
+        attn = F.softmax(scores, dim=-1).to(dtype=v.dtype)
+        ctx = torch.matmul(attn, v).transpose(1, 2).reshape(B, self.ctx_dim)
+        out = self.o_proj(ctx) * self.scale
+        has_ctx = (clen > 0).view(B, 1).to(dtype=out.dtype)
+        out = out * has_ctx
+        if gate is not None:
+            out = out * gate.to(dtype=out.dtype)
+        return out.view(orig_shape).to(dtype=z_step.dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -780,6 +857,7 @@ class Core1DS2(nn.Module):
 
         # Mounted at runtime once target hidden_dim & vocab_bytes are known
         self.bridge: OpaqueFeatureBridge | None = None
+        self.ctx_bridge: OpaqueContextBridge | None = None
         self.trie: GpuVocabByteTrie | None = None
         self.register_buffer("e_full_q", torch.empty(0), persistent=False)
         self.register_buffer("e_full_scale", torch.empty(0), persistent=False)
@@ -792,13 +870,13 @@ class Core1DS2(nn.Module):
         sd = load_safetensors(str(sf), device="cpu")
         missing, unexpected = self.load_state_dict(sd, strict=False)
         # Only online adapter keys should be missing from a raw pre-trained universal checkpoint
-        bad_missing = [k for k in missing if not k.startswith(("w_res", "byte_lora_", "bridge."))]
+        bad_missing = [k for k in missing if not k.startswith(("w_res", "byte_lora_", "bridge.", "ctx_bridge."))]
         if bad_missing:
             raise RuntimeError(f"Unexpected missing universal keys: {bad_missing}")
 
     def freeze_universal_backbone(self) -> None:
         for name, p in self.named_parameters():
-            if name.startswith(("w_res", "byte_lora_", "bridge.")):
+            if name.startswith(("w_res", "byte_lora_", "bridge.", "ctx_bridge.")):
                 p.requires_grad_(True)
             else:
                 p.requires_grad_(False)
@@ -840,8 +918,15 @@ class Core1DS2(nn.Module):
                 lora_alpha=self.cfg.bridge_lora_alpha,
                 ema_warmup=self.cfg.ema_warmup,
             ).to(device=device, dtype=self.w_res.dtype)
+            self.ctx_bridge = OpaqueContextBridge(
+                d_u=self.cfg.d_u,
+                ctx_dim=self.cfg.bridge_bottleneck,
+                n_heads=4,
+                window=32,
+            ).to(device=device, dtype=self.w_res.dtype)
         else:
             self.bridge = None
+            self.ctx_bridge = None
         self.freeze_universal_backbone()
         # Build L2-resident FP8 weight cache (51 MB) ONLY when GPU L2 < 110 MB (e.g. 5090/L40S 96MB,
         # 4090 72MB, H100 50MB); on GPUs with L2 >= 110 MB (e.g. RTX PRO 6000 128MB), 102 MB BF16
@@ -1018,11 +1103,19 @@ class Core1DS2(nn.Module):
         K: int,
         t1_drafts: torch.Tensor | None = None,  # [B, K] int32
         t1_mask: torch.Tensor | None = None,    # [B, K] bool
+        ctx_ring: torch.Tensor | None = None,   # [B, W_h, 256] opaque target-hidden ring
+        ctx_len: torch.Tensor | None = None,    # [B] int32
     ) -> torch.Tensor:
         """100% zero-sync CUDA-graphable K-step linear rollout with inline Tier-1 `torch.where` stitch."""
         B = state_in.shape[0]
         dev = state_in.device
         b_deltas = self.bridge(h_frontier) if (self.bridge is not None and h_frontier is not None) else None
+        ctx_gate = (
+            (self.bridge.ema_count >= self.bridge.ema_warmup).to(dtype=self.w_res.dtype)
+            if self.bridge is not None
+            else None
+        )
+        use_ctx = self.ctx_bridge is not None and ctx_ring is not None and ctx_len is not None
         readout_m = self._eye_d_u.to(dtype=self.w_res.dtype) + self.w_res
 
         state = state_in
@@ -1035,6 +1128,8 @@ class Core1DS2(nn.Module):
             if b_deltas is not None:
                 h_idx = min(step, b_deltas.shape[1] - 1)
                 z_step = z_step + b_deltas[:, h_idx, :]
+            if use_ctx and self.ctx_bridge is not None:
+                z_step = z_step + self.ctx_bridge(z_step, ctx_ring, ctx_len, gate=ctx_gate)
             z_eff = z_step @ readout_m
             pred_tok = self.decode_batch_trie_gpu(z_eff)
             if use_stitch and t1_drafts is not None and t1_mask is not None:

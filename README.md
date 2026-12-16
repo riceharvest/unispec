@@ -65,6 +65,11 @@ flowchart LR
 
 ```bash
 pip install https://github.com/riceharvest/unispec/releases/download/v1.0.0/unispec-1.0.0-cp311-abi3-manylinux_2_34_x86_64.whl
+
+# Option A: One-command CLI with live τ & tok/s sparkline HUD
+unispec serve RadixArk/Qwen4-35B-A3B-NVFP4 --engine vllm --k 5
+
+# Option B: Direct vllm serve
 UNISPEC_AUTO_DOWNLOAD=1 vllm serve RadixArk/Qwen4-35B-A3B-NVFP4 \
   --speculative-config '{"method": "unispec", "num_speculative_tokens": 5}'
 ```
@@ -129,6 +134,7 @@ See **[`docs/SERVING.md`](docs/SERVING.md)** for full Dockerfiles, `TP = 2..8`, 
 | **10,000-step continuous soak** (`379` live swaps) | `ΔVRAM = +0.000 MB`, `ΔRSS = +0.04 MB` | [`test_production_gates_6_7_8.py`](tests/test_production_gates_6_7_8.py) |
 | **Tight HBM (`--gpu-memory-utilization 0.94`)** | `0` OOMs on live online adaptation (`+0.0026 MB` post-`mount()`) | [`test_hidden_gates_1_4_5.py`](tests/test_hidden_gates_1_4_5.py) · [`enterprise_prod_gates.json`](benchmarks/artifacts/enterprise_prod_gates.json) |
 | **Full API & scheduler chaos** | `T=0.6 / top_p=0.95`, `0` stop leaks, `n=4`, `logprobs=5`, aborts, prefix cache | [`enterprise_prod_gates.json`](benchmarks/artifacts/enterprise_prod_gates.json) |
+| **Live HTTP SSE & structured decoding (`vllm serve`)** | `16/16` XGrammar `json_schema`, `--reasoning-parser`, `--enable-auto-tool-choice`, `n=4`, `logprobs=5`, `0` stop leaks, `24/24` `T=0.6` eval (`0.0%` delta), `12k+` ctx + aborts + Poisson QPS | [`run_v1_1_http_serving_gates.py`](benchmarks/run_v1_1_http_serving_gates.py) · [`v1_1_http_serving_gates.json`](benchmarks/artifacts/v1_1_http_serving_gates.json) |
 | **Crash-safe, DP=8 & multi-tenant** | Atomic saves (`320` concurrent ops, `0` races), `0.0%` cross-tenant leakage, `UNISPEC_BYPASS=1` kill-switch | [`test_production_gates_6_7_8.py`](tests/test_production_gates_6_7_8.py) · [`test_hidden_gates_1_4_5.py`](tests/test_hidden_gates_1_4_5.py) |
 
 <details>

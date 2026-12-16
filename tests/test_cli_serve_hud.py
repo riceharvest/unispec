@@ -1,0 +1,86 @@
+"""Tests for `unispec serve` CLI, live τ sparkline HUD, and legacy `--mode` compatibility."""
+
+from __future__ import annotations
+
+import json
+import pytest
+
+from unispec.cli import build_serve_command, format_hud_frame, main, render_sparkline
+
+
+def test_render_sparkline_monotonic() -> None:
+    s = render_sparkline([1.0, 1.5, 2.0, 2.5, 3.0], width=10, lo=1.0, hi=3.0)
+    assert len(s) == 5
+    assert s[0] == "▁"
+    assert s[-1] == "█"
+    assert render_sparkline([], width=8) == "········"
+
+
+def test_format_hud_frame_contains_metrics() -> None:
+    frame = format_hud_frame(
+        model="Qwen/Qwen4-35B-A3B-NVFP4",
+        engine="vllm",
+        k=5,
+        stats={
+            "phase": "GEAR-2 ACTIVE",
+            "tau_est": 2.68,
+            "alpha_ema": 0.67,
+            "tok_s": 271.4,
+            "swaps_applied": 42,
+            "requests_finished": 60,
+            "uptime_s": 12.4,
+        },
+        tau_hist=[1.2, 1.6, 2.1, 2.68],
+        tps_hist=[150.0, 190.0, 240.0, 271.4],
+    )
+    assert "GEAR-2 ACTIVE" in frame
+    assert "2.68" in frame
+    assert "271.4 tok/s" in frame
+    assert "swaps=42" in frame
+
+
+def test_serve_dry_run_vllm_sglang_llamacpp(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = main(
+        [
+            "serve",
+            "RadixArk/Qwen4-35B-A3B-NVFP4",
+            "--engine",
+            "vllm",
+            "--k",
+            "3",
+            "--tp",
+            "2",
+            "--cache-dir",
+            "/tmp/unispec_cache",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert "serve" in out["cmd"]
+    assert "--speculative-config" in out["cmd"]
+    spec = json.loads(out["cmd"][out["cmd"].index("--speculative-config") + 1])
+    assert spec["method"] == "unispec"
+    assert spec["num_speculative_tokens"] == 3
+    assert spec["speculator_options"]["adapter_cache_dir"] == "/tmp/unispec_cache"
+    assert out["env_overrides"]["UNISPEC_AUTO_DOWNLOAD"] == "1"
+
+    rc = main(["serve", "Qwen/Qwen3-8B", "--engine", "sglang", "--k", "5", "--dry-run"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert "sglang.launch_server" in out["cmd"]
+    assert out["env_overrides"]["UNISPEC_K"] == "5"
+
+    rc = main(["serve", "/tmp/model.gguf", "--engine", "llamacpp", "--model-path", "/tmp/u.safetensors", "--dry-run"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["cmd"][1:] == ["/tmp/model.gguf", "/tmp/u.safetensors"]
+    assert out["env_overrides"]["UNISPEC_MODEL_PATH"] == "/tmp/u.safetensors"
+
+
+def test_legacy_mode_cli_still_works(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = main(["--mode=local", "--tp-rank=0", "--tp-world-size=1"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["mode"] == "local"
+    assert out["mount_af_header_on_this_worker"] is True

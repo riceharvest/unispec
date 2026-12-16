@@ -105,6 +105,12 @@ class NativeCudaBatchEngine:
         self._fc2_f16: torch.Tensor | None = None
         self._ema_mu_f32: torch.Tensor | None = None
         self._ema_var_f32: torch.Tensor | None = None
+        self._ctx_q_f16: torch.Tensor | None = None
+        self._ctx_v_f16: torch.Tensor | None = None
+        self._ctx_o_f16: torch.Tensor | None = None
+        self._has_ctx_bridge_abi: bool = hasattr(lib, "unispec_batch_sync_ctx_bridge_dev") and hasattr(
+            lib, "unispec_batch_set_ctx_ring_dev"
+        )
 
     @classmethod
     def from_core(cls, core: Any, *, max_slots: int = 256, max_walk_steps: int = 20) -> NativeCudaBatchEngine | None:
@@ -243,6 +249,21 @@ class NativeCudaBatchEngine:
             fc1_p, fc2_p, mu_p, var_p, cnt_p,
             s_ptr,
         )
+        if getattr(core, "ctx_bridge", None) is not None and self._has_ctx_bridge_abi:
+            if self._ctx_q_f16 is None:
+                self._ctx_q_f16 = torch.empty_like(core.ctx_bridge.q_proj.weight, dtype=torch.float16)
+                self._ctx_v_f16 = torch.empty_like(core.ctx_bridge.v_proj.weight, dtype=torch.float16)
+                self._ctx_o_f16 = torch.empty_like(core.ctx_bridge.o_proj.weight, dtype=torch.float16)
+            self._ctx_q_f16.copy_(core.ctx_bridge.q_proj.weight)
+            self._ctx_v_f16.copy_(core.ctx_bridge.v_proj.weight)
+            self._ctx_o_f16.copy_(core.ctx_bridge.o_proj.weight)
+            self.lib.unispec_batch_sync_ctx_bridge_dev(
+                self.ctx,
+                ctypes.c_void_p(self._ctx_q_f16.data_ptr()),
+                ctypes.c_void_p(self._ctx_v_f16.data_ptr()),
+                ctypes.c_void_p(self._ctx_o_f16.data_ptr()),
+                s_ptr,
+            )
         if getattr(core, "_gear2_w2_dirty", False):
             for l_i, blk in enumerate(core.backbone.blocks):
                 w2_f16 = blk.w2.weight.detach().to(dtype=torch.float16).contiguous()
@@ -283,9 +304,22 @@ class NativeCudaBatchEngine:
         t1_drafts_i32: torch.Tensor | None,  # [B, K] int32 contiguous or None
         t1_mask_u8: torch.Tensor | None,     # [B, K] uint8/bool contiguous or None
         out_drafts_i32: torch.Tensor,        # [B, K] int32 contiguous
+        ctx_ring_f16: torch.Tensor | None = None,  # [B, 32, 256] fp16/bf16 or None
+        ctx_len_i32: torch.Tensor | None = None,   # [B] int32 or None
     ) -> None:
         B = int(slot_ids_i32.shape[0])
         s_ptr = ctypes.c_void_p(int(torch.cuda.current_stream().cuda_stream))
+        if self._has_ctx_bridge_abi:
+            if ctx_ring_f16 is not None and ctx_len_i32 is not None:
+                cr = ctx_ring_f16.to(dtype=torch.float16).contiguous()
+                cl = ctx_len_i32.to(dtype=torch.int32).contiguous()
+                self.lib.unispec_batch_set_ctx_ring_dev(
+                    self.ctx, ctypes.c_int(B), ctypes.c_void_p(cr.data_ptr()), ctypes.c_void_p(cl.data_ptr()), s_ptr
+                )
+            else:
+                self.lib.unispec_batch_set_ctx_ring_dev(
+                    self.ctx, ctypes.c_int(B), ctypes.c_void_p(0), ctypes.c_void_p(0), s_ptr
+                )
         self.lib.unispec_batch_propose_dev(
             self.ctx,
             ctypes.c_int(B),

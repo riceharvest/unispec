@@ -639,11 +639,16 @@ impl AsyncRustTrainer {
                         opt.step_update(&mut shadow, &grads);
                         steps_c.fetch_add(1, Ordering::Relaxed);
                     }
-                    let published = Arc::new(shadow.clone());
-                    if let Ok(mut guard) = live_c.write() {
-                        *guard = published;
+                    if shadow.is_finite() {
+                        let published = Arc::new(shadow.clone());
+                        if let Ok(mut guard) = live_c.write() {
+                            *guard = published;
+                        }
+                        swaps_c.fetch_add(1, Ordering::Relaxed);
+                    } else if let Ok(guard) = live_c.read() {
+                        // Watchdog rollback: revert non-finite shadow weights to last-known-good live adapter
+                        shadow = (**guard).clone();
                     }
-                    swaps_c.fetch_add(1, Ordering::Relaxed);
                 }
             }))
         } else {

@@ -6,14 +6,38 @@ build-backend = "maturin"
 name = "unispec"
 version = "1.0.0"
 description = "UniSpec: Universal 48 MB zero-weight self-learning speculative decoding for vLLM, SGLang, HuggingFace, llama.cpp, and Strata."
+readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
+authors = [{ name = "Dario", email = "dev@darioa.nl" }]
+keywords = ["speculative-decoding", "llm", "vllm", "sglang", "llama-cpp", "inference", "cuda", "vulkan"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
     "torch>=2.4",
     "safetensors>=0.4",
     "tokenizers>=0.20",
     "huggingface_hub>=0.25",
 ]
+
+[project.urls]
+Homepage = "https://github.com/riceharvest/unispec"
+Repository = "https://github.com/riceharvest/unispec"
+Documentation = "https://github.com/riceharvest/unispec/blob/main/docs/SERVING.md"
+"Model Weights" = "https://huggingface.co/darioooooo0o/unispec-v1"
+Issues = "https://github.com/riceharvest/unispec/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "pytest-xdist>=3.5"]

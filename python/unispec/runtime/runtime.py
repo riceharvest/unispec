@@ -21,10 +21,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
 import re
+import threading
+import time
 from typing import Any, Sequence
 
 logger = logging.getLogger(__name__)
@@ -254,6 +257,11 @@ class UniSpecRuntime:
         self._adapter_loaded: bool = False
         self._init_ema_snapshot: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self._bypass_override: bool | None = None
+        self._hud_stop_event: threading.Event | None = None
+        self._hud_thread: threading.Thread | None = None
+        self._hud_last_k: int = 5
+        self._hud_committed_tokens: int = 0
+        self._hud_requests_finished: int = 0
         self._slot_tenants: dict[int, str] = {}
 
     def mount(
@@ -382,8 +390,18 @@ class UniSpecRuntime:
         )
         if hidden_dim is not None and int(hidden_dim) > 0:
             self.slot_last_h = torch.zeros((self.cfg.max_slots, int(hidden_dim)), device=self.device, dtype=torch.float32)
+            ctx_w = int(self.core.ctx_bridge.window) if self.core.ctx_bridge is not None else 32
+            ctx_d = int(self.core.ctx_bridge.ctx_dim) if self.core.ctx_bridge is not None else 256
+            self.slot_ctx_ring: torch.Tensor | None = torch.zeros(
+                (self.cfg.max_slots, ctx_w, ctx_d), device=self.device, dtype=self.dtype
+            )
+            self.slot_ctx_ptr: torch.Tensor | None = torch.zeros((self.cfg.max_slots,), device=self.device, dtype=torch.int32)
+            self.slot_ctx_len: torch.Tensor | None = torch.zeros((self.cfg.max_slots,), device=self.device, dtype=torch.int32)
         else:
             self.slot_last_h = None
+            self.slot_ctx_ring = None
+            self.slot_ctx_ptr = None
+            self.slot_ctx_len = None
         self.slot_has_h = torch.zeros((self.cfg.max_slots,), device=self.device, dtype=torch.bool)
 
         self.alpha_ema = torch.ones(1, device=self.device, dtype=torch.float32)
@@ -409,6 +427,7 @@ class UniSpecRuntime:
         if self._native is None and self.cfg.eager_capture_on_mount and self.cfg.enable_cuda_graphs and self.device.type == "cuda":
             ks = self.cfg.eager_capture_k_values or (self.cfg.eager_capture_k,)
             self.eager_capture_graphs(k_values=ks)
+        self._start_hud_publisher_if_configured()
 
     @torch.no_grad()
     def eager_capture_graphs(self, k_values: Sequence[int] = (5,)) -> None:
@@ -451,6 +470,12 @@ class UniSpecRuntime:
         self.committed_z.zero_()
         if self.slot_last_h is not None:
             self.slot_last_h.zero_()
+        if self.slot_ctx_ring is not None:
+            self.slot_ctx_ring.zero_()
+        if self.slot_ctx_ptr is not None:
+            self.slot_ctx_ptr.zero_()
+        if self.slot_ctx_len is not None:
+            self.slot_ctx_len.zero_()
         self.slot_has_h.zero_()
         self.tier1.hist.fill_(-1)
         self.tier1.lens.zero_()
@@ -774,12 +799,24 @@ class UniSpecRuntime:
             self.observe_steps.add_(1)
 
             prev_h = self.slot_last_h[s_idx].clone() if (need_z and self.slot_last_h is not None) else None
+            prev_ctx_ring = self.slot_ctx_ring[s_idx].clone() if (need_z and self.slot_ctx_ring is not None) else None
+            prev_ctx_len = self.slot_ctx_len[s_idx].clone() if (need_z and self.slot_ctx_len is not None) else None
             if h_f is not None and self.slot_last_h is not None:
                 self.slot_last_h[s_idx] = torch.where(valid_slot.view(B, 1), h_f, self.slot_last_h[s_idx])
                 self.slot_has_h[s_idx] = torch.where(valid_slot, torch.ones_like(valid_slot), self.slot_has_h[s_idx])
                 if self.core.bridge is not None:
                     self.core.bridge.update_ema(h_f, valid_mask=valid_slot)
                     self._native_ema_dirty = True
+                    if self.slot_ctx_ring is not None and self.slot_ctx_ptr is not None and self.slot_ctx_len is not None:
+                        u_ctx = self.core.bridge.project_ctx(h_f).to(dtype=self.dtype)
+                        ptrs = self.slot_ctx_ptr[s_idx].long()
+                        cur_ring = self.slot_ctx_ring[s_idx, ptrs]
+                        self.slot_ctx_ring[s_idx, ptrs] = torch.where(valid_slot.view(B, 1), u_ctx, cur_ring)
+                        w_mask = int(self.slot_ctx_ring.shape[1]) - 1
+                        nxt_ptr = (self.slot_ctx_ptr[s_idx] + 1) & w_mask
+                        nxt_len = (self.slot_ctx_len[s_idx] + 1).clamp(max=int(self.slot_ctx_ring.shape[1]))
+                        self.slot_ctx_ptr[s_idx] = torch.where(valid_slot, nxt_ptr, self.slot_ctx_ptr[s_idx])
+                        self.slot_ctx_len[s_idx] = torch.where(valid_slot, nxt_len, self.slot_ctx_len[s_idx])
 
             if need_z and z_buf is not None:
                 toks_for_train = torch.where(valid_slot.view(B, 1), toks_c, torch.full_like(toks_c, -1))
@@ -790,6 +827,8 @@ class UniSpecRuntime:
                     topk_ids=target_topk_ids,
                     topk_lp=target_topk_logprobs,
                     ctx_toks=ctx_toks_snap,
+                    ctx_ring=prev_ctx_ring,
+                    ctx_len=prev_ctx_len,
                 )
                 if not self.cfg.replay.train_only_on_finish:
                     self.trainer.maybe_trigger_train(batch_size=B)
@@ -842,6 +881,21 @@ class UniSpecRuntime:
                 slot_ids, toks, acc_in, h_f, None
             )
 
+        s_idx_cg = slot_ids.to(device=self.device, dtype=torch.long).clamp(0, self.cfg.max_slots - 1)
+        valid_slot_cg = (slot_ids.to(device=self.device, dtype=torch.long) >= 0) & (slot_ids.to(device=self.device, dtype=torch.long) < self.cfg.max_slots)
+        prev_ctx_ring_cg = self.slot_ctx_ring[s_idx_cg].clone() if (self.cfg.enable_online_training and self.slot_ctx_ring is not None) else None
+        prev_ctx_len_cg = self.slot_ctx_len[s_idx_cg].clone() if (self.cfg.enable_online_training and self.slot_ctx_len is not None) else None
+        if h_f is not None and self.core.bridge is not None and self.slot_ctx_ring is not None and self.slot_ctx_ptr is not None and self.slot_ctx_len is not None:
+            u_ctx_cg = self.core.bridge.project_ctx(h_f).to(dtype=self.dtype)
+            ptrs_cg = self.slot_ctx_ptr[s_idx_cg].long()
+            cur_ring_cg = self.slot_ctx_ring[s_idx_cg, ptrs_cg]
+            self.slot_ctx_ring[s_idx_cg, ptrs_cg] = torch.where(valid_slot_cg.view(B, 1), u_ctx_cg, cur_ring_cg)
+            w_mask_cg = int(self.slot_ctx_ring.shape[1]) - 1
+            nxt_ptr_cg = (self.slot_ctx_ptr[s_idx_cg] + 1) & w_mask_cg
+            nxt_len_cg = (self.slot_ctx_len[s_idx_cg] + 1).clamp(max=int(self.slot_ctx_ring.shape[1]))
+            self.slot_ctx_ptr[s_idx_cg] = torch.where(valid_slot_cg, nxt_ptr_cg, self.slot_ctx_ptr[s_idx_cg])
+            self.slot_ctx_len[s_idx_cg] = torch.where(valid_slot_cg, nxt_len_cg, self.slot_ctx_len[s_idx_cg])
+
         if self.cfg.enable_online_training:
             self.trainer.ingest_gpu(
                 z_steps=z_steps,
@@ -850,6 +904,8 @@ class UniSpecRuntime:
                 topk_ids=target_topk_ids,
                 topk_lp=target_topk_logprobs,
                 ctx_toks=ctx_toks_snap_cg,
+                ctx_ring=prev_ctx_ring_cg,
+                ctx_len=prev_ctx_len_cg,
             )
             if not self.cfg.replay.train_only_on_finish:
                 self.trainer.maybe_trigger_train(batch_size=B)
@@ -873,18 +929,32 @@ class UniSpecRuntime:
         cg_state = torch.zeros((B_bucket, self.cfg.core.n_layers, self.cfg.core.d_u), device=dev, dtype=self.dtype)
         cg_z = torch.zeros((B_bucket, self.cfg.core.d_u), device=dev, dtype=self.dtype)
         cg_h = torch.zeros((B_bucket, D), device=dev, dtype=torch.float32) if D > 0 else None
+        cg_ctx_ring = (
+            torch.zeros((B_bucket, self.core.ctx_bridge.window, self.core.ctx_bridge.ctx_dim), device=dev, dtype=self.dtype)
+            if self.core.ctx_bridge is not None
+            else None
+        )
+        cg_ctx_len = (
+            torch.zeros((B_bucket,), device=dev, dtype=torch.int32)
+            if self.core.ctx_bridge is not None
+            else None
+        )
         cg_t1_d = torch.full((B_bucket, K), -1, device=dev, dtype=torch.int32)
         cg_t1_m = torch.zeros((B_bucket, K), device=dev, dtype=torch.bool)
 
         # Warmup eager run before capture
         with torch.no_grad():
-            _ = self.core.rollout_k_steps_gpu(cg_state, cg_z, cg_h, K=K, t1_drafts=cg_t1_d, t1_mask=cg_t1_m)
+            _ = self.core.rollout_k_steps_gpu(
+                cg_state, cg_z, cg_h, K=K, t1_drafts=cg_t1_d, t1_mask=cg_t1_m, ctx_ring=cg_ctx_ring, ctx_len=cg_ctx_len
+            )
 
         # Capture CUDA graph on a side stream sharing the unified graph memory pool
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g, pool=self._cg_mem_pool):
             with torch.no_grad():
-                cg_out = self.core.rollout_k_steps_gpu(cg_state, cg_z, cg_h, K=K, t1_drafts=cg_t1_d, t1_mask=cg_t1_m)
+                cg_out = self.core.rollout_k_steps_gpu(
+                    cg_state, cg_z, cg_h, K=K, t1_drafts=cg_t1_d, t1_mask=cg_t1_m, ctx_ring=cg_ctx_ring, ctx_len=cg_ctx_len
+                )
 
         self.graph_capture_count += 1
         entry = {
@@ -892,6 +962,8 @@ class UniSpecRuntime:
             "state": cg_state,
             "z": cg_z,
             "h": cg_h,
+            "ctx_ring": cg_ctx_ring,
+            "ctx_len": cg_ctx_len,
             "t1_d": cg_t1_d,
             "t1_m": cg_t1_m,
             "out": cg_out,
@@ -989,6 +1061,8 @@ class UniSpecRuntime:
             ):
                 s_i32 = sel_s.to(device=self.device, dtype=torch.int32).contiguous()
                 h_in = self.slot_last_h[sel_s].contiguous() if self.slot_last_h is not None else None
+                ctx_r_in = self.slot_ctx_ring[sel_s] if self.slot_ctx_ring is not None else None
+                ctx_l_in = self.slot_ctx_len[sel_s] if self.slot_ctx_len is not None else None
                 out_buf = self._native_out_scratch.view(-1)[: n_sel * K].view(n_sel, K)
                 self._native.propose_dev(
                     s_i32,
@@ -997,6 +1071,8 @@ class UniSpecRuntime:
                     sel_t1_d.contiguous(),
                     sel_t1_m.to(torch.uint8).contiguous(),
                     out_buf,
+                    ctx_ring_f16=ctx_r_in,
+                    ctx_len_i32=ctx_l_in,
                 )
                 return out_buf.clone()
             if use_cg:
@@ -1006,6 +1082,11 @@ class UniSpecRuntime:
                 entry["z"][:n_sel].copy_(self.committed_z[sel_s])
                 if entry["h"] is not None and self.slot_last_h is not None:
                     entry["h"][:n_sel].copy_(self.slot_last_h[sel_s])
+                if entry["ctx_ring"] is not None and self.slot_ctx_ring is not None and self.slot_ctx_len is not None:
+                    entry["ctx_ring"][:n_sel].copy_(self.slot_ctx_ring[sel_s])
+                    entry["ctx_len"][:n_sel].copy_(self.slot_ctx_len[sel_s])
+                    if n_sel < B_bucket:
+                        entry["ctx_len"][n_sel:].zero_()
                 entry["t1_d"][:n_sel].copy_(sel_t1_d)
                 entry["t1_m"][:n_sel].copy_(sel_t1_m)
                 if n_sel < B_bucket:
@@ -1015,6 +1096,8 @@ class UniSpecRuntime:
             st_scratch = self.committed_state[sel_s].clone()
             z_scratch = self.committed_z[sel_s].clone()
             h_scratch = self.slot_last_h[sel_s].clone() if self.slot_last_h is not None else None
+            ctx_r_scratch = self.slot_ctx_ring[sel_s].clone() if self.slot_ctx_ring is not None else None
+            ctx_l_scratch = self.slot_ctx_len[sel_s].clone() if self.slot_ctx_len is not None else None
             return self.core.rollout_k_steps_gpu(
                 st_scratch,
                 z_scratch,
@@ -1022,6 +1105,8 @@ class UniSpecRuntime:
                 K=K,
                 t1_drafts=sel_t1_d,
                 t1_mask=sel_t1_m,
+                ctx_ring=ctx_r_scratch,
+                ctx_len=ctx_l_scratch,
             )
 
         if self.cfg.enable_knapsack and B > self.cfg.max_draft_batch:
@@ -1101,12 +1186,17 @@ class UniSpecRuntime:
         self.committed_z[s] = torch.where(valid.view(B, 1), torch.zeros_like(self.committed_z[s]), self.committed_z[s])
         if self.slot_last_h is not None:
             self.slot_last_h[s] = torch.where(valid.view(B, 1), torch.zeros_like(self.slot_last_h[s]), self.slot_last_h[s])
+        if self.slot_ctx_ring is not None and self.slot_ctx_ptr is not None and self.slot_ctx_len is not None:
+            self.slot_ctx_ptr[s] = torch.where(valid, torch.zeros_like(self.slot_ctx_ptr[s]), self.slot_ctx_ptr[s])
+            self.slot_ctx_len[s] = torch.where(valid, torch.zeros_like(self.slot_ctx_len[s]), self.slot_ctx_len[s])
+            self.slot_ctx_ring[s] = torch.where(valid.view(B, 1, 1), torch.zeros_like(self.slot_ctx_ring[s]), self.slot_ctx_ring[s])
         self.slot_has_h[s] = torch.where(valid, torch.zeros_like(valid), self.slot_has_h[s])
         self.tier1.hist[s] = torch.where(valid.view(B, 1), torch.full_like(self.tier1.hist[s], -1), self.tier1.hist[s])
         self.tier1.lens[s] = torch.where(valid, torch.zeros_like(self.tier1.lens[s]), self.tier1.lens[s])
         if self.slot_alpha_ema is not None:
             self.slot_alpha_ema[s] = torch.where(valid, torch.full_like(self.slot_alpha_ema[s], 0.65), self.slot_alpha_ema[s])
 
+        self._hud_requests_finished += int(B)
         if self.cfg.enable_online_training and self.cfg.replay.train_only_on_finish and self.trainer is not None:
             self.trainer.maybe_trigger_train()
 
@@ -1125,6 +1215,58 @@ class UniSpecRuntime:
                 args=(self._auto_adapter_path,),
                 daemon=True,
             ).start()
+
+    def _start_hud_publisher_if_configured(self) -> None:
+        hud_path = os.environ.get("UNISPEC_HUD_STATS_PATH", "").strip()
+        if not hud_path or not self.is_tp_master or self._hud_thread is not None:
+            return
+        stop_ev = threading.Event()
+        self._hud_stop_event = stop_ev
+        t0 = time.monotonic()
+
+        def _loop() -> None:
+            prev_t = t0
+            prev_obs = 0
+            prev_toks = 0
+            while not stop_ev.wait(0.5):
+                try:
+                    m = self.get_metrics()
+                    now = time.monotonic()
+                    dt = max(1e-3, now - prev_t)
+                    obs = int(m.get("observe_steps", 0))
+                    toks = int(self._hud_committed_tokens)
+                    alpha = float(m.get("alpha_ema", 0.0))
+                    k_active = int(self._hud_last_k)
+                    tau_est = 1.0 + sum((alpha ** j) for j in range(1, max(1, k_active) + 1)) if obs > 0 else 1.0
+                    tok_s = float(max(0, toks - prev_toks)) / dt
+                    if tok_s <= 0.0 and obs > prev_obs:
+                        tok_s = float(obs - prev_obs) * tau_est / dt
+                    prev_t, prev_obs, prev_toks = now, obs, toks
+                    m.update(
+                        {
+                            "ts": now,
+                            "uptime_s": round(now - t0, 1),
+                            "k_active": k_active,
+                            "tau_est": round(tau_est, 3),
+                            "tok_s": round(tok_s, 1),
+                            "requests_finished": int(self._hud_requests_finished),
+                            "phase": (
+                                "GEAR-2 ACTIVE"
+                                if m.get("gear2_trained")
+                                else ("WARMING" if m.get("swaps_applied", 0) > 0 else "COLD")
+                            ),
+                        }
+                    )
+                    tmp = f"{hud_path}.{os.getpid()}.tmp"
+                    with open(tmp, "w", encoding="utf-8") as fh:
+                        json.dump(m, fh)
+                    os.replace(tmp, hud_path)
+                except Exception:
+                    pass
+
+        th = threading.Thread(target=_loop, name="unispec-hud-pub", daemon=True)
+        th.start()
+        self._hud_thread = th
 
     def set_bypass(self, enabled: bool | None) -> None:
         """Zero-restart runtime kill-switch (`True` = bypass to Vanilla AR, `False` = force on, `None` = follow env)."""

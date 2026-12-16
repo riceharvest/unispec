@@ -1869,6 +1869,8 @@ def _make_base_speculator_subclass() -> type:
 
         def _load_universal_header_weights(self) -> None:
             """Load the frozen universal checkpoint (`byte_horizon_v2` / `v1` auto-detected, or legacy `AFHeader`)."""
+            if self.use_runtime_v2:
+                return
             if self.header is not None or self.bh_header is not None:
                 return
             ckpt_path = Path(self.header_ckpt)

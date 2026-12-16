@@ -720,7 +720,15 @@ pub struct OnlineAdapter {
     pub lora_w2_rank: usize,
     pub lora_w2_a: Vec<Vec<f32>>,  // [n_layers][r * mlp_inter]
     pub lora_w2_b: Vec<Vec<f32>>,  // [n_layers][d_u * r]
+    // W_h=32 OpaqueContextBridge (cross-compatible with Python v1.1!)
+    pub ctx_bridge_q: Vec<f32>,    // [BRIDGE_BOTTLENECK * d_u]
+    pub ctx_bridge_v: Vec<f32>,    // [BRIDGE_BOTTLENECK * BRIDGE_BOTTLENECK]
+    pub ctx_bridge_o: Vec<f32>,    // [d_u * BRIDGE_BOTTLENECK] (zero-init for Day-0 parity)
 }
+
+pub const CTX_BRIDGE_WINDOW: usize = 32;
+pub const CTX_BRIDGE_HEADS: usize = 4;
+pub const CTX_BRIDGE_SCALE: f32 = 0.25;
 
 impl OnlineAdapter {
     pub fn new_zero(hidden_dim: usize) -> Self {
@@ -772,7 +780,98 @@ impl OnlineAdapter {
             lora_w2_rank: 0,
             lora_w2_a: Vec::new(),
             lora_w2_b: Vec::new(),
+            ctx_bridge_q: if hidden_dim > 0 { vec![0.0f32; BRIDGE_BOTTLENECK * d_u] } else { Vec::new() },
+            ctx_bridge_v: if hidden_dim > 0 { vec![0.0f32; BRIDGE_BOTTLENECK * BRIDGE_BOTTLENECK] } else { Vec::new() },
+            ctx_bridge_o: if hidden_dim > 0 { vec![0.0f32; d_u * BRIDGE_BOTTLENECK] } else { Vec::new() },
         }
+    }
+
+    pub fn is_finite(&self) -> bool {
+        self.w_res.iter().all(|x| x.is_finite())
+            && self.byte_lora_a.iter().all(|x| x.is_finite())
+            && self.byte_lora_b.iter().all(|x| x.is_finite())
+            && self.bridge_fc1.iter().all(|x| x.is_finite())
+            && self.bridge_fc2.iter().all(|x| x.is_finite())
+            && self.ctx_bridge_q.iter().all(|x| x.is_finite())
+            && self.ctx_bridge_v.iter().all(|x| x.is_finite())
+            && self.ctx_bridge_o.iter().all(|x| x.is_finite())
+    }
+
+    /// Project opaque target hidden state `h` -> `u_t` (`[BRIDGE_BOTTLENECK]`) for the `W_h=32` context ring.
+    pub fn project_ctx(&self, h_raw: &[f32], out_u: &mut [f32]) -> bool {
+        if self.hidden_dim == 0 || h_raw.len() < self.hidden_dim || out_u.len() < BRIDGE_BOTTLENECK {
+            return false;
+        }
+        let mut hn = vec![0.0f32; self.hidden_dim];
+        self.normalize_h(h_raw, &mut hn);
+        matvec(&self.bridge_fc1, &hn, None, BRIDGE_BOTTLENECK, self.hidden_dim, &mut out_u[..BRIDGE_BOTTLENECK]);
+        for v in out_u.iter_mut().take(BRIDGE_BOTTLENECK) {
+            *v = silu(*v);
+        }
+        true
+    }
+
+    /// Single 4-head cross-attention read over `W_h=32` recent projected target activations `ctx_ring`.
+    pub fn ctx_bridge_forward(&self, z_step: &[f32], ctx_ring: &[f32], ctx_len: usize, out_delta: &mut [f32]) -> bool {
+        if self.hidden_dim == 0
+            || ctx_len == 0
+            || self.bridge_ema_count < BRIDGE_EMA_WARMUP
+            || self.ctx_bridge_q.len() != BRIDGE_BOTTLENECK * self.d_u
+            || self.ctx_bridge_v.len() != BRIDGE_BOTTLENECK * BRIDGE_BOTTLENECK
+            || self.ctx_bridge_o.len() != self.d_u * BRIDGE_BOTTLENECK
+        {
+            return false;
+        }
+        let clen = ctx_len.min(CTX_BRIDGE_WINDOW);
+        let hd = BRIDGE_BOTTLENECK / CTX_BRIDGE_HEADS;
+        let inv_sqrt_d = 1.0f32 / (hd as f32).sqrt();
+        let mut q = [0.0f32; BRIDGE_BOTTLENECK];
+        matvec(&self.ctx_bridge_q, z_step, None, BRIDGE_BOTTLENECK, self.d_u, &mut q);
+
+        let mut v_all = vec![0.0f32; clen * BRIDGE_BOTTLENECK];
+        for pos in 0..clen {
+            let k_slice = &ctx_ring[pos * BRIDGE_BOTTLENECK..(pos + 1) * BRIDGE_BOTTLENECK];
+            let v_slice = &mut v_all[pos * BRIDGE_BOTTLENECK..(pos + 1) * BRIDGE_BOTTLENECK];
+            matvec(&self.ctx_bridge_v, k_slice, None, BRIDGE_BOTTLENECK, BRIDGE_BOTTLENECK, v_slice);
+        }
+
+        let mut ctx_out = [0.0f32; BRIDGE_BOTTLENECK];
+        for h in 0..CTX_BRIDGE_HEADS {
+            let off = h * hd;
+            let mut scores = [0.0f32; CTX_BRIDGE_WINDOW];
+            let mut mx = f32::NEG_INFINITY;
+            for pos in 0..clen {
+                let k_slice = &ctx_ring[pos * BRIDGE_BOTTLENECK + off..pos * BRIDGE_BOTTLENECK + off + hd];
+                let mut dot = 0.0f32;
+                for j in 0..hd {
+                    dot += q[off + j] * k_slice[j];
+                }
+                let s = dot * inv_sqrt_d;
+                scores[pos] = s;
+                if s > mx {
+                    mx = s;
+                }
+            }
+            let mut sum_e = 0.0f32;
+            for pos in 0..clen {
+                let e = (scores[pos] - mx).exp();
+                scores[pos] = e;
+                sum_e += e;
+            }
+            let inv_sum = 1.0 / (sum_e + 1e-8);
+            for pos in 0..clen {
+                let w = scores[pos] * inv_sum;
+                let v_slice = &v_all[pos * BRIDGE_BOTTLENECK + off..pos * BRIDGE_BOTTLENECK + off + hd];
+                for j in 0..hd {
+                    ctx_out[off + j] += w * v_slice[j];
+                }
+            }
+        }
+        matvec(&self.ctx_bridge_o, &ctx_out, None, self.d_u, BRIDGE_BOTTLENECK, &mut out_delta[..self.d_u]);
+        for v in out_delta.iter_mut().take(self.d_u) {
+            *v *= CTX_BRIDGE_SCALE;
+        }
+        true
     }
 
     pub fn has_gear2_w2_lora(&self) -> bool {
@@ -873,6 +972,9 @@ impl OnlineAdapter {
         let b_cnt = self.bridge_ema_count.to_le_bytes().to_vec();
         let b_cw = to_bytes_f32(&self.conf_w);
         let b_cb = to_bytes_f32(&self.conf_b);
+        let b_ctx_q = to_bytes_f32(&self.ctx_bridge_q);
+        let b_ctx_v = to_bytes_f32(&self.ctx_bridge_v);
+        let b_ctx_o = to_bytes_f32(&self.ctx_bridge_o);
 
         let mut map: HashMap<String, TensorView<'_>> = HashMap::new();
         map.insert(
@@ -924,6 +1026,26 @@ impl OnlineAdapter {
                 "bridge_ema_count".into(),
                 TensorView::new(Dtype::I64, vec![1], &b_cnt).map_err(|e| e.to_string())?,
             );
+            if self.ctx_bridge_q.len() == BRIDGE_BOTTLENECK * d_u
+                && self.ctx_bridge_v.len() == BRIDGE_BOTTLENECK * BRIDGE_BOTTLENECK
+                && self.ctx_bridge_o.len() == d_u * BRIDGE_BOTTLENECK
+            {
+                map.insert(
+                    "ctx_bridge_q".into(),
+                    TensorView::new(Dtype::F32, vec![BRIDGE_BOTTLENECK, d_u], &b_ctx_q)
+                        .map_err(|e| e.to_string())?,
+                );
+                map.insert(
+                    "ctx_bridge_v".into(),
+                    TensorView::new(Dtype::F32, vec![BRIDGE_BOTTLENECK, BRIDGE_BOTTLENECK], &b_ctx_v)
+                        .map_err(|e| e.to_string())?,
+                );
+                map.insert(
+                    "ctx_bridge_o".into(),
+                    TensorView::new(Dtype::F32, vec![d_u, BRIDGE_BOTTLENECK], &b_ctx_o)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
         }
         let b_g2_scale = to_bytes_f32(&[self.lora_w2_scale]);
         let mut b_g2_a: Vec<Vec<u8>> = Vec::new();
@@ -993,6 +1115,25 @@ impl OnlineAdapter {
                 self.bridge_ema_var = read_tensor_f32(&st, "bridge_ema_var")?;
                 let cnt = read_tensor_i64(&st, "bridge_ema_count")?;
                 self.bridge_ema_count = cnt.first().copied().unwrap_or(0);
+            }
+        }
+        if self.hidden_dim > 0 && st.tensor("ctx_bridge_q").is_ok() {
+            if let (Ok(cq), Ok(cv), Ok(co)) = (
+                read_tensor_f32(&st, "ctx_bridge_q"),
+                read_tensor_f32(&st, "ctx_bridge_v"),
+                read_tensor_f32(&st, "ctx_bridge_o"),
+            ) {
+                if cq.len() == BRIDGE_BOTTLENECK * d_u
+                    && cv.len() == BRIDGE_BOTTLENECK * BRIDGE_BOTTLENECK
+                    && co.len() == d_u * BRIDGE_BOTTLENECK
+                    && cq.iter().all(|x| x.is_finite())
+                    && cv.iter().all(|x| x.is_finite())
+                    && co.iter().all(|x| x.is_finite())
+                {
+                    self.ctx_bridge_q = cq;
+                    self.ctx_bridge_v = cv;
+                    self.ctx_bridge_o = co;
+                }
             }
         }
         if st.tensor("conf_w").is_ok() && st.tensor("conf_b").is_ok() {

@@ -37,9 +37,13 @@ pip install -e . --no-build-isolation --no-deps
 
 UniSpec registers automatically via `pyproject.toml`'s `vllm.general_plugins` entry point — no wrapper script or vLLM fork required.
 
-### OpenAI-Compatible Server (`vllm serve`)
+### OpenAI-Compatible Server (`unispec serve` or `vllm serve`)
 
 ```bash
+# One-command launcher with live τ & tok/s sparkline HUD
+unispec serve RadixArk/Qwen4-35B-A3B-NVFP4 --engine vllm --k 3 --cache-dir /var/lib/unispec/adapters
+
+# Or invoke vllm serve directly:
 UNISPEC_AUTO_DOWNLOAD=1 vllm serve RadixArk/Qwen4-35B-A3B-NVFP4 \
   --gpu-memory-utilization 0.92 \
   --speculative-config '{

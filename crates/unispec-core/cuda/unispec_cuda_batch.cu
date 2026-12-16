@@ -67,6 +67,10 @@ static constexpr int BATCH_EOT_BYTE = 256;
 static constexpr int BATCH_EOS_BYTE = 257;
 static constexpr int BATCH_LORA_RANK = 32;
 static constexpr int BATCH_BRIDGE_MID = 256;
+static constexpr int BATCH_CTX_WIN = 32;
+static constexpr int BATCH_CTX_HEADS = 4;
+static constexpr int BATCH_CTX_HD = 64;
+static constexpr float BATCH_CTX_SCALE = 0.25f;
 static constexpr float BATCH_BRIDGE_SCALE = 16.0f / 256.0f;
 static constexpr int64_t BATCH_EMA_WARMUP = 256;
 static constexpr int EPISODIC_TABLE_SIZE = 4096;
@@ -652,6 +656,63 @@ __global__ void k_batch_moe_knapsack_mask(
     }
 }
 
+// 1-warp-per-(head, batch) fused W_h=32 OpaqueContextBridge cross-attention (~6 us, 128 B smem)
+__global__ void k_batch_ctx_attn_f16(
+    const __half* __restrict__ q_all,      // [B, 256]
+    const __half* __restrict__ k_ring,     // [B, 32, 256]
+    const __half* __restrict__ v_ring,     // [B, 32, 256]
+    const int32_t* __restrict__ ctx_len,   // [B]
+    const int64_t* __restrict__ ema_count, // [1]
+    __half* __restrict__ out               // [B, 256]
+) {
+    int h = blockIdx.x; // 0..3
+    int b = blockIdx.y;
+    int w = threadIdx.x; // 0..31 (matches BATCH_CTX_WIN = 32)
+    int h_off = h * BATCH_CTX_HD;
+    int clen = ctx_len[b];
+    if (clen <= 0 || (*ema_count < BATCH_EMA_WARMUP)) {
+        out[(size_t)b * BATCH_BRIDGE_MID + h_off + w] = __float2half(0.0f);
+        out[(size_t)b * BATCH_BRIDGE_MID + h_off + w + 32] = __float2half(0.0f);
+        return;
+    }
+    const __half* qb = q_all + (size_t)b * BATCH_BRIDGE_MID + h_off;
+    const __half* kb = k_ring + ((size_t)b * BATCH_CTX_WIN + w) * BATCH_BRIDGE_MID + h_off;
+    float score = -1.0e9f;
+    if (w < clen) {
+        float acc = 0.0f;
+        #pragma unroll 4
+        for (int j = 0; j < BATCH_CTX_HD; ++j) {
+            acc += __half2float(qb[j]) * __half2float(kb[j]);
+        }
+        score = acc * 0.125f; // 1 / sqrt(64)
+    }
+    float max_s = score;
+    for (int off = 16; off > 0; off >>= 1) {
+        float other = __shfl_xor_sync(0xffffffffu, max_s, off);
+        max_s = other > max_s ? other : max_s;
+    }
+    float ew = (w < clen) ? expf(score - max_s) : 0.0f;
+    float sum_e = ew;
+    for (int off = 16; off > 0; off >>= 1) {
+        sum_e += __shfl_xor_sync(0xffffffffu, sum_e, off);
+    }
+    __shared__ float smem_w[BATCH_CTX_WIN];
+    smem_w[w] = ew / (sum_e + 1.0e-8f);
+    __syncwarp();
+
+    float o0 = 0.0f;
+    float o1 = 0.0f;
+    const __half* vb_base = v_ring + (size_t)b * BATCH_CTX_WIN * BATCH_BRIDGE_MID + h_off;
+    for (int pos = 0; pos < clen; ++pos) {
+        float wt = smem_w[pos];
+        const __half* vp = vb_base + (size_t)pos * BATCH_BRIDGE_MID;
+        o0 += wt * __half2float(vp[w]);
+        o1 += wt * __half2float(vp[w + 32]);
+    }
+    out[(size_t)b * BATCH_BRIDGE_MID + h_off + w] = __float2half(o0 * BATCH_CTX_SCALE);
+    out[(size_t)b * BATCH_BRIDGE_MID + h_off + w + 32] = __float2half(o1 * BATCH_CTX_SCALE);
+}
+
 // ---------------------------------------------------------------------------
 // Batched Context & Tensor-Core GEMM Helpers
 // ---------------------------------------------------------------------------
@@ -709,6 +770,9 @@ struct UniSpecBatchCtx {
     __half* byte_lora_b = nullptr;  // [258, 32]
     __half* bridge_fc1 = nullptr;   // [256, hidden_dim]
     __half* bridge_fc2 = nullptr;   // [5*d_u, 256]
+    __half* ctx_q_w = nullptr;      // [256, d_u]
+    __half* ctx_v_w = nullptr;      // [256, 256]
+    __half* ctx_o_w = nullptr;      // [d_u, 256]
     float* bridge_ema_mu = nullptr;
     float* bridge_ema_var = nullptr;
     int64_t* bridge_ema_count = nullptr;
@@ -730,6 +794,11 @@ struct UniSpecBatchCtx {
     __half* d_hn = nullptr;         // [128 * hidden_dim]
     __half* d_bmid = nullptr;       // [128 * 256]
     __half* d_deltas = nullptr;     // [128 * 5 * d_u]
+    __half* d_ctx_ring = nullptr;   // [128 * 32 * 256]
+    __half* d_ctx_v = nullptr;      // [128 * 32 * 256]
+    int32_t* d_ctx_len = nullptr;   // [128]
+    __half* d_ctx_q = nullptr;      // [128 * 256]
+    __half* d_ctx_out = nullptr;    // [128 * 256]
 
     __half* d_scr_state = nullptr;  // [128 * n_layers * d_u]
     __half* d_scr_z = nullptr;      // [128 * d_u]
@@ -965,19 +1034,27 @@ static void record_propose_bk(UniSpecBatchCtx* c, int B, int K, cudaStream_t s) 
         c->max_slots, c->n_layers, B, d_u
     );
 
-    // 2. OpaqueFeatureBridge (1 batched pass across all B rows)
+    // 2. OpaqueFeatureBridge + W_h=32 OpaqueContextBridge V-projection (1 batched pass across all B rows)
     if (c->hidden_dim > 0) {
         k_batch_bridge_norm_f16<<<B, 256, 0, s>>>(c->d_h_raw, c->bridge_ema_mu, c->bridge_ema_var, c->d_hn, c->hidden_dim);
         gemm_f16_nt(c->cublas, B, BATCH_BRIDGE_MID, c->hidden_dim, c->d_hn, c->bridge_fc1, c->d_bmid, 0.0f);
         k_batch_silu_inplace_f16<<<(B * BATCH_BRIDGE_MID + 255) / 256, 256, 0, s>>>(c->d_bmid, B * BATCH_BRIDGE_MID);
         gemm_f16_nt(c->cublas, B, BATCH_BRIDGE_K * d_u, BATCH_BRIDGE_MID, c->d_bmid, c->bridge_fc2, c->d_deltas, 0.0f);
+        gemm_f16_nt(c->cublas, B * BATCH_CTX_WIN, BATCH_BRIDGE_MID, BATCH_BRIDGE_MID, c->d_ctx_ring, c->ctx_v_w, c->d_ctx_v, 0.0f);
     }
 
     for (int step = 0; step < K; ++step) {
-        // z_step = z + delta_step; z_eff = z_step + z_step @ w_res
+        // z_step = z + delta_step + ctx_bridge(z_step, U_ring); z_eff = z_step + z_step @ w_res
         k_batch_add_bridge_delta_f16<<<dim3((d_u + 255) / 256, B), 256, 0, s>>>(
             c->d_scr_z, c->d_deltas, c->bridge_ema_count, c->d_has_h, step, d_u, c->d_z_step
         );
+        if (c->hidden_dim > 0) {
+            gemm_f16_nt(c->cublas, B, BATCH_BRIDGE_MID, d_u, c->d_z_step, c->ctx_q_w, c->d_ctx_q, 0.0f);
+            k_batch_ctx_attn_f16<<<dim3(BATCH_CTX_HEADS, B), BATCH_CTX_WIN, 0, s>>>(
+                c->d_ctx_q, c->d_ctx_ring, c->d_ctx_v, c->d_ctx_len, c->bridge_ema_count, c->d_ctx_out
+            );
+            gemm_f16_nt(c->cublas, B, d_u, BATCH_BRIDGE_MID, c->d_ctx_out, c->ctx_o_w, c->d_z_step, 1.0f);
+        }
         B_CUDA_CHECK(cudaMemcpyAsync(c->d_z_eff, c->d_z_step, (size_t)B * d_u * sizeof(__half), cudaMemcpyDeviceToDevice, s));
         gemm_f16_nn(c->cublas, B, d_u, d_u, c->d_z_step, c->w_res, c->d_z_eff, 1.0f);
 
@@ -1250,6 +1327,16 @@ UniSpecBatchCtx* unispec_batch_create(
     c->d_done = alloc_and_upload_raw<int8_t>(nullptr, BATCH_MAX_B);
     c->d_logp_acc = alloc_and_upload_raw<float>(nullptr, BATCH_MAX_B);
     c->d_byte_steps = alloc_and_upload_raw<int32_t>(nullptr, BATCH_MAX_B);
+    if (hidden_dim > 0) {
+        c->ctx_q_w = alloc_and_upload_f16(nullptr, (size_t)BATCH_BRIDGE_MID * d_u);
+        c->ctx_v_w = alloc_and_upload_f16(nullptr, (size_t)BATCH_BRIDGE_MID * BATCH_BRIDGE_MID);
+        c->ctx_o_w = alloc_and_upload_f16(nullptr, (size_t)d_u * BATCH_BRIDGE_MID);
+        c->d_ctx_ring = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * BATCH_CTX_WIN * BATCH_BRIDGE_MID);
+        c->d_ctx_v = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * BATCH_CTX_WIN * BATCH_BRIDGE_MID);
+        c->d_ctx_len = alloc_and_upload_raw<int32_t>(nullptr, BATCH_MAX_B);
+        c->d_ctx_q = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * BATCH_BRIDGE_MID);
+        c->d_ctx_out = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * BATCH_BRIDGE_MID);
+    }
 
     // Pre-capture all 2D (B_bucket, K in {1,2,3,5}) and (B_bucket, T in {1,2,3,4,6}) graphs eagerly!
     const int k_list[] = {1, 2, 3, 5};
@@ -1296,6 +1383,47 @@ void unispec_batch_sync_adapter_dev(
     }
     if (d_ema_count_i64_or_null)
         B_CUDA_CHECK(cudaMemcpyAsync(c->bridge_ema_count, d_ema_count_i64_or_null, sizeof(int64_t), cudaMemcpyDeviceToDevice, s));
+}
+
+// 2 us D2D async sync of W_h=32 OpaqueContextBridge Q/V/O projections
+void unispec_batch_sync_ctx_bridge_dev(
+    UniSpecBatchCtx* c,
+    const void* d_q_f16,
+    const void* d_v_f16,
+    const void* d_o_f16,
+    void* stream_ptr
+) {
+    if (!c || c->hidden_dim <= 0) return;
+    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream_ptr);
+    if (d_q_f16)
+        B_CUDA_CHECK(cudaMemcpyAsync(c->ctx_q_w, d_q_f16, (size_t)BATCH_BRIDGE_MID * c->d_u * sizeof(__half), cudaMemcpyDeviceToDevice, s));
+    if (d_v_f16)
+        B_CUDA_CHECK(cudaMemcpyAsync(c->ctx_v_w, d_v_f16, (size_t)BATCH_BRIDGE_MID * BATCH_BRIDGE_MID * sizeof(__half), cudaMemcpyDeviceToDevice, s));
+    if (d_o_f16)
+        B_CUDA_CHECK(cudaMemcpyAsync(c->ctx_o_w, d_o_f16, (size_t)c->d_u * BATCH_BRIDGE_MID * sizeof(__half), cudaMemcpyDeviceToDevice, s));
+}
+
+// Zero-sync D2D upload of active batch's W_h=32 context ring before propose
+void unispec_batch_set_ctx_ring_dev(
+    UniSpecBatchCtx* c,
+    int B,
+    const void* d_ctx_ring_f16,
+    const void* d_ctx_len_i32,
+    void* stream_ptr
+) {
+    if (!c || c->hidden_dim <= 0 || B <= 0 || B > BATCH_MAX_B) return;
+    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int bi = bucket_index_for_b(B);
+    int Bb = B_BUCKETS[bi];
+    if (B < Bb) {
+        B_CUDA_CHECK(cudaMemsetAsync(c->d_ctx_len + B, 0, (size_t)(Bb - B) * sizeof(int32_t), s));
+    }
+    if (d_ctx_ring_f16 && d_ctx_len_i32) {
+        B_CUDA_CHECK(cudaMemcpyAsync(c->d_ctx_ring, d_ctx_ring_f16, (size_t)B * BATCH_CTX_WIN * BATCH_BRIDGE_MID * sizeof(__half), cudaMemcpyDeviceToDevice, s));
+        B_CUDA_CHECK(cudaMemcpyAsync(c->d_ctx_len, d_ctx_len_i32, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
+    } else {
+        B_CUDA_CHECK(cudaMemsetAsync(c->d_ctx_len, 0, (size_t)Bb * sizeof(int32_t), s));
+    }
 }
 
 // 0.00 ms inference-overhead Gear-2 merged 8-layer LoRA weight sync into live FP16 SwiGLU down_proj (w2)
@@ -1447,8 +1575,11 @@ void unispec_batch_destroy(UniSpecBatchCtx* c) {
     cudaFree(c->w_res); cudaFree(c->byte_lora_a); cudaFree(c->byte_lora_b);
     if (c->hidden_dim > 0) {
         cudaFree(c->bridge_fc1); cudaFree(c->bridge_fc2);
+        cudaFree(c->ctx_q_w); cudaFree(c->ctx_v_w); cudaFree(c->ctx_o_w);
         cudaFree(c->bridge_ema_mu); cudaFree(c->bridge_ema_var);
         cudaFree(c->d_h_raw); cudaFree(c->d_hn); cudaFree(c->d_bmid); cudaFree(c->d_deltas);
+        cudaFree(c->d_ctx_ring); cudaFree(c->d_ctx_v); cudaFree(c->d_ctx_len);
+        cudaFree(c->d_ctx_q); cudaFree(c->d_ctx_out);
     }
     cudaFree(c->bridge_ema_count);
     cudaFree(c->comm_state); cudaFree(c->comm_z);

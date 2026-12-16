@@ -11,7 +11,8 @@ use std::sync::{
 use std::time::Instant;
 
 use crate::core_1d_s2::{
-    vecmat_add_eye, Core1DS2Weights, ModelDims, OnlineAdapter, K_HORIZONS, MAX_D_U,
+    vecmat_add_eye, Core1DS2Weights, ModelDims, OnlineAdapter, BRIDGE_BOTTLENECK,
+    CTX_BRIDGE_WINDOW, K_HORIZONS, MAX_D_U,
 };
 #[cfg(feature = "cuda")]
 use crate::cuda_backend::{CudaCore1DS2, CudaOnlineTrainer};
@@ -30,6 +31,9 @@ struct SlotState {
     committed_z: Vec<f32>,     // [d_u]
     last_h: Vec<f32>,
     has_h: bool,
+    ctx_ring: Vec<f32>,        // [CTX_BRIDGE_WINDOW * BRIDGE_BOTTLENECK]
+    ctx_ptr: usize,
+    ctx_len: usize,
     hist: Vec<i32>,
     byte_tail: Vec<u8>,
     json_mask: JsonSchemaByteMask,
@@ -42,6 +46,9 @@ impl SlotState {
             committed_z: vec![0.0f32; dims.d_u],
             last_h: vec![0.0f32; hidden_dim],
             has_h: false,
+            ctx_ring: if hidden_dim > 0 { vec![0.0f32; CTX_BRIDGE_WINDOW * BRIDGE_BOTTLENECK] } else { Vec::new() },
+            ctx_ptr: 0,
+            ctx_len: 0,
             hist: Vec::with_capacity(TIER1_WINDOW),
             byte_tail: Vec::with_capacity(128),
             json_mask: JsonSchemaByteMask::new(),
@@ -53,6 +60,9 @@ impl SlotState {
         self.committed_z.fill(0.0);
         self.last_h.fill(0.0);
         self.has_h = false;
+        self.ctx_ring.fill(0.0);
+        self.ctx_ptr = 0;
+        self.ctx_len = 0;
         self.hist.clear();
         self.byte_tail.clear();
         self.json_mask.keys.clear();
@@ -852,7 +862,8 @@ impl NativeUniSpecRuntime {
             let mut x = [0.0f32; MAX_D_U];
             let mut z_out = [0.0f32; MAX_D_U];
             for &tid in token_ids {
-                if tid < 0 {
+                // Guard against phantom padded vocab IDs >= vocab_size (e.g. Qwen/DeepSeek padded lm_head)
+                if tid < 0 || (tid as usize) >= self.trie.vocab_size {
                     continue;
                 }
                 if z_steps.len() < K_HORIZONS {
@@ -875,6 +886,17 @@ impl NativeUniSpecRuntime {
             if self.hidden_dim > 0 && hf.len() >= self.hidden_dim {
                 self.slots[sid].last_h[..self.hidden_dim].copy_from_slice(&hf[..self.hidden_dim]);
                 self.slots[sid].has_h = true;
+                if !self.slots[sid].ctx_ring.is_empty() {
+                    let adp_snap = self.trainer.snapshot_live();
+                    let mut u_ctx = [0.0f32; BRIDGE_BOTTLENECK];
+                    if adp_snap.project_ctx(&hf[..self.hidden_dim], &mut u_ctx) {
+                        let ptr = self.slots[sid].ctx_ptr;
+                        let dst = &mut self.slots[sid].ctx_ring[ptr * BRIDGE_BOTTLENECK..(ptr + 1) * BRIDGE_BOTTLENECK];
+                        dst.copy_from_slice(&u_ctx);
+                        self.slots[sid].ctx_ptr = (ptr + 1) % CTX_BRIDGE_WINDOW;
+                        self.slots[sid].ctx_len = (self.slots[sid].ctx_len + 1).min(CTX_BRIDGE_WINDOW);
+                    }
+                }
             }
         }
 
@@ -1321,6 +1343,14 @@ impl NativeUniSpecRuntime {
                     let d_off = h_idx * d_u;
                     for j in 0..d_u {
                         z_step[j] += deltas[d_off + j];
+                    }
+                }
+                if slot.ctx_len > 0 && !slot.ctx_ring.is_empty() {
+                    let mut ctx_d = [0.0f32; MAX_D_U];
+                    if adapter.ctx_bridge_forward(&z_step[..d_u], &slot.ctx_ring, slot.ctx_len, &mut ctx_d[..d_u]) {
+                        for j in 0..d_u {
+                            z_step[j] += ctx_d[j];
+                        }
                     }
                 }
                 vecmat_add_eye(&z_step[..d_u], &adapter.w_res, d_u, &mut z_eff[..d_u]);

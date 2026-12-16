@@ -32,7 +32,7 @@ import torch.nn.functional as F
 from safetensors.torch import load_file as load_safetensors
 from safetensors.torch import save_file as save_safetensors
 
-from .core_1d_s2 import Core1DS2, OpaqueFeatureBridge
+from .core_1d_s2 import Core1DS2, OpaqueContextBridge, OpaqueFeatureBridge
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +93,25 @@ class AsyncAdapterTrainer:
             (self.total_cap, self.gear2_ctx_len), -1, device=self.device, dtype=torch.int32
         )
         self._any_ctx_cpu: bool = False
+        # W_h = 32 OpaqueContextBridge replay ring (1024 recent snapshots = 16 MB, generation-tagged)
+        self.ctx_window: int = int(core.ctx_bridge.window) if core.ctx_bridge is not None else 32
+        self.ctx_dim: int = int(core.ctx_bridge.ctx_dim) if core.ctx_bridge is not None else 256
+        self.ctx_replay_cap: int = 1024
+        self.buf_ctx_ring: torch.Tensor | None = (
+            torch.zeros((self.ctx_replay_cap, self.ctx_window, self.ctx_dim), device=self.device, dtype=self.dtype)
+            if core.ctx_bridge is not None
+            else None
+        )
+        self.buf_ctx_len: torch.Tensor | None = (
+            torch.zeros((self.ctx_replay_cap,), device=self.device, dtype=torch.int32)
+            if core.ctx_bridge is not None
+            else None
+        )
+        self.buf_ctx_gen: torch.Tensor | None = (
+            torch.full((self.ctx_replay_cap,), -1, device=self.device, dtype=torch.long)
+            if core.ctx_bridge is not None
+            else None
+        )
 
         # Pure-GPU ring counters (no Python int sync needed on hot path)
         self._fifo_ptr = torch.zeros(1, device=self.device, dtype=torch.long)
@@ -112,9 +131,14 @@ class AsyncAdapterTrainer:
         self.shadow_bridge: OpaqueFeatureBridge | None = (
             copy.deepcopy(core.bridge).to(self.device) if core.bridge is not None else None
         )
+        self.shadow_ctx_bridge: OpaqueContextBridge | None = (
+            copy.deepcopy(core.ctx_bridge).to(self.device) if core.ctx_bridge is not None else None
+        )
         self._shadow_params: list[nn.Parameter] = [self.shadow_w_res, self.shadow_la.weight, self.shadow_lb.weight]
         if self.shadow_bridge is not None:
             self._shadow_params.extend(list(self.shadow_bridge.parameters()))
+        if self.shadow_ctx_bridge is not None:
+            self._shadow_params.extend(list(self.shadow_ctx_bridge.parameters()))
         self.opt = torch.optim.AdamW(
             self._shadow_params,
             lr=self.cfg.lr,
@@ -188,6 +212,8 @@ class AsyncAdapterTrainer:
         topk_ids: torch.Tensor | None = None,       # [B, K_in, k_top]
         topk_lp: torch.Tensor | None = None,        # [B, K_in, k_top]
         ctx_toks: torch.Tensor | None = None,       # [B, L_ctx] int32 (-1 padded)
+        ctx_ring: torch.Tensor | None = None,       # [B, W_h, ctx_dim]
+        ctx_len: torch.Tensor | None = None,        # [B] int32
     ) -> None:
         """100% zero-sync GPU ingestion into `1536 FIFO + 512 Reservoir` replay buffers."""
         B = int(z_steps.shape[0])
@@ -226,6 +252,18 @@ class AsyncAdapterTrainer:
             self._any_ctx_cpu = True
         else:
             self.buf_ctx_toks[fifo_idx, :] = -1
+
+        if (
+            self.buf_ctx_ring is not None
+            and self.buf_ctx_len is not None
+            and self.buf_ctx_gen is not None
+            and ctx_ring is not None
+            and ctx_len is not None
+        ):
+            c_idx = fifo_idx & (self.ctx_replay_cap - 1)
+            self.buf_ctx_ring[c_idx] = ctx_ring[:, : self.ctx_window, : self.ctx_dim].to(device=dev, dtype=self.dtype)
+            self.buf_ctx_len[c_idx] = ctx_len.to(device=dev, dtype=torch.int32)
+            self.buf_ctx_gen[c_idx] = fifo_idx
 
         # Every 4th ingest batch, also copy row 0 into the 512-slot long-term reservoir
         if self.cfg.reservoir_cap > 0 and (self._total_ingested_cpu % 4 == 0):
@@ -301,6 +339,26 @@ class AsyncAdapterTrainer:
                     k_lim = min(self.K, b_deltas.shape[1])
                     z_eff_all = z_b.clone()
                     z_eff_all[:, :k_lim, :] = z_b[:, :k_lim, :] + b_deltas[:, :k_lim, :]
+                if (
+                    self.shadow_ctx_bridge is not None
+                    and self.buf_ctx_ring is not None
+                    and self.buf_ctx_len is not None
+                    and self.buf_ctx_gen is not None
+                ):
+                    c_slot = idx & (self.ctx_replay_cap - 1)
+                    c_valid = (self.buf_ctx_gen[c_slot] == idx) & (self.buf_ctx_len[c_slot] > 0)
+                    c_ring = self.buf_ctx_ring[c_slot]  # [B, W, ctx_dim]
+                    c_len = torch.where(c_valid, self.buf_ctx_len[c_slot], torch.zeros_like(self.buf_ctx_len[c_slot]))
+                    ctx_gate = (
+                        (self.shadow_bridge.ema_count >= self.shadow_bridge.ema_warmup).to(dtype=z_eff_all.dtype)
+                        if self.shadow_bridge is not None
+                        else None
+                    )
+                    # Broadcast W_h=32 context ring across K horizons
+                    c_ring_k = c_ring.unsqueeze(1).expand(B, self.K, self.ctx_window, self.ctx_dim)
+                    c_len_k = c_len.unsqueeze(1).expand(B, self.K)
+                    ctx_delta = self.shadow_ctx_bridge(z_eff_all, c_ring_k, c_len_k, gate=ctx_gate)
+                    z_eff_all = z_eff_all + ctx_delta
                 z_eff_all = z_eff_all @ readout_m  # [B, K, d_u]
 
                 # Pure-GPU masked loss (zero host-device syncs; masks phantom padded vocab IDs > V_max!)
@@ -554,6 +612,10 @@ class AsyncAdapterTrainer:
         if self.shadow_bridge is not None:
             snap["b_fc1"] = self.shadow_bridge.fc1.weight.detach().clone()
             snap["b_fc2"] = self.shadow_bridge.fc2.weight.detach().clone()
+        if self.shadow_ctx_bridge is not None:
+            snap["ctx_q"] = self.shadow_ctx_bridge.q_proj.weight.detach().clone()
+            snap["ctx_v"] = self.shadow_ctx_bridge.v_proj.weight.detach().clone()
+            snap["ctx_o"] = self.shadow_ctx_bridge.o_proj.weight.detach().clone()
         self._lkg_snapshot = snap
 
     @torch.no_grad()
@@ -568,6 +630,10 @@ class AsyncAdapterTrainer:
         if self.shadow_bridge is not None and "b_fc1" in snap:
             self.shadow_bridge.fc1.weight.data.copy_(snap["b_fc1"])
             self.shadow_bridge.fc2.weight.data.copy_(snap["b_fc2"])
+        if self.shadow_ctx_bridge is not None and "ctx_q" in snap:
+            self.shadow_ctx_bridge.q_proj.weight.data.copy_(snap["ctx_q"])
+            self.shadow_ctx_bridge.v_proj.weight.data.copy_(snap["ctx_v"])
+            self.shadow_ctx_bridge.o_proj.weight.data.copy_(snap["ctx_o"])
         for l_i in range(self.n_layers):
             self.shadow_w2_a[l_i].weight.data.copy_(snap["w2_a"][l_i])
             self.shadow_w2_b[l_i].weight.data.copy_(snap["w2_b"][l_i])
@@ -591,6 +657,12 @@ class AsyncAdapterTrainer:
         tensors: list[torch.Tensor] = [self.shadow_w_res, self.shadow_la.weight, self.shadow_lb.weight]
         if self.shadow_bridge is not None:
             tensors.extend([self.shadow_bridge.fc1.weight, self.shadow_bridge.fc2.weight])
+        if self.shadow_ctx_bridge is not None:
+            tensors.extend([
+                self.shadow_ctx_bridge.q_proj.weight,
+                self.shadow_ctx_bridge.v_proj.weight,
+                self.shadow_ctx_bridge.o_proj.weight,
+            ])
         if self._g2_trained:
             for l_i in range(self.n_layers):
                 tensors.append(self.shadow_w2_a[l_i].weight)
@@ -658,6 +730,10 @@ class AsyncAdapterTrainer:
         if self.core.bridge is not None and self.shadow_bridge is not None:
             self.core.bridge.fc1.weight.data.copy_(self.shadow_bridge.fc1.weight.data)
             self.core.bridge.fc2.weight.data.copy_(self.shadow_bridge.fc2.weight.data)
+        if self.core.ctx_bridge is not None and self.shadow_ctx_bridge is not None:
+            self.core.ctx_bridge.q_proj.weight.data.copy_(self.shadow_ctx_bridge.q_proj.weight.data)
+            self.core.ctx_bridge.v_proj.weight.data.copy_(self.shadow_ctx_bridge.v_proj.weight.data)
+            self.core.ctx_bridge.o_proj.weight.data.copy_(self.shadow_ctx_bridge.o_proj.weight.data)
         if self._g2_swap_dirty:
             self._g2_swap_dirty = False
             for l_i, blk in enumerate(self.core.backbone.blocks):
@@ -692,6 +768,10 @@ class AsyncAdapterTrainer:
             tensors["bridge_ema_mu"] = self.core.bridge.ema_mu.detach().cpu().contiguous()
             tensors["bridge_ema_var"] = self.core.bridge.ema_var.detach().cpu().contiguous()
             tensors["bridge_ema_count"] = self.core.bridge.ema_count.detach().cpu().contiguous()
+        if self.core.ctx_bridge is not None:
+            tensors["ctx_bridge_q"] = self.core.ctx_bridge.q_proj.weight.detach().cpu().contiguous()
+            tensors["ctx_bridge_v"] = self.core.ctx_bridge.v_proj.weight.detach().cpu().contiguous()
+            tensors["ctx_bridge_o"] = self.core.ctx_bridge.o_proj.weight.detach().cpu().contiguous()
         if self._g2_trained:
             tensors["lora_w2_scale"] = torch.tensor([self.g2_scale], dtype=torch.float32)
             for l_i in range(self.n_layers):
@@ -746,6 +826,20 @@ class AsyncAdapterTrainer:
                     self.shadow_bridge.ema_mu.copy_(self.core.bridge.ema_mu)
                     self.shadow_bridge.ema_var.copy_(self.core.bridge.ema_var)
                     self.shadow_bridge.ema_count.copy_(self.core.bridge.ema_count)
+
+        if self.core.ctx_bridge is not None and "ctx_bridge_q" in sd:
+            if (
+                sd["ctx_bridge_q"].shape == self.core.ctx_bridge.q_proj.weight.shape
+                and sd["ctx_bridge_v"].shape == self.core.ctx_bridge.v_proj.weight.shape
+                and sd["ctx_bridge_o"].shape == self.core.ctx_bridge.o_proj.weight.shape
+            ):
+                self.core.ctx_bridge.q_proj.weight.data.copy_(sd["ctx_bridge_q"].to(device=self.device, dtype=self.dtype))
+                self.core.ctx_bridge.v_proj.weight.data.copy_(sd["ctx_bridge_v"].to(device=self.device, dtype=self.dtype))
+                self.core.ctx_bridge.o_proj.weight.data.copy_(sd["ctx_bridge_o"].to(device=self.device, dtype=self.dtype))
+                if self.shadow_ctx_bridge is not None:
+                    self.shadow_ctx_bridge.q_proj.weight.data.copy_(self.core.ctx_bridge.q_proj.weight.data)
+                    self.shadow_ctx_bridge.v_proj.weight.data.copy_(self.core.ctx_bridge.v_proj.weight.data)
+                    self.shadow_ctx_bridge.o_proj.weight.data.copy_(self.core.ctx_bridge.o_proj.weight.data)
 
         # Gear-2 merged 8-layer SwiGLU down_proj LoRA (0.00 ms inference overhead, idempotent via base_w2!)
         if "lora_w2_a_0" in sd and "lora_w2_b_0" in sd:
