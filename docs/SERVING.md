@@ -31,6 +31,38 @@ pip install -e . --no-build-isolation --no-deps
 - **Auto-download (online):** set `UNISPEC_AUTO_DOWNLOAD=1` (defaults to `UNISPEC_HF_REPO=darioooooo0o/unispec-v1`).
 - **Air-gapped / local path:** point `UNISPEC_MODEL_PATH=/path/to/unispec-v1` (directory containing `model.safetensors` + `config.json`) and optionally enforce integrity with `UNISPEC_MODEL_SHA256=<sha256>`.
 
+### Live Self-Learning HUD (`unispec serve` & `unispec bench`)
+
+Running `unispec serve` in an interactive terminal automatically enables a live 2 Hz ANSI HUD pinned to the top of your terminal (zero GPU hot-path overhead — it tails a non-blocking JSON snapshot via `UNISPEC_HUD_STATS_PATH`):
+
+```text
+UniSpec HUD | RadixArk/Qwen4-35B-A3B-NVFP4 (vllm, K=5) | GEAR-2 ACTIVE | up  18.5s | swaps=24 reqs=60
+  τ (tok/step): 2.68 (peak 2.84, α=0.67)  [▁▂▃▃▄▅▆▆▇███]
+  Throughput  :  271.4 tok/s              [▂▃▄▅▆▇▇█████]
+```
+
+**Common flags:**
+```bash
+# Latency-focused B=1..8 (K=5) with persistent adapter cache
+unispec serve RadixArk/Qwen4-35B-A3B-NVFP4 --engine vllm --k 5 --cache-dir /var/lib/unispec/adapters
+
+# High-concurrency B=8..64 (K=3), TP=2, passing extra vLLM flags through directly
+unispec serve Qwen/Qwen3-8B --engine vllm --k 3 --tp 2 --port 8000 --max-model-len 32768
+
+# SGLang or llama.cpp
+unispec serve Qwen/Qwen3-8B --engine sglang --k 3
+unispec serve /path/to/model.gguf --engine llamacpp --model-path /path/to/unispec-v1/model.safetensors
+
+# Disable HUD (e.g. systemd / Docker logs) or preview the exact resolved command
+unispec serve Qwen/Qwen3-8B --engine vllm --no-hud
+unispec serve Qwen/Qwen3-8B --engine vllm --dry-run
+
+# Watch live throughput climb against a running server
+unispec bench http://127.0.0.1:8000 --model Qwen/Qwen3-8B --num-prompts 16
+```
+
+*(The HUD auto-disables when stdout is not a TTY, e.g. in CI or piped logs. Pass `--model-path /path/to/unispec-v1` for air-gapped deploys.)*
+
 ---
 
 ## 1. vLLM V1 (Production Serving)

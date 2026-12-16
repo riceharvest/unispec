@@ -66,8 +66,11 @@ flowchart LR
 ```bash
 pip install https://github.com/riceharvest/unispec/releases/download/v1.0.0/unispec-1.0.0-cp311-abi3-manylinux_2_34_x86_64.whl
 
-# Option A: One-command CLI with live τ & tok/s sparkline HUD
+# Option A: One-command CLI with live τ & tok/s sparkline HUD (auto-enables in TTY; pass `--no-hud` for logs, `--dry-run` to inspect)
 unispec serve RadixArk/Qwen4-35B-A3B-NVFP4 --engine vllm --k 5
+
+# Watch live climb from another terminal:
+unispec bench http://127.0.0.1:8000 --model RadixArk/Qwen4-35B-A3B-NVFP4 --num-prompts 16
 
 # Option B: Direct vllm serve
 UNISPEC_AUTO_DOWNLOAD=1 vllm serve RadixArk/Qwen4-35B-A3B-NVFP4 \
