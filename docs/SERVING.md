@@ -8,6 +8,18 @@ UniSpec uses one shared **`48 MB` universal prior (`unispec-v1`)** and one nativ
 
 ### Python (`vLLM` / `SGLang` / `HuggingFace`)
 
+**Prebuilt wheel (recommended — no Rust or `nvcc` required, Python 3.11+, CUDA 12/13, `sm_80/86/89/90/100/120`):**
+
+```bash
+pip install https://github.com/riceharvest/unispec/releases/download/v1.0.0/unispec-1.0.0-cp311-abi3-manylinux_2_34_x86_64.whl
+```
+
+**Prebuilt standalone C-ABI tarballs (`libunispec_core.so` + `unispec.h` for `llama.cpp` / `Strata` / C++):**
+- CUDA: `https://github.com/riceharvest/unispec/releases/download/v1.0.0/unispec-core-v1.0.0-linux-x86_64-cuda.tar.gz`
+- Vulkan 1.1 (AMD / Intel XPU / NVIDIA): `https://github.com/riceharvest/unispec/releases/download/v1.0.0/unispec-core-v1.0.0-linux-x86_64-vulkan.tar.gz`
+
+**From source:**
+
 ```bash
 git clone https://github.com/riceharvest/unispec.git
 cd unispec

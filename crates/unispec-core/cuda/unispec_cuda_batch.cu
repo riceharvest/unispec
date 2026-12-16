@@ -8,12 +8,55 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <dlfcn.h>
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <vector>
+
+// Dynamic cuBLAS symbol dispatch so a single wheel works across CUDA 12.x and CUDA 13.x
+// (PyTorch pre-loads libcublas.so.12 or libcublas.so.13 via RTLD_GLOBAL).
+namespace {
+using fn_cublasCreate_t = cublasStatus_t (*)(cublasHandle_t*);
+using fn_cublasDestroy_t = cublasStatus_t (*)(cublasHandle_t);
+using fn_cublasSetStream_t = cublasStatus_t (*)(cublasHandle_t, cudaStream_t);
+using fn_cublasSetMathMode_t = cublasStatus_t (*)(cublasHandle_t, cublasMath_t);
+using fn_cublasGemmEx_t = cublasStatus_t (*)(
+    cublasHandle_t, cublasOperation_t, cublasOperation_t, int, int, int,
+    const void*, const void*, cudaDataType_t, int, const void*, cudaDataType_t, int,
+    const void*, void*, cudaDataType_t, int, cublasComputeType_t, cublasGemmAlgo_t);
+
+struct CublasDyn {
+    fn_cublasCreate_t create = nullptr;
+    fn_cublasDestroy_t destroy = nullptr;
+    fn_cublasSetStream_t set_stream = nullptr;
+    fn_cublasSetMathMode_t set_math_mode = nullptr;
+    fn_cublasGemmEx_t gemm_ex = nullptr;
+    bool loaded = false;
+
+    bool ensure() {
+        if (loaded) return create && destroy && set_stream && set_math_mode && gemm_ex;
+        loaded = true;
+        auto resolve = [](void* h, const char* name) -> void* { return dlsym(h, name); };
+        void* h = RTLD_DEFAULT;
+        if (!resolve(h, "cublasCreate_v2")) {
+            const char* cands[] = {"libcublas.so.13", "libcublas.so.12", "libcublas.so"};
+            for (const char* c : cands) {
+                if (void* dl = dlopen(c, RTLD_LAZY | RTLD_GLOBAL)) { h = dl; break; }
+            }
+        }
+        create = reinterpret_cast<fn_cublasCreate_t>(resolve(h, "cublasCreate_v2"));
+        destroy = reinterpret_cast<fn_cublasDestroy_t>(resolve(h, "cublasDestroy_v2"));
+        set_stream = reinterpret_cast<fn_cublasSetStream_t>(resolve(h, "cublasSetStream_v2"));
+        set_math_mode = reinterpret_cast<fn_cublasSetMathMode_t>(resolve(h, "cublasSetMathMode"));
+        gemm_ex = reinterpret_cast<fn_cublasGemmEx_t>(resolve(h, "cublasGemmEx"));
+        return create && destroy && set_stream && set_math_mode && gemm_ex;
+    }
+};
+static CublasDyn g_cublas;
+} // namespace
 
 static constexpr int BATCH_MAX_B = 128;
 static constexpr int BATCH_MAX_T = 9;
@@ -732,7 +775,7 @@ static inline void gemm_f16_nt(
 ) {
     float alpha = 1.0f;
     float beta = beta_f;
-    B_CUBLAS_CHECK(cublasGemmEx(
+    B_CUBLAS_CHECK(g_cublas.gemm_ex(
         h, CUBLAS_OP_T, CUBLAS_OP_N,
         N, M, K,
         &alpha,
@@ -754,7 +797,7 @@ static inline void gemm_f16_nn(
 ) {
     float alpha = 1.0f;
     float beta = beta_f;
-    B_CUBLAS_CHECK(cublasGemmEx(
+    B_CUBLAS_CHECK(g_cublas.gemm_ex(
         h, CUBLAS_OP_N, CUBLAS_OP_N,
         N, M, K,
         &alpha,
@@ -767,7 +810,7 @@ static inline void gemm_f16_nn(
 }
 
 static void record_observe_bt(UniSpecBatchCtx* c, int B, int T, cudaStream_t s) {
-    B_CUBLAS_CHECK(cublasSetStream(c->cublas, s));
+    B_CUBLAS_CHECK(g_cublas.set_stream(c->cublas, s));
     int d_u = c->d_u;
     int inter = c->mlp_inter;
     int st_stride = c->n_layers * d_u;
@@ -870,7 +913,7 @@ __global__ void k_batch_scatter_state_lm(
 }
 
 static void record_observe_bt_clean(UniSpecBatchCtx* c, int B, int T, cudaStream_t s) {
-    B_CUBLAS_CHECK(cublasSetStream(c->cublas, s));
+    B_CUBLAS_CHECK(g_cublas.set_stream(c->cublas, s));
     int d_u = c->d_u;
     int inter = c->mlp_inter;
     int BT = B * T;
@@ -910,7 +953,7 @@ static void record_observe_bt_clean(UniSpecBatchCtx* c, int B, int T, cudaStream
 }
 
 static void record_propose_bk(UniSpecBatchCtx* c, int B, int K, cudaStream_t s) {
-    B_CUBLAS_CHECK(cublasSetStream(c->cublas, s));
+    B_CUBLAS_CHECK(g_cublas.set_stream(c->cublas, s));
     int d_u = c->d_u;
     int inter = c->mlp_inter;
     int hd = c->hd;
@@ -1100,9 +1143,13 @@ UniSpecBatchCtx* unispec_batch_create(
     int primary_eos_id,
     int hidden_dim
 ) {
+    if (!g_cublas.ensure()) {
+        std::fprintf(stderr, "[unispec_batch] failed to resolve cuBLAS symbols via dlsym\n");
+        return nullptr;
+    }
     auto* c = new UniSpecBatchCtx();
-    B_CUBLAS_CHECK(cublasCreate(&c->cublas));
-    B_CUBLAS_CHECK(cublasSetMathMode(c->cublas, CUBLAS_TENSOR_OP_MATH));
+    B_CUBLAS_CHECK(g_cublas.create(&c->cublas));
+    B_CUBLAS_CHECK(g_cublas.set_math_mode(c->cublas, CUBLAS_TENSOR_OP_MATH));
     B_CUDA_CHECK(cudaStreamCreateWithFlags(&c->cap_stream, cudaStreamNonBlocking));
 
     c->d_u = d_u;
@@ -1415,7 +1462,7 @@ void unispec_batch_destroy(UniSpecBatchCtx* c) {
     cudaFree(c->d_nodes); cudaFree(c->d_b_in); cudaFree(c->d_best_tok); cudaFree(c->d_done);
     cudaFree(c->d_logp_acc); cudaFree(c->d_byte_steps);
     if (c->cap_stream) cudaStreamDestroy(c->cap_stream);
-    if (c->cublas) cublasDestroy(c->cublas);
+    if (c->cublas && g_cublas.destroy) g_cublas.destroy(c->cublas);
     delete c;
 }
 

@@ -64,16 +64,17 @@ flowchart LR
 ### `vLLM V1` (Zero-Fork Plugin · `TP = 1..8`)
 
 ```bash
-pip install -e . --no-build-isolation --no-deps
+pip install https://github.com/riceharvest/unispec/releases/download/v1.0.0/unispec-1.0.0-cp311-abi3-manylinux_2_34_x86_64.whl
 UNISPEC_AUTO_DOWNLOAD=1 vllm serve RadixArk/Qwen4-35B-A3B-NVFP4 \
   --speculative-config '{"method": "unispec", "num_speculative_tokens": 5}'
 ```
 
-*(Use `num_speculative_tokens: 3` for high-concurrency `B = 8..64` serving, `UNISPEC_MODEL_PATH=/path/to/unispec-v1` for air-gapped deploys, and `"adapter_cache_dir"` for warm restarts.)*
+*(Zero compiler required — wheel bundles multi-arch `sm_80/86/89/90/100/120` CUDA 12/13 native kernels for Python 3.11+. Use `num_speculative_tokens: 3` for `B = 8..64`, `UNISPEC_MODEL_PATH=/path/to/unispec-v1` for air-gapped deploys, and `"adapter_cache_dir"` for warm restarts. See [`AGENTS.md`](AGENTS.md) for workload tuning.)*
 
 ### `llama.cpp` (Local AI · CUDA / Vulkan 1.1 / Metal)
 
 ```bash
+# Prebuilt Linux C-ABI (CUDA / Vulkan): https://github.com/riceharvest/unispec/releases/tag/v1.0.0
 cargo build --release -p unispec-core --features vulkan   # or: cuda | metal
 cmake -S examples/llama_cpp_unispec -B build/llama_unispec \
   -DLLAMA_CPP_DIR=/path/to/llama.cpp -DLLAMA_BUILD_DIR=/path/to/llama.cpp/build -DUNISPEC_ROOT=$PWD
