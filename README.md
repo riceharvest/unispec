@@ -15,7 +15,7 @@
 
 ---
 
-UniSpec replaces per-model, multi-gigabyte, teacher-distilled draft heads (`Native MTP`, `DFlash2`, `DSpark`, `EAGLE`) with a single L2-resident **`unispec-v1` (`48 MB`)** universal prior that mounts blind onto any model architecture and adapts online at **`0.00 ms` extra draft latency**.
+UniSpec replaces per-model, multi-gigabyte, teacher-distilled draft heads (`Native MTP`, `DFlash2`, `DSpark`, `EAGLE`) with a single L2-resident **`unispec-v1` (`48 MB` weights, `~530 MB` runtime VRAM incl. CUDA buffers & online adapters vs. `~2.2 GB` for Native MTP)** universal prior that mounts blind onto any model architecture and adapts online at **`0.00 ms` extra draft latency**.
 
 <p align="center">
   <img src="docs/assets/unispec_knockouts.png" alt="Where 48 MB UniSpec Decisively Beats Static Drafters" width="96%" />
@@ -135,9 +135,8 @@ See **[`docs/SERVING.md`](docs/SERVING.md)** for full Dockerfiles, `TP = 2..8`, 
 | Check | Result | Verification |
 |---|---|---|
 | **10,000-step continuous soak** (`379` live swaps) | `ΔVRAM = +0.000 MB`, `ΔRSS = +0.04 MB` | [`test_production_gates_6_7_8.py`](tests/test_production_gates_6_7_8.py) |
-| **Tight HBM (`--gpu-memory-utilization 0.94`)** | `0` OOMs on live online adaptation (`+0.0026 MB` post-`mount()`) | [`test_hidden_gates_1_4_5.py`](tests/test_hidden_gates_1_4_5.py) · [`enterprise_prod_gates.json`](benchmarks/artifacts/enterprise_prod_gates.json) |
-| **Full API & scheduler chaos** | `T=0.6 / top_p=0.95`, `0` stop leaks, `n=4`, `logprobs=5`, aborts, prefix cache | [`enterprise_prod_gates.json`](benchmarks/artifacts/enterprise_prod_gates.json) |
-| **Live HTTP SSE & structured decoding (`vllm serve`)** | `16/16` XGrammar `json_schema`, `--reasoning-parser`, `--enable-auto-tool-choice`, `n=4`, `logprobs=5`, `0` stop leaks, `24/24` `T=0.6` eval (`0.0%` delta), `12k+` ctx + aborts + Poisson QPS | [`run_v1_1_http_serving_gates.py`](benchmarks/run_v1_1_http_serving_gates.py) · [`v1_1_http_serving_gates.json`](benchmarks/artifacts/v1_1_http_serving_gates.json) |
+| **Tight HBM (`--gpu-memory-utilization 0.94`)** | `0` OOMs on live online adaptation (`+0.0026 MB` post-`mount()`) | [`test_hidden_gates_1_4_5.py`](tests/test_hidden_gates_1_4_5.py) |
+| **Live HTTP SSE, correctness & chaos (`vllm serve`)** | `all_gates_passed: true` — `16/16` XGrammar `json_schema`, `--reasoning-parser`, `--enable-auto-tool-choice`, `n=4`, `logprobs=5`, `0` non-tie greedy divergences, `0` stop leaks, `24/24` `T=0.6` eval (`0.0%` delta), `12k+` ctx + aborts + Poisson QPS | [`run_v1_1_http_serving_gates.py`](benchmarks/run_v1_1_http_serving_gates.py) · [`v1_1_http_serving_gates.json`](benchmarks/artifacts/v1_1_http_serving_gates.json) |
 | **Crash-safe, DP=8 & multi-tenant** | Atomic saves (`320` concurrent ops, `0` races), `0.0%` cross-tenant leakage, `UNISPEC_BYPASS=1` kill-switch | [`test_production_gates_6_7_8.py`](tests/test_production_gates_6_7_8.py) · [`test_hidden_gates_1_4_5.py`](tests/test_hidden_gates_1_4_5.py) |
 
 <details>
@@ -170,7 +169,9 @@ See **[`docs/SERVING.md`](docs/SERVING.md)** for full Dockerfiles, `TP = 2..8`, 
 - [`lfm3_continuous_k3_sweep.json`](benchmarks/artifacts/lfm3_continuous_k3_sweep.json)
 - [`pi_rtx3060_lfm3_ar_12unique.json`](benchmarks/artifacts/pi_rtx3060_lfm3_ar_12unique.json) · [`pi_rtx3060_lfm3_unispec_12unique.json`](benchmarks/artifacts/pi_rtx3060_lfm3_unispec_12unique.json)
 - [`qwen4_35b_sglang_dflash2.json`](benchmarks/artifacts/qwen4_35b_sglang_dflash2.json)
-- [`enterprise_prod_gates.json`](benchmarks/artifacts/enterprise_prod_gates.json)
+- [`v1_1_http_serving_gates.json`](benchmarks/artifacts/v1_1_http_serving_gates.json)
+- [`v1_1_wh32_qwen3_8b.json`](benchmarks/artifacts/v1_1_wh32_qwen3_8b.json)
+- [`v1_1_sglang_micro_tree.json`](benchmarks/artifacts/v1_1_sglang_micro_tree.json)
 
 </details>
 

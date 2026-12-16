@@ -8,15 +8,18 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import threading
 from pathlib import Path
 
+import pytest
 import torch
 
 from unispec.runtime import ReplayConfig, RuntimeConfig, UniSpecRuntime
 
 CKPT_PATH = Path(os.environ.get("UNISPEC_MODEL_PATH", Path(__file__).resolve().parents[1] / "checkpoints" / "unispec-v1"))
+_PRETRAINED_CKPT = CKPT_PATH if CKPT_PATH.exists() else None
 
 
 def _dummy_vocab(V: int = 2048) -> tuple[list[bytes], list[int]]:
@@ -25,6 +28,7 @@ def _dummy_vocab(V: int = 2048) -> tuple[list[bytes], list[int]]:
     return vb, [0]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA GPU")
 def test_gate1_zero_post_mount_opt_growth() -> None:
     dev = torch.device("cuda")
     vb, eos = _dummy_vocab()
@@ -38,7 +42,7 @@ def test_gate1_zero_post_mount_opt_growth() -> None:
         async_enabled=False,
     )
     rt = UniSpecRuntime(RuntimeConfig(use_native_cuda_batch=True, enable_cuda_graphs=False, enable_online_training=True, replay=rc))
-    rt.mount(vb, eos, hidden_dim=256, pretrained_ckpt=CKPT_PATH)
+    rt.mount(vb, eos, hidden_dim=256, pretrained_ckpt=_PRETRAINED_CKPT)
     torch.cuda.synchronize()
     alloc_after_mount = torch.cuda.memory_allocated() / 1e6
 
@@ -60,8 +64,9 @@ def test_gate1_zero_post_mount_opt_growth() -> None:
 
 def test_gate4_dp8_stampede_and_clean_teardown() -> None:
     vb, eos = _dummy_vocab()
-    rt = UniSpecRuntime(RuntimeConfig(use_native_cuda_batch=True, enable_cuda_graphs=False, enable_online_training=False))
-    rt.mount(vb, eos, hidden_dim=256, pretrained_ckpt=CKPT_PATH)
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    rt = UniSpecRuntime(RuntimeConfig(use_native_cuda_batch=(dev == "cuda"), enable_cuda_graphs=False, enable_online_training=False, device=dev, dtype=(torch.bfloat16 if dev == "cuda" else torch.float32)))
+    rt.mount(vb, eos, hidden_dim=256, pretrained_ckpt=_PRETRAINED_CKPT)
 
     with tempfile.TemporaryDirectory() as td:
         target = Path(td) / "shared_adapter.safetensors"
@@ -92,7 +97,7 @@ def test_gate4_dp8_stampede_and_clean_teardown() -> None:
 
 
 def test_gate5_padded_vocab_and_degenerate_boundaries() -> None:
-    dev = torch.device("cuda")
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     V = 2048
     vb, eos = _dummy_vocab(V)
     rc = ReplayConfig(
@@ -104,8 +109,8 @@ def test_gate5_padded_vocab_and_degenerate_boundaries() -> None:
         train_steps_per_job=2,
         async_enabled=False,
     )
-    rt = UniSpecRuntime(RuntimeConfig(use_native_cuda_batch=True, enable_cuda_graphs=False, enable_online_training=True, replay=rc))
-    rt.mount(vb, eos, hidden_dim=256, pretrained_ckpt=CKPT_PATH)
+    rt = UniSpecRuntime(RuntimeConfig(use_native_cuda_batch=(dev.type == "cuda"), enable_cuda_graphs=False, enable_online_training=True, replay=rc, device=str(dev), dtype=(torch.bfloat16 if dev.type == "cuda" else torch.float32)))
+    rt.mount(vb, eos, hidden_dim=256, pretrained_ckpt=_PRETRAINED_CKPT)
     s0 = torch.tensor([0], dtype=torch.int32, device=dev)
 
     # 1. len(prompt) == 1 (single BOS) + max_tokens == 1 (immediate on_finish before propose!)

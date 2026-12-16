@@ -18,12 +18,14 @@ import resource
 import tempfile
 from pathlib import Path
 
+import pytest
 import torch
 from safetensors.torch import save_file as save_safetensors
 
 from unispec.runtime import ReplayConfig, RuntimeConfig, UniSpecRuntime
 
 CKPT_PATH = Path(os.environ.get("UNISPEC_MODEL_PATH", Path(__file__).resolve().parents[1] / "checkpoints" / "unispec-v1"))
+_PRETRAINED_CKPT = CKPT_PATH if CKPT_PATH.exists() else None
 
 
 def _build_dummy_vocab(V: int = 2048) -> tuple[list[bytes], list[int]]:
@@ -43,8 +45,9 @@ def _rss_mb() -> float:
 
 def test_gate6_atomic_and_corrupt_fallback() -> None:
     vb, eos = _build_dummy_vocab()
-    rt = UniSpecRuntime(RuntimeConfig(use_native_cuda_batch=True, enable_cuda_graphs=False, enable_online_training=False))
-    rt.mount(vb, eos, hidden_dim=256, pretrained_ckpt=CKPT_PATH)
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    rt = UniSpecRuntime(RuntimeConfig(use_native_cuda_batch=(dev == "cuda"), enable_cuda_graphs=False, enable_online_training=False, device=dev, dtype=(torch.bfloat16 if dev == "cuda" else torch.float32)))
+    rt.mount(vb, eos, hidden_dim=256, pretrained_ckpt=_PRETRAINED_CKPT)
 
     with tempfile.TemporaryDirectory() as td:
         p_ok = Path(td) / "good.safetensors"
@@ -80,7 +83,7 @@ def test_gate6_atomic_and_corrupt_fallback() -> None:
 
 
 def test_gate6_watchdog_and_poisoning() -> None:
-    dev = torch.device("cuda")
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     vb, eos = _build_dummy_vocab()
     rc = ReplayConfig(
         enable_gear2_w2_lora=True,
@@ -91,8 +94,8 @@ def test_gate6_watchdog_and_poisoning() -> None:
         train_steps_per_job=2,
         async_enabled=False,
     )
-    rt = UniSpecRuntime(RuntimeConfig(use_native_cuda_batch=True, enable_cuda_graphs=False, enable_online_training=True, replay=rc))
-    rt.mount(vb, eos, hidden_dim=256, pretrained_ckpt=CKPT_PATH)
+    rt = UniSpecRuntime(RuntimeConfig(use_native_cuda_batch=(dev.type == "cuda"), enable_cuda_graphs=False, enable_online_training=True, replay=rc, device=str(dev), dtype=(torch.bfloat16 if dev.type == "cuda" else torch.float32)))
+    rt.mount(vb, eos, hidden_dim=256, pretrained_ckpt=_PRETRAINED_CKPT)
     s0 = torch.tensor([0], dtype=torch.int32, device=dev)
     toks = torch.tensor([[65, 66, 67]], dtype=torch.int32, device=dev)
 
@@ -120,10 +123,10 @@ def test_gate6_watchdog_and_poisoning() -> None:
 
 
 def test_gate7_multitenant_isolation() -> None:
-    dev = torch.device("cuda")
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     vb, eos = _build_dummy_vocab()
-    rt = UniSpecRuntime(RuntimeConfig(use_native_cuda_batch=True, enable_cuda_graphs=False, enable_online_training=False))
-    rt.mount(vb, eos, hidden_dim=256, pretrained_ckpt=CKPT_PATH)
+    rt = UniSpecRuntime(RuntimeConfig(use_native_cuda_batch=(dev.type == "cuda"), enable_cuda_graphs=False, enable_online_training=False, device=str(dev), dtype=(torch.bfloat16 if dev.type == "cuda" else torch.float32)))
+    rt.mount(vb, eos, hidden_dim=256, pretrained_ckpt=_PRETRAINED_CKPT)
     s0 = torch.tensor([0], dtype=torch.int32, device=dev)
 
     # Tenant A uses slot 0 with a highly distinctive secret repeating sequence
@@ -141,53 +144,65 @@ def test_gate7_multitenant_isolation() -> None:
 
 
 def test_gate8_killswitch_airgap_metrics() -> None:
-    dev = torch.device("cuda")
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     vb, eos = _build_dummy_vocab()
 
-    # Air-gapped UNISPEC_MODEL_PATH + SHA256 check
-    w_file = CKPT_PATH / "model.safetensors"
-    h_sha = hashlib.sha256()
-    with open(w_file, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h_sha.update(chunk)
-    good_sha = h_sha.hexdigest()
+    with tempfile.TemporaryDirectory() as td:
+        if _PRETRAINED_CKPT is not None and (_PRETRAINED_CKPT / "model.safetensors").exists():
+            ckpt_dir = _PRETRAINED_CKPT
+        else:
+            # Synthesize a valid self-contained checkpoint dir for air-gap SHA256 verification on CI
+            ckpt_dir = Path(td) / "ckpt_synth"
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            rt_init = UniSpecRuntime(RuntimeConfig(use_native_cuda_batch=False, enable_cuda_graphs=False, enable_online_training=False, device="cpu", dtype=torch.float32))
+            rt_init.mount(vb, eos, hidden_dim=None)
+            sd_save = {k: v.detach().cpu().contiguous() for k, v in rt_init.core.state_dict().items() if not k.startswith(("w_res", "byte_lora_", "bridge.", "ctx_bridge.", "e_full_"))}
+            save_safetensors(sd_save, str(ckpt_dir / "model.safetensors"))
 
-    os.environ["UNISPEC_MODEL_PATH"] = str(CKPT_PATH)
-    os.environ["UNISPEC_MODEL_SHA256"] = good_sha
-    try:
-        rt = UniSpecRuntime(RuntimeConfig(use_native_cuda_batch=True, enable_cuda_graphs=False, enable_online_training=False))
-        rt.mount(vb, eos, hidden_dim=256)  # pretrained_ckpt=None -> resolved from UNISPEC_MODEL_PATH!
-        s0 = torch.tensor([0], dtype=torch.int32, device=dev)
-        rt.warmup_prompt(0, torch.tensor([65, 66, 67, 68], dtype=torch.int32, device=dev))
+        w_file = ckpt_dir / "model.safetensors"
+        h_sha = hashlib.sha256()
+        with open(w_file, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h_sha.update(chunk)
+        good_sha = h_sha.hexdigest()
 
-        # Normal propose emits valid token IDs
-        d_on = rt.propose(s0, K=3)
-        assert (d_on >= 0).all().item()
-
-        # Zero-restart env kill-switch UNISPEC_BYPASS=1 -> immediate all -1s
-        os.environ["UNISPEC_BYPASS"] = "1"
-        d_off = rt.propose(s0, K=3)
-        assert (d_off == -1).all().item()
-        m = rt.get_metrics()
-        assert m["bypass_active"] is True and m["propose_steps"] >= 1
-        os.environ["UNISPEC_BYPASS"] = "0"
-
-        # Bad SHA256 must fail loudly
-        os.environ["UNISPEC_MODEL_SHA256"] = "0" * 64
-        rt_bad = UniSpecRuntime(RuntimeConfig(use_native_cuda_batch=True, enable_cuda_graphs=False, enable_online_training=False))
-        failed = False
+        os.environ["UNISPEC_MODEL_PATH"] = str(ckpt_dir)
+        os.environ["UNISPEC_MODEL_SHA256"] = good_sha
         try:
-            rt_bad.mount(vb, eos, hidden_dim=256)
-        except ValueError:
-            failed = True
-        assert failed, "Bad SHA256 should raise ValueError!"
-    finally:
-        os.environ.pop("UNISPEC_MODEL_PATH", None)
-        os.environ.pop("UNISPEC_MODEL_SHA256", None)
-        os.environ.pop("UNISPEC_BYPASS", None)
+            rt = UniSpecRuntime(RuntimeConfig(use_native_cuda_batch=(dev.type == "cuda"), enable_cuda_graphs=False, enable_online_training=False, device=str(dev), dtype=(torch.bfloat16 if dev.type == "cuda" else torch.float32)))
+            rt.mount(vb, eos, hidden_dim=256)  # pretrained_ckpt=None -> resolved from UNISPEC_MODEL_PATH!
+            s0 = torch.tensor([0], dtype=torch.int32, device=dev)
+            rt.warmup_prompt(0, torch.tensor([65, 66, 67, 68], dtype=torch.int32, device=dev))
+
+            # Normal propose emits valid token IDs
+            d_on = rt.propose(s0, K=3)
+            assert (d_on >= 0).all().item()
+
+            # Zero-restart env kill-switch UNISPEC_BYPASS=1 -> immediate all -1s
+            os.environ["UNISPEC_BYPASS"] = "1"
+            d_off = rt.propose(s0, K=3)
+            assert (d_off == -1).all().item()
+            m = rt.get_metrics()
+            assert m["bypass_active"] is True and m["propose_steps"] >= 1
+            os.environ["UNISPEC_BYPASS"] = "0"
+
+            # Bad SHA256 must fail loudly
+            os.environ["UNISPEC_MODEL_SHA256"] = "0" * 64
+            rt_bad = UniSpecRuntime(RuntimeConfig(use_native_cuda_batch=False, enable_cuda_graphs=False, enable_online_training=False, device=str(dev), dtype=(torch.bfloat16 if dev.type == "cuda" else torch.float32)))
+            failed = False
+            try:
+                rt_bad.mount(vb, eos, hidden_dim=256)
+            except ValueError:
+                failed = True
+            assert failed, "Bad SHA256 should raise ValueError!"
+        finally:
+            os.environ.pop("UNISPEC_MODEL_PATH", None)
+            os.environ.pop("UNISPEC_MODEL_SHA256", None)
+            os.environ.pop("UNISPEC_BYPASS", None)
     print(f"PASS [Gate 8]: Air-gapped SHA256 boot + zero-restart UNISPEC_BYPASS + get_metrics OK ({m})")
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="10k-step CUDA soak requires GPU")
 def test_gate6_10k_step_soak() -> None:
     dev = torch.device("cuda")
     vb, eos = _build_dummy_vocab()
@@ -201,7 +216,7 @@ def test_gate6_10k_step_soak() -> None:
         async_enabled=True,
     )
     rt = UniSpecRuntime(RuntimeConfig(use_native_cuda_batch=True, enable_cuda_graphs=False, enable_online_training=True, replay=rc))
-    rt.mount(vb, eos, hidden_dim=256, pretrained_ckpt=CKPT_PATH)
+    rt.mount(vb, eos, hidden_dim=256, pretrained_ckpt=_PRETRAINED_CKPT)
 
     slots = torch.tensor([0, 1, 2, 3], dtype=torch.int32, device=dev)
     toks = torch.randint(32, 500, (4, 3), dtype=torch.int32, device=dev)

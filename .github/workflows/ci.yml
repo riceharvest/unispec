@@ -1,0 +1,39 @@
+name: CI (Rust + Python Unit & Determinism Tests)
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  rust-core:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run cargo test -p unispec-core
+        run: cargo test -p unispec-core
+
+  python-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU PyTorch, maturin, pytest, and build unispec._core
+        run: |
+          python -m pip install --upgrade pip maturin pytest pytest-xdist safetensors tokenizers huggingface_hub
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          maturin develop --release
+      - name: Run Python test suite
+        run: |
+          pytest -q \
+            tests/test_cli_serve_hud.py \
+            tests/test_opaque_context_bridge.py \
+            tests/test_sglang_micro_tree.py \
+            tests/test_engine_shims_determinism.py \
+            tests/test_hidden_gates_1_4_5.py \
+            tests/test_production_gates_6_7_8.py

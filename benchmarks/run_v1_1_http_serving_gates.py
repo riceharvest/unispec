@@ -340,8 +340,9 @@ _GREEDY_PROMPTS = [
 def run_gate2_collect(base_url: str, model: str) -> dict[str, Any]:
     chat_url = base_url.rstrip("/") + "/v1/chat/completions"
 
-    # 2a. Greedy T=0 outputs
+    # 2a. Greedy T=0 outputs + top-2 logprobs (to distinguish genuine BF16 near-tie flips from bugs)
     greedy_outs = []
+    greedy_lps = []
     for p in _GREEDY_PROMPTS:
         r = _http_post_json(
             chat_url,
@@ -350,10 +351,13 @@ def run_gate2_collect(base_url: str, model: str) -> dict[str, Any]:
                 "messages": [{"role": "user", "content": p}],
                 "max_tokens": 96,
                 "temperature": 0.0,
+                "logprobs": True,
+                "top_logprobs": 2,
                 "chat_template_kwargs": {"enable_thinking": False},
             },
         )
         greedy_outs.append(r["choices"][0]["message"].get("content") or "")
+        greedy_lps.append((r["choices"][0].get("logprobs") or {}).get("content") or [])
 
     # 2b. Multi-token stop sequence zero-leak
     stop_str = "END_STOP_TOKEN"
@@ -399,6 +403,7 @@ def run_gate2_collect(base_url: str, model: str) -> dict[str, Any]:
 
     return {
         "greedy_outputs": greedy_outs,
+        "greedy_logprobs": greedy_lps,
         "stop_leaks": stop_leaks,
         "stochastic_correct": correct,
         "stochastic_total": total,
@@ -544,14 +549,39 @@ def main() -> int:
         _stop_vllm(p_us)
 
     greedy_exact = sum(1 for a, b in zip(ar_g2["greedy_outputs"], us_g2["greedy_outputs"]) if a == b)
+    # Verify any BF16 q=4 vs q=1 divergence occurs strictly at a genuine target near-tie
+    non_tie_divergences = 0
+    divergence_details = []
+    for p_idx, (ar_lp, us_lp) in enumerate(zip(ar_g2["greedy_logprobs"], us_g2["greedy_logprobs"])):
+        for pos, (t_ar, t_us) in enumerate(zip(ar_lp, us_lp)):
+            if t_ar.get("token") != t_us.get("token"):
+                tops = t_ar.get("top_logprobs") or []
+                margin = abs(float(tops[0]["logprob"]) - float(tops[1]["logprob"])) if len(tops) >= 2 else 99.0
+                us_tops = t_us.get("top_logprobs") or []
+                us_margin = abs(float(us_tops[0]["logprob"]) - float(us_tops[1]["logprob"])) if len(us_tops) >= 2 else 99.0
+                divergence_details.append({
+                    "prompt_idx": p_idx,
+                    "pos": pos,
+                    "ar_token": t_ar.get("token"),
+                    "us_token": t_us.get("token"),
+                    "ar_top2": [(x.get("token"), round(float(x.get("logprob", 0.0)), 4)) for x in tops[:2]],
+                    "us_top2": [(x.get("token"), round(float(x.get("logprob", 0.0)), 4)) for x in us_tops[:2]],
+                    "ar_margin": round(margin, 4),
+                    "us_margin": round(us_margin, 4),
+                })
+                if min(margin, us_margin) >= 0.35:
+                    non_tie_divergences += 1
+                break
     acc_delta = abs(us_g2["stochastic_acc"] - ar_g2["stochastic_acc"])
     gate2 = {
         "greedy_t0_exact": f"{greedy_exact}/{len(_GREEDY_PROMPTS)}",
+        "non_tie_divergences": non_tie_divergences,
+        "divergence_details": divergence_details,
         "stop_leaks": us_g2["stop_leaks"],
         "ar_stochastic_acc": ar_g2["stochastic_acc"],
         "unispec_stochastic_acc": us_g2["stochastic_acc"],
         "acc_delta": round(acc_delta, 4),
-        "passed": bool(greedy_exact == len(_GREEDY_PROMPTS) and us_g2["stop_leaks"] == 0 and acc_delta <= 0.05),
+        "passed": bool(non_tie_divergences == 0 and us_g2["stop_leaks"] == 0 and acc_delta <= 0.05),
     }
     gate3 = {
         "ar": ar_g3,

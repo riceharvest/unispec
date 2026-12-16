@@ -102,6 +102,7 @@ def run_single(
         "json": {"toks": 0, "steps": 0, "wall_s": 0.0, "dec_s": 0.0, "dec_steps": 0},
         "chat": {"toks": 0, "steps": 0, "wall_s": 0.0, "dec_s": 0.0, "dec_steps": 0},
     }
+    generated_sequences: list[list[int]] = []
     for idx, p in enumerate(prompts):
         eng.add_request(f"r{idx}", p, sp)
         t0 = time.perf_counter()
@@ -109,6 +110,7 @@ def run_single(
         dec_s = 0.0
         dec_steps = 0
         nt = 0
+        seq_ids: list[int] = []
         while eng.has_unfinished_requests():
             ts0 = time.perf_counter()
             outs = eng.step()
@@ -119,7 +121,9 @@ def run_single(
                 dec_steps += 1
             for o in outs:
                 if o.finished and o.outputs:
-                    nt = len(o.outputs[0].token_ids)
+                    seq_ids = list(o.outputs[0].token_ids)
+                    nt = len(seq_ids)
+        generated_sequences.append(seq_ids)
         wall_s = time.perf_counter() - t0
         key = "json" if (idx % 2 == 0) else "chat"
         stats[key]["toks"] += nt
@@ -155,6 +159,7 @@ def run_single(
         "json": _summarize(stats["json"]),
         "chat": _summarize(stats["chat"]),
         "all": _summarize(all_d),
+        "generated_sequences": generated_sequences,
     }
     print(
         f"[{mode}] alloc={alloc_mb:.0f}MB | "
@@ -204,6 +209,18 @@ def main() -> None:
             out["modes"][m] = json.loads(Path(sub).read_text(encoding="utf-8"))
         else:
             out["modes"][m] = {"error": f"exit {proc.returncode}"}
+
+    ref_seqs = (out["modes"].get("vanilla_ar") or {}).get("generated_sequences")
+    if ref_seqs:
+        for m in modes:
+            r = out["modes"].get(m, {})
+            seqs = r.pop("generated_sequences", None)
+            if seqs and len(seqs) == len(ref_seqs):
+                exact = sum(1 for a, b in zip(ref_seqs, seqs) if a == b)
+                tok_match = sum(sum(1 for x, y in zip(a, b) if x == y) for a, b in zip(ref_seqs, seqs))
+                tok_tot = sum(len(a) for a in ref_seqs)
+                r["seq_exact_match_rate"] = round(exact / max(1, len(ref_seqs)), 4)
+                r["token_match_rate"] = round(tok_match / max(1, tok_tot), 4)
 
     print("\n=== APPLES-TO-APPLES B=1 SHOWDOWN SUMMARY ===", flush=True)
     for m in modes:
