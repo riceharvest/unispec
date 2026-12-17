@@ -67,8 +67,73 @@ class RuntimeConfig:
     knapsack_min_marginal_gain: float = 0.15
     moe_spare_ratio: float = 0.55
     use_native_cuda_batch: bool = True
+    enable_roofline_guard: bool = True
+    roofline_margin: float = 1.03
     dtype: torch.dtype = torch.bfloat16
     device: str = "cuda"
+
+
+class LiveStepCostRoofline:
+    """Enforces a `>= 1.00x` Vanilla AR floor via live `t_spec / t_ar` vs. rolling `tau` auto-shadowing."""
+
+    def __init__(self, *, margin: float = 1.03, min_samples: int = 8, probe_interval: int = 32) -> None:
+        self.margin = float(margin)
+        self.min_samples = int(min_samples)
+        self.probe_interval = max(1, int(probe_interval))
+        self.t_ar_ms: float = 0.0
+        self.t_spec_ms: float = 0.0
+        self.ar_samples: int = 0
+        self.spec_samples: int = 0
+        self.rolling_tau: float = 1.5
+        self.auto_shadow: bool = False
+        self._shadow_steps: int = 0
+
+    def record_step(
+        self,
+        step_ms: float,
+        *,
+        is_spec: bool,
+        committed_tokens: int = 1,
+        batch_size: int = 1,
+    ) -> None:
+        if step_ms <= 0.0:
+            return
+        ema = 0.15
+        if is_spec:
+            self.t_spec_ms = step_ms if self.spec_samples == 0 else (1.0 - ema) * self.t_spec_ms + ema * step_ms
+            self.spec_samples += 1
+            tau_obs = float(max(1, committed_tokens)) / float(max(1, batch_size))
+            self.rolling_tau = tau_obs if self.spec_samples == 1 else (1.0 - ema) * self.rolling_tau + ema * tau_obs
+        else:
+            self.t_ar_ms = step_ms if self.ar_samples == 0 else (1.0 - ema) * self.t_ar_ms + ema * step_ms
+            self.ar_samples += 1
+
+        if self.ar_samples >= self.min_samples and self.spec_samples >= self.min_samples:
+            ratio = self.t_spec_ms / max(1e-3, self.t_ar_ms)
+            self.auto_shadow = self.rolling_tau < (self.margin * ratio)
+
+    def should_shadow(self) -> bool:
+        if not self.auto_shadow:
+            return False
+        self._shadow_steps += 1
+        if (self._shadow_steps % self.probe_interval) == 0:
+            return False
+        return True
+
+    @property
+    def step_ratio(self) -> float:
+        if self.ar_samples == 0 or self.spec_samples == 0:
+            return 1.0
+        return self.t_spec_ms / max(1e-3, self.t_ar_ms)
+
+    def reset(self) -> None:
+        self.t_ar_ms = 0.0
+        self.t_spec_ms = 0.0
+        self.ar_samples = 0
+        self.spec_samples = 0
+        self.rolling_tau = 1.5
+        self.auto_shadow = False
+        self._shadow_steps = 0
 
 
 class _GpuTier1SuffixRing:
@@ -264,6 +329,10 @@ class UniSpecRuntime:
         self._hud_committed_tokens: int = 0
         self._hud_requests_finished: int = 0
         self._slot_tenants: dict[int, str] = {}
+        self.roofline = LiveStepCostRoofline(
+            margin=self.cfg.roofline_margin,
+            probe_interval=self.cfg.probe_interval,
+        )
 
     def mount(
         self,
@@ -992,8 +1061,8 @@ class UniSpecRuntime:
             dist.broadcast(out, src=self.tp_src_rank, group=self.tp_group)
             return out
 
-        # Gate 8: Zero-restart operational kill-switch (SPMD-safe: still broadcasts -1s to TP ranks!)
-        if self.is_bypass_active():
+        # Gate 8 + LiveStepCostRoofline auto-shadow guard (SPMD-safe: still broadcasts -1s to TP ranks!)
+        if self.is_bypass_active() or (self.cfg.enable_roofline_guard and self.roofline.should_shadow()):
             out = torch.full((B, K), -1, dtype=torch.int32, device=self.device)
             if self.tp_group is not None and dist.is_initialized():
                 dist.broadcast(out, src=self.tp_src_rank, group=self.tp_group)

@@ -60,6 +60,10 @@ class ReplayConfig:
     gear2_every_n_steps: int = 4
     gear2_ctx_len: int = 16
     gear2_batch_size: int = 8
+    # Repetition-overfit protection: 4096-entry burst-hash ring + unique-burst Gear-2 unlock
+    enable_burst_dedup: bool = True
+    burst_dedup_cap: int = 4096
+    gear2_min_unique_bursts: int = 512
 
 
 class AsyncAdapterTrainer:
@@ -112,6 +116,12 @@ class AsyncAdapterTrainer:
             if core.ctx_bridge is not None
             else None
         )
+        # Pre-allocated 4096-entry burst-hash ring for zero-sync GPU replay deduplication
+        self._dedup_cap: int = max(64, int(self.cfg.burst_dedup_cap))
+        self._dedup_mask: int = self._dedup_cap - 1
+        self._dedup_table = torch.full((self._dedup_cap,), -1, device=self.device, dtype=torch.int64)
+        self._unique_bursts_gpu = torch.zeros(1, device=self.device, dtype=torch.int64)
+        self._unique_bursts_cpu: int = 0
 
         # Pure-GPU ring counters (no Python int sync needed on hot path)
         self._fifo_ptr = torch.zeros(1, device=self.device, dtype=torch.long)
@@ -221,20 +231,51 @@ class AsyncAdapterTrainer:
             return
         K_in = min(int(z_steps.shape[1]), self.K)
         dev = self.device
-        offs = torch.arange(B, device=dev, dtype=torch.long)
 
-        # Write to FIFO ring [0 .. fifo_cap - 1]
-        fifo_idx = (self._fifo_ptr + offs) % self.cfg.fifo_cap
-        self._fifo_ptr.add_(B)
-        self.buf_z[fifo_idx, :K_in] = z_steps[:, :K_in].to(device=dev, dtype=self.dtype)
-        self.buf_toks[fifo_idx, :] = -1
-        self.buf_toks[fifo_idx, :K_in] = target_toks[:, :K_in].to(device=dev, dtype=torch.int32)
+        # 4096-entry burst-hash dedup filter (ctx_4gram, target_4gram): 100% zero-sync GPU
+        if self.cfg.enable_burst_dedup:
+            h = torch.full((B,), 0x243F6A8885A308D, device=dev, dtype=torch.int64)
+            mul = 6364136223846793005
+            if ctx_toks is not None and ctx_toks.numel() > 0:
+                c4 = ctx_toks[:, -min(4, int(ctx_toks.shape[1])) :].to(device=dev, dtype=torch.int64)
+                for j in range(c4.shape[1]):
+                    h = (h * mul) ^ (c4[:, j] + 0x9E3779B97F4A7C1)
+            t4 = target_toks[:, : min(4, K_in)].to(device=dev, dtype=torch.int64)
+            for j in range(t4.shape[1]):
+                h = (h * mul) ^ (t4[:, j] + 0x517CC1B727220A9)
+            h = torch.where(h == -1, torch.zeros_like(h), h)
+            h_slot = h & self._dedup_mask
+            is_new = self._dedup_table[h_slot] != h
+            self._dedup_table[h_slot] = h
+            n_new = is_new.to(torch.int64).sum()
+            self._unique_bursts_gpu.add_(n_new)
+            new_offs = (is_new.to(torch.long).cumsum(0) - 1).clamp_min(0)
+            fifo_idx = (self._fifo_ptr + new_offs) % self.cfg.fifo_cap
+            self._fifo_ptr.add_(n_new.to(torch.long))
+        else:
+            offs = torch.arange(B, device=dev, dtype=torch.long)
+            is_new = torch.ones((B,), device=dev, dtype=torch.bool)
+            self._unique_bursts_gpu.add_(B)
+            fifo_idx = (self._fifo_ptr + offs) % self.cfg.fifo_cap
+            self._fifo_ptr.add_(B)
+
+        # Masked write into FIFO ring so duplicate bursts never overwrite unique replay slots
+        m2 = is_new.view(B, 1)
+        m3 = is_new.view(B, 1, 1)
+        self.buf_z[fifo_idx, :K_in] = torch.where(
+            m3, z_steps[:, :K_in].to(device=dev, dtype=self.dtype), self.buf_z[fifo_idx, :K_in]
+        )
+        new_toks = torch.full((B, self.K), -1, device=dev, dtype=torch.int32)
+        new_toks[:, :K_in] = target_toks[:, :K_in].to(device=dev, dtype=torch.int32)
+        self.buf_toks[fifo_idx] = torch.where(m2, new_toks, self.buf_toks[fifo_idx])
 
         if self.buf_h is not None and h_raw is not None:
-            self.buf_h[fifo_idx] = h_raw.to(device=dev, dtype=torch.float32)
-            self.buf_has_h[fifo_idx] = True
+            self.buf_h[fifo_idx] = torch.where(
+                m2, h_raw.to(device=dev, dtype=torch.float32), self.buf_h[fifo_idx]
+            )
+            self.buf_has_h[fifo_idx] = torch.where(is_new, torch.ones_like(is_new), self.buf_has_h[fifo_idx])
         else:
-            self.buf_has_h[fifo_idx] = False
+            self.buf_has_h[fifo_idx] = torch.where(is_new, torch.zeros_like(is_new), self.buf_has_h[fifo_idx])
 
         if topk_ids is not None and topk_lp is not None:
             ks = min(int(topk_ids.shape[-1]), self.k_soft)
@@ -287,7 +328,9 @@ class AsyncAdapterTrainer:
     def _run_shadow_steps(self, n_steps: int) -> float:
         """Run `n_steps` of `B=32` mini-batch multi-step `top16` Soft-KL (or hard-CE) on shadow adapters."""
         assert self.core.trie is not None
-        fifo_valid = min(self._total_ingested_cpu, self.cfg.fifo_cap)
+        # Background-thread read of unique burst count (off hot path!) for Gear-2 repetition guard
+        self._unique_bursts_cpu = int(self._unique_bursts_gpu.item())
+        fifo_valid = min(self._unique_bursts_cpu if self.cfg.enable_burst_dedup else self._total_ingested_cpu, self.cfg.fifo_cap)
         res_valid = min(self._total_ingested_cpu // 4, self.cfg.reservoir_cap)
         if fifo_valid < self.cfg.min_samples_to_train:
             return 0.0
@@ -402,10 +445,11 @@ class AsyncAdapterTrainer:
                 self.opt.step()
                 self._train_steps_done += 1
 
-                # Gear-2: periodic 8-layer SwiGLU w2-LoRA micro-step on background stream
+                # Gear-2: periodic 8-layer SwiGLU w2-LoRA micro-step (gated on >=512 UNIQUE bursts!)
                 if (
                     self.cfg.enable_gear2_w2_lora
                     and self._any_ctx_cpu
+                    and self._unique_bursts_cpu >= self.cfg.gear2_min_unique_bursts
                     and self._train_steps_done >= self.cfg.gear2_start_step
                     and (self._train_steps_done % max(1, self.cfg.gear2_every_n_steps) == 0)
                 ):

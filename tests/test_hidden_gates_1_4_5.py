@@ -36,6 +36,8 @@ def test_gate1_zero_post_mount_opt_growth() -> None:
         enable_gear2_w2_lora=True,
         gear2_start_step=2,
         gear2_every_n_steps=2,
+        gear2_min_unique_bursts=1,
+        enable_burst_dedup=False,
         min_samples_to_train=8,
         train_every_ingests=4,
         train_steps_per_job=4,
