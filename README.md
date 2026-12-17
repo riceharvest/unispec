@@ -4,6 +4,7 @@
 
 **One `48 MB` universal speculative draft head. Zero target weights. Zero teacher model. Self-learns live.**
 
+[![Project Page](https://img.shields.io/badge/Project%20Page-Live%20Demo-38bdf8?style=flat-square)](https://riceharvest.github.io/unispec/)
 [![Weights](https://img.shields.io/badge/HuggingFace-unispec--v1-ffd21e?style=flat-square)](https://huggingface.co/darioooooo0o/unispec-v1)
 [![Universal Prior](https://img.shields.io/badge/Universal%20Prior-48%20MB-3fb950?style=flat-square)](#architecture)
 [![Target Weights](https://img.shields.io/badge/Target%20Weights-Zero-58a6ff?style=flat-square)](#architecture)
@@ -16,6 +17,12 @@
 ---
 
 UniSpec replaces per-model, multi-gigabyte, teacher-distilled draft heads (`Native MTP`, `DFlash2`, `DSpark`, `EAGLE`) with a single L2-resident **`unispec-v1` (`48 MB` weights, `~530 MB` runtime VRAM incl. CUDA buffers & online adapters vs. `~2.2 GB` for Native MTP)** universal prior that mounts blind onto any model architecture and adapts online at **`0.00 ms` extra draft latency**.
+
+> **Interactive Project Page:** [riceharvest.github.io/unispec](https://riceharvest.github.io/unispec/) · **60-Second Single-GPU Demo:** [`examples/quickstart_60s.py`](examples/quickstart_60s.py)
+
+<p align="center">
+  <img src="docs/assets/unispec_live_hud_demo.gif" alt="UniSpec Live Self-Learning HUD vs Vanilla AR" width="96%" />
+</p>
 
 <p align="center">
   <img src="docs/assets/unispec_knockouts.png" alt="Where 48 MB UniSpec Decisively Beats Static Drafters" width="96%" />

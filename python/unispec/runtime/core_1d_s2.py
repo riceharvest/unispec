@@ -918,12 +918,17 @@ class Core1DS2(nn.Module):
                 lora_alpha=self.cfg.bridge_lora_alpha,
                 ema_warmup=self.cfg.ema_warmup,
             ).to(device=device, dtype=self.w_res.dtype)
-            self.ctx_bridge = OpaqueContextBridge(
-                d_u=self.cfg.d_u,
-                ctx_dim=self.cfg.bridge_bottleneck,
-                n_heads=4,
-                window=32,
-            ).to(device=device, dtype=self.w_res.dtype)
+            import os
+            ctx_w = int(os.environ.get("UNISPEC_CTX_WINDOW", "32"))
+            if ctx_w > 1:
+                self.ctx_bridge = OpaqueContextBridge(
+                    d_u=self.cfg.d_u,
+                    ctx_dim=self.cfg.bridge_bottleneck,
+                    n_heads=4,
+                    window=ctx_w,
+                ).to(device=device, dtype=self.w_res.dtype)
+            else:
+                self.ctx_bridge = None
         else:
             self.bridge = None
             self.ctx_bridge = None

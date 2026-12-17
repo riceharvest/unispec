@@ -1,0 +1,734 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>UniSpec — One 48 MB Universal Self-Learning Speculative Drafter for Any LLM</title>
+  <meta name="description" content="One 48 MB universal speculative draft head. Zero target weights. Zero per-model training. Self-learns live across vLLM, SGLang, llama.cpp, CUDA, Vulkan, and Metal." />
+  <meta property="og:title" content="UniSpec — One 48 MB Universal Drafter for Any LLM" />
+  <meta property="og:description" content="Zero target weights. Zero per-model training. Self-learns live to beat 2.2 GB Native MTP and DFlash2 across B=1..64." />
+  <meta property="og:type" content="website" />
+  <style>
+    :root {
+      --bg: #07090e;
+      --bg-card: #0e131d;
+      --bg-elev: #141b28;
+      --border: #1e293b;
+      --border-hi: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --dim: #64748b;
+      --accent: #38bdf8;
+      --accent-2: #22c55e;
+      --accent-3: #a78bfa;
+      --warn: #f59e0b;
+      --danger: #f43f5e;
+      --mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      background: radial-gradient(1200px 600px at 50% -120px, rgba(56, 189, 248, 0.12), transparent 65%),
+                  radial-gradient(900px 500px at 85% 15%, rgba(34, 197, 94, 0.08), transparent 60%),
+                  var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+
+    /* Top Nav */
+    header {
+      position: sticky; top: 0; z-index: 50;
+      background: rgba(7, 9, 14, 0.82);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav {
+      display: flex; align-items: center; justify-content: space-between;
+      height: 60px; gap: 16px;
+    }
+    .brand {
+      display: flex; align-items: center; gap: 10px;
+      font-weight: 800; font-size: 1.05rem; letter-spacing: -0.02em; color: var(--text);
+    }
+    .brand-dot {
+      width: 10px; height: 10px; border-radius: 50%;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.8);
+    }
+    .nav-links { display: flex; gap: 20px; align-items: center; font-size: 0.9rem; }
+    .nav-links a { color: var(--muted); font-weight: 500; }
+    .nav-links a:hover { color: var(--text); text-decoration: none; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 9px 16px; border-radius: 8px; font-weight: 600; font-size: 0.9rem;
+      border: 1px solid var(--border-hi); background: var(--bg-elev); color: var(--text);
+      cursor: pointer; transition: all 0.16s ease;
+    }
+    .btn:hover { border-color: var(--accent); transform: translateY(-1px); text-decoration: none; }
+    .btn-primary {
+      background: linear-gradient(135deg, #0ea5e9, #22c55e);
+      border-color: transparent; color: #041016; font-weight: 700;
+    }
+    .btn-primary:hover { filter: brightness(1.08); border-color: transparent; }
+
+    /* Hero */
+    .hero { padding: 68px 0 42px; text-align: center; }
+    .pill-row { display: inline-flex; gap: 8px; flex-wrap: wrap; justify-content: center; margin-bottom: 20px; }
+    .pill {
+      font-family: var(--mono); font-size: 0.76rem; font-weight: 600;
+      padding: 4px 11px; border-radius: 999px;
+      border: 1px solid rgba(56, 189, 248, 0.32);
+      background: rgba(56, 189, 248, 0.08); color: #7dd3fc;
+    }
+    .pill.green { border-color: rgba(34, 197, 94, 0.35); background: rgba(34, 197, 94, 0.1); color: #86efac; }
+    h1 {
+      font-size: clamp(2.2rem, 5vw, 3.6rem);
+      font-weight: 850; letter-spacing: -0.035em; line-height: 1.08;
+      margin-bottom: 18px;
+    }
+    .grad {
+      background: linear-gradient(95deg, #38bdf8 0%, #4ade80 55%, #a78bfa 100%);
+      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+    }
+    .subtitle {
+      max-width: 760px; margin: 0 auto 28px;
+      font-size: 1.12rem; color: var(--muted);
+    }
+    .hero-cta { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; margin-bottom: 34px; }
+
+    /* Stat strip */
+    .stats {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px;
+      margin: 0 auto 48px; max-width: 960px;
+    }
+    .stat {
+      background: var(--bg-card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 16px 14px; text-align: left;
+    }
+    .stat .val { font-family: var(--mono); font-size: 1.55rem; font-weight: 800; color: var(--text); }
+    .stat .val.green { color: #4ade80; }
+    .stat .val.cyan { color: #38bdf8; }
+    .stat .lbl { font-size: 0.8rem; color: var(--muted); margin-top: 3px; }
+
+    /* Sections */
+    section { padding: 54px 0; border-top: 1px solid var(--border); }
+    h2 {
+      font-size: 1.75rem; font-weight: 800; letter-spacing: -0.025em; margin-bottom: 10px;
+    }
+    .lead { color: var(--muted); margin-bottom: 26px; max-width: 780px; }
+
+    /* Interactive Architecture Card */
+    .card {
+      background: var(--bg-card); border: 1px solid var(--border);
+      border-radius: 16px; padding: 24px;
+    }
+    .model-pills { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 18px; }
+    .m-pill {
+      font-family: var(--mono); font-size: 0.78rem; padding: 6px 12px;
+      border-radius: 8px; border: 1px solid var(--border-hi);
+      background: var(--bg-elev); color: var(--muted); cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .m-pill.active, .m-pill:hover {
+      border-color: var(--accent); color: var(--text); background: rgba(56, 189, 248, 0.12);
+    }
+    .arch-grid { display: grid; grid-template-columns: 1.35fr 0.65fr; gap: 20px; align-items: stretch; }
+    .svg-box {
+      background: #090d16; border: 1px solid var(--border); border-radius: 12px;
+      padding: 16px; overflow: hidden; position: relative;
+    }
+    .hud-sim {
+      background: #06090f; border: 1px solid var(--border); border-radius: 12px;
+      padding: 16px; font-family: var(--mono); font-size: 0.8rem;
+      display: flex; flex-direction: column; justify-content: space-between;
+    }
+    .hud-title { color: #38bdf8; font-weight: 700; display: flex; justify-content: space-between; margin-bottom: 10px; }
+    .hud-metric { display: flex; justify-content: space-between; padding: 5px 0; border-bottom: 1px dashed #1e293b; }
+    .hud-spark {
+      margin-top: 12px; background: #0c1220; border: 1px solid #1e293b;
+      border-radius: 8px; padding: 10px;
+    }
+    .spark-bars {
+      display: flex; align-items: flex-end; gap: 3px; height: 54px; margin-top: 6px;
+    }
+    .spark-bar {
+      flex: 1; background: linear-gradient(180deg, #4ade80, #0ea5e9);
+      border-radius: 2px 2px 0 0; transition: height 0.25s ease;
+    }
+
+    /* Animated flow dashes */
+    @keyframes dashFlow { to { stroke-dashoffset: -28; } }
+    .flow-fast { stroke-dasharray: 6 6; animation: dashFlow 0.7s linear infinite; }
+    .flow-async { stroke-dasharray: 4 6; animation: dashFlow 1.4s linear infinite; }
+
+    /* Live GIF container */
+    .demo-frame {
+      background: #05080f; border: 1px solid var(--border-hi); border-radius: 14px;
+      overflow: hidden; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+    }
+    .demo-bar {
+      display: flex; align-items: center; gap: 8px; padding: 10px 14px;
+      background: #0d1320; border-bottom: 1px solid var(--border);
+      font-family: var(--mono); font-size: 0.78rem; color: var(--muted);
+    }
+    .dot { width: 10px; height: 10px; border-radius: 50%; }
+    .demo-frame img { width: 100%; display: block; }
+
+    /* Benchmark Explorer */
+    .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 18px; }
+    .tab {
+      padding: 8px 14px; border-radius: 8px; border: 1px solid var(--border-hi);
+      background: var(--bg-elev); color: var(--muted); font-size: 0.86rem; font-weight: 600;
+      cursor: pointer;
+    }
+    .tab.active { background: rgba(56, 189, 248, 0.14); border-color: var(--accent); color: var(--text); }
+    .bar-row { margin-bottom: 14px; }
+    .bar-head { display: flex; justify-content: space-between; font-size: 0.88rem; margin-bottom: 5px; }
+    .bar-track { height: 26px; background: #0a0f1a; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
+    .bar-fill {
+      height: 100%; border-radius: 6px; display: flex; align-items: center; padding-left: 10px;
+      font-family: var(--mono); font-size: 0.78rem; font-weight: 700; color: #041016;
+      transition: width 0.45s cubic-bezier(.22, 1, .36, 1);
+    }
+    .fill-us { background: linear-gradient(90deg, #38bdf8, #4ade80); }
+    .fill-mtp { background: #64748b; color: #f8fafc; }
+    .fill-df { background: #a78bfa; color: #090d16; }
+    .fill-ar { background: #334155; color: #e2e8f0; }
+
+    /* Tables */
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { padding: 11px 12px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    tr.hi td { background: rgba(34, 197, 94, 0.06); }
+    .tag {
+      display: inline-block; font-family: var(--mono); font-size: 0.74rem;
+      padding: 2px 8px; border-radius: 6px; font-weight: 600;
+    }
+    .tag-ok { background: rgba(34, 197, 94, 0.15); color: #86efac; }
+    .tag-no { background: rgba(244, 63, 94, 0.14); color: #fda4af; }
+    .tag-warn { background: rgba(245, 158, 11, 0.14); color: #fcd34d; }
+
+    /* Code blocks */
+    .code-box {
+      position: relative; background: #06090f; border: 1px solid var(--border-hi);
+      border-radius: 12px; padding: 16px 18px; font-family: var(--mono);
+      font-size: 0.82rem; color: #e2e8f0; overflow-x: auto; line-height: 1.55;
+    }
+    .copy-btn {
+      position: absolute; top: 10px; right: 10px;
+      background: var(--bg-elev); border: 1px solid var(--border-hi); color: var(--muted);
+      font-family: var(--mono); font-size: 0.74rem; padding: 4px 10px; border-radius: 6px;
+      cursor: pointer;
+    }
+    .copy-btn:hover { color: var(--text); border-color: var(--accent); }
+
+    /* Grid cards */
+    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+    .mini-card {
+      background: var(--bg-card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 18px;
+    }
+    .mini-card h3 { font-size: 1rem; margin-bottom: 6px; }
+    .mini-card p { font-size: 0.88rem; color: var(--muted); margin-bottom: 10px; }
+
+    footer {
+      border-top: 1px solid var(--border); padding: 34px 0 48px;
+      color: var(--dim); font-size: 0.86rem; text-align: center;
+    }
+    @media (max-width: 860px) {
+      .stats { grid-template-columns: repeat(2, 1fr); }
+      .arch-grid, .grid-3 { grid-template-columns: 1fr; }
+      .nav-links { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap nav">
+      <div class="brand"><span class="brand-dot"></span> UniSpec</div>
+      <nav class="nav-links">
+        <a href="#architecture">How It Works</a>
+        <a href="#live-demo">Live HUD</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#comparison">vs. Per-Model Drafters</a>
+        <a href="#quickstart">60s Quickstart</a>
+        <a href="#agent-handoff">Agent Handoff</a>
+      </nav>
+      <div style="display:flex;gap:8px;">
+        <a class="btn" href="https://huggingface.co/darioooooo0o/unispec-v1" target="_blank">HF Weights</a>
+        <a class="btn btn-primary" href="https://github.com/riceharvest/unispec" target="_blank">GitHub ★</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <!-- HERO -->
+    <div class="hero">
+      <div class="pill-row">
+        <span class="pill">One 48 MB File</span>
+        <span class="pill green">Zero Target Weights</span>
+        <span class="pill">Zero Per-Model Training</span>
+        <span class="pill green">Self-Learns Live</span>
+      </div>
+      <h1>One <span class="grad">48 MB Universal Drafter</span><br/>for Any LLM.</h1>
+      <p class="subtitle">
+        Stop waiting for per-model 92M–2.2 GB draft heads or offline teacher distillation.
+        <strong>UniSpec</strong> mounts blind onto any architecture, tokenizer, quantization, or LoRA on Day 0 — and self-learns live from verification feedback at <strong>0.00 ms extra draft latency</strong>.
+      </p>
+      <div class="hero-cta">
+        <a class="btn btn-primary" href="#quickstart">Run in 60 Seconds</a>
+        <a class="btn" href="https://github.com/riceharvest/unispec" target="_blank">View Source (Apache 2.0)</a>
+        <a class="btn" href="https://huggingface.co/darioooooo0o/unispec-v1" target="_blank">Download 48 MB Prior</a>
+        <a class="btn" href="#agent-handoff">Agent Handoff</a>
+      </div>
+
+      <div class="stats">
+        <div class="stat">
+          <div class="val cyan">271.1 tok/s</div>
+          <div class="lbl">Qwen4-35B-A3B B=1 (vs 230.7 MTP · 136.8 AR)</div>
+        </div>
+        <div class="stat">
+          <div class="val green">48 MB</div>
+          <div class="lbl">Universal weights (~530 MB VRAM vs 2.2 GB MTP)</div>
+        </div>
+        <div class="stat">
+          <div class="val">B = 1 → 64</div>
+          <div class="lbl">Never dips &lt;1.0× (MTP 0.62× · DFlash2 0.69×)</div>
+        </div>
+        <div class="stat">
+          <div class="val green">5 Families</div>
+          <div class="lbl">Dense · MoE · GDN · VLM · Liquid/SSM · 0 offline prep</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- INTERACTIVE ARCHITECTURE -->
+    <section id="architecture">
+      <h2>How UniSpec Works — Zero Target Weights, Live Self-Learning</h2>
+      <p class="lead">
+        Click any target model below. The <strong>exact same 48 MB <code>unispec-v1</code> prior</strong> mounts blind with zero access to <code>embed_tokens</code> or <code>lm_head</code>, drafts <code>K</code> tokens in <code>&lt;0.45 ms</code>, and adapts live via async Gear-2 updates with <code>2 µs</code> atomic swaps.
+      </p>
+
+      <div class="card">
+        <div class="model-pills" id="model-pills">
+          <button class="m-pill active" data-model="qwen4">Qwen4-35B-A3B (NVFP4 MoE/GDN)</button>
+          <button class="m-pill" data-model="qwen3">Qwen3-8B (BF16 Dense)</button>
+          <button class="m-pill" data-model="gemma4">Gemma-4-26B-A4B (262k VLM MoE)</button>
+          <button class="m-pill" data-model="mistral">Mistral-Nemo-12B (Held-out Tekken)</button>
+          <button class="m-pill" data-model="lfm3">LFM3-1.7B (Liquid/SSM · RTX 3060)</button>
+        </div>
+
+        <div class="arch-grid">
+          <div class="svg-box">
+            <svg viewBox="0 0 680 285" width="100%" xmlns="http://www.w3.org/2000/svg" style="display:block;">
+              <defs>
+                <linearGradient id="gUs" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stop-color="#0ea5e9" stop-opacity="0.25"/>
+                  <stop offset="100%" stop-color="#22c55e" stop-opacity="0.25"/>
+                </linearGradient>
+                <marker id="arrC" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M0,1 L9,5 L0,9 z" fill="#38bdf8"/>
+                </marker>
+                <marker id="arrG" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M0,1 L9,5 L0,9 z" fill="#4ade80"/>
+                </marker>
+                <marker id="arrP" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M0,1 L9,5 L0,9 z" fill="#a78bfa"/>
+                </marker>
+              </defs>
+
+              <!-- Target LLM -->
+              <rect x="20" y="22" width="235" height="96" rx="12" fill="#111827" stroke="#334155" stroke-width="1.5"/>
+              <text x="36" y="47" fill="#94a3b8" font-family="monospace" font-size="11" font-weight="700">FROZEN TARGET LLM (BLACK BOX)</text>
+              <text id="svg-target-name" x="36" y="72" fill="#f8fafc" font-family="sans-serif" font-size="15" font-weight="800">Qwen4-35B-A3B-NVFP4</text>
+              <text id="svg-target-meta" x="36" y="94" fill="#64748b" font-family="monospace" font-size="11">248k vocab · MoE/GDN · Zero weights read</text>
+
+              <!-- UniSpec Universal Drafter -->
+              <rect x="405" y="22" width="255" height="96" rx="12" fill="url(#gUs)" stroke="#38bdf8" stroke-width="1.8"/>
+              <text x="421" y="47" fill="#7dd3fc" font-family="monospace" font-size="11" font-weight="700">UNISPEC-V1 (48 MB L2-RESIDENT)</text>
+              <text x="421" y="72" fill="#f8fafc" font-family="sans-serif" font-size="15" font-weight="800">Byte-Trie + Core1DS2 + W_h=32</text>
+              <text x="421" y="94" fill="#86efac" font-family="monospace" font-size="11">&lt;0.45 ms/step · 0 draft KV cache</text>
+
+              <!-- Async Gear-2 Trainer -->
+              <rect x="210" y="176" width="265" height="86" rx="12" fill="#131126" stroke="#a78bfa" stroke-width="1.5"/>
+              <text x="226" y="200" fill="#c4b5fd" font-family="monospace" font-size="11" font-weight="700">ASYNC GEAR-2 LEARNER (IDLE STREAM)</text>
+              <text x="226" y="223" fill="#f8fafc" font-family="sans-serif" font-size="14" font-weight="700">Online LoRA + Opaque Context Bridge</text>
+              <text x="226" y="244" fill="#a78bfa" font-family="monospace" font-size="11">Folds into weights · 0.00 ms extra latency</text>
+
+              <!-- Arrows -->
+              <!-- Draft proposals: UniSpec -> Target -->
+              <path d="M405,52 L263,52" stroke="#38bdf8" stroke-width="2.2" fill="none" class="flow-fast" marker-end="url(#arrC)"/>
+              <text x="276" y="43" fill="#7dd3fc" font-family="monospace" font-size="11">K draft tokens</text>
+
+              <!-- Accepted tokens + h: Target -> UniSpec -->
+              <path d="M255,88 L397,88" stroke="#4ade80" stroke-width="2.2" fill="none" class="flow-fast" marker-end="url(#arrG)"/>
+              <text x="268" y="106" fill="#86efac" font-family="monospace" font-size="11">verified tokens + h_t</text>
+
+              <!-- Feedback to Async Trainer -->
+              <path d="M138,118 L138,218 L202,218" stroke="#a78bfa" stroke-width="1.8" fill="none" class="flow-async" marker-end="url(#arrP)"/>
+              <text x="30" y="168" fill="#c4b5fd" font-family="monospace" font-size="10.5">rejection</text>
+              <text x="30" y="182" fill="#c4b5fd" font-family="monospace" font-size="10.5">feedback</text>
+
+              <!-- Atomic 2us Swap -->
+              <path d="M475,218 L538,218 L538,126" stroke="#4ade80" stroke-width="1.8" fill="none" class="flow-async" marker-end="url(#arrG)"/>
+              <text x="546" y="172" fill="#86efac" font-family="monospace" font-size="10.5">2 µs atomic</text>
+              <text x="546" y="186" fill="#86efac" font-family="monospace" font-size="10.5">weight swap</text>
+            </svg>
+          </div>
+
+          <div class="hud-sim">
+            <div>
+              <div class="hud-title">
+                <span>unispec serve HUD</span>
+                <span style="color:#4ade80;">● LIVE</span>
+              </div>
+              <div class="hud-metric"><span style="color:var(--muted);">Target</span><strong id="hud-model">Qwen4-35B-A3B</strong></div>
+              <div class="hud-metric"><span style="color:var(--muted);">Offline Training</span><strong style="color:#4ade80;">0 min (Day-0)</strong></div>
+              <div class="hud-metric"><span style="color:var(--muted);">Live Warmup</span><strong id="hud-warmup">88.5 s</strong></div>
+              <div class="hud-metric"><span style="color:var(--muted);">B=1 Speedup</span><strong id="hud-b1" style="color:#38bdf8;">1.98× (271.1 tok/s)</strong></div>
+              <div class="hud-metric"><span style="color:var(--muted);">B=32 Speedup</span><strong id="hud-b32" style="color:#4ade80;">1.10×</strong></div>
+            </div>
+            <div class="hud-spark">
+              <div style="display:flex;justify-content:space-between;font-size:0.74rem;color:var(--muted);">
+                <span>Live τ climb (cold → warm)</span>
+                <span id="hud-tau" style="color:#4ade80;font-weight:700;">1.45 → 3.24 τ</span>
+              </div>
+              <div class="spark-bars" id="spark-bars"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- LIVE SELF-LEARNING DEMO -->
+    <section id="live-demo">
+      <h2>Watch It Self-Learn Live</h2>
+      <p class="lead">
+        Run <code>unispec serve &lt;model&gt;</code> and watch the built-in terminal HUD track acceptance length <code>τ</code> and throughput climbing in real time from 100% cold start — no offline distillation, no second model download.
+      </p>
+      <div class="demo-frame">
+        <div class="demo-bar">
+          <span class="dot" style="background:#ef4444;"></span>
+          <span class="dot" style="background:#f59e0b;"></span>
+          <span class="dot" style="background:#22c55e;"></span>
+          <span style="margin-left:8px;">unispec serve RadixArk/Qwen4-35B-A3B-NVFP4 --engine vllm --k 5</span>
+        </div>
+        <img src="assets/unispec_live_hud_demo.gif" alt="UniSpec live self-learning HUD vs Vanilla AR side-by-side" />
+      </div>
+    </section>
+
+    <!-- INTERACTIVE BENCHMARKS -->
+    <section id="benchmarks">
+      <h2>Verified Benchmarks</h2>
+      <p class="lead">
+        Every number below links directly to its raw JSON artifact in <a href="https://github.com/riceharvest/unispec/tree/main/benchmarks/artifacts" target="_blank"><code>benchmarks/artifacts/</code></a>.
+      </p>
+
+      <div class="card">
+        <div class="tabs" id="bench-tabs">
+          <button class="tab active" data-tab="b1">Qwen4-35B B=1 Showdown</button>
+          <button class="tab" data-tab="batch">High-Batch Scaling (B=1..64)</button>
+          <button class="tab" data-tab="matrix">Universal 5-Family Matrix</button>
+        </div>
+
+        <div id="bench-panel"></div>
+      </div>
+    </section>
+
+    <!-- NO COMING SOON COMPARISON -->
+    <section id="comparison">
+      <h2>No "Coming Soon" Model Zoo</h2>
+      <p class="lead">
+        Per-model drafters (SoloSpec, Native MTP, DFlash2, EAGLE) require training and shipping a separate 92M–2.2 GB head for every new checkpoint. UniSpec ships <strong>one 48 MB file</strong> that mounts blind onto any model today.
+      </p>
+
+      <div class="card table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Method</th>
+              <th>Drafter Weights</th>
+              <th>Per-Model Training</th>
+              <th>Day-0 Any Model / LoRA</th>
+              <th>High-Batch (B=16..64)</th>
+              <th>Engines &amp; Hardware</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="hi">
+              <td><strong>UniSpec (v1.1)</strong></td>
+              <td><span class="tag tag-ok">One 48 MB file</span></td>
+              <td><span class="tag tag-ok">None (self-learns live)</span></td>
+              <td><span class="tag tag-ok">Yes — 0 target weights</span></td>
+              <td><span class="tag tag-ok">1.10–1.31× @ B=32 · ≥1.0× @ B=64</span></td>
+              <td>vLLM · SGLang · llama.cpp · HF · CUDA/Vulkan/Metal</td>
+            </tr>
+            <tr>
+              <td>SoloSpec (NVlabs)</td>
+              <td><span class="tag tag-warn">92M–818M LoRA / model</span></td>
+              <td><span class="tag tag-no">Offline LoRA per model</span></td>
+              <td><span class="tag tag-no">No (7/10 models "Coming soon")</span></td>
+              <td><span class="tag tag-warn">B=1 only (base LLM drafts)</span></td>
+              <td>SGLang / vLLM (NVIDIA GPUs)</td>
+            </tr>
+            <tr>
+              <td>Native MTP</td>
+              <td><span class="tag tag-no">~2.2 GB / model</span></td>
+              <td><span class="tag tag-no">Pretrained w/ base LLM</span></td>
+              <td><span class="tag tag-no">Only models shipped w/ MTP</span></td>
+              <td><span class="tag tag-no">0.62× @ B=64</span></td>
+              <td>vLLM / SGLang</td>
+            </tr>
+            <tr>
+              <td>DFlash2</td>
+              <td><span class="tag tag-no">~600 MB–1.8 GB / model</span></td>
+              <td><span class="tag tag-no">Teacher distillation</span></td>
+              <td><span class="tag tag-no">No</span></td>
+              <td><span class="tag tag-no">0.69× @ B=64 (custom fork)</span></td>
+              <td>Custom SGLang fork</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 60-SECOND QUICKSTART -->
+    <section id="quickstart">
+      <h2>Reproduce on Your GPU in 60 Seconds</h2>
+      <p class="lead">
+        Prebuilt CUDA 12/13 ABI-agnostic wheel (<code>sm_80/86/89/90/100/120</code>, zero <code>nvcc</code> or <code>rustc</code> required) auto-downloads and SHA-256 verifies the 48 MB <code>unispec-v1</code> prior on first launch.
+      </p>
+
+      <div class="card">
+        <div class="tabs" id="qs-tabs">
+          <button class="tab active" data-qs="vllm">vLLM V1 + Live HUD</button>
+          <button class="tab" data-qs="sglang">SGLang (Micro-Tree)</button>
+          <button class="tab" data-qs="llamacpp">llama.cpp (CUDA / Vulkan / Metal)</button>
+          <button class="tab" data-qs="hf">HuggingFace (3 lines)</button>
+        </div>
+        <div class="code-box">
+          <button class="copy-btn" id="qs-copy">Copy</button>
+          <pre id="qs-code"></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- PRODUCTION HARDENING & AGENT HANDOFF -->
+    <section id="agent-handoff">
+      <h2>Production Hardening &amp; Agent Handoff</h2>
+      <p class="lead">
+        Verified end-to-end against live <code>vllm serve</code> SSE traffic (<a href="https://github.com/riceharvest/unispec/blob/main/benchmarks/artifacts/v1_1_http_serving_gates.json" target="_blank"><code>all_gates_passed: true</code></a>: 16/16 XGrammar <code>json_schema</code>, <code>--reasoning-parser</code>, tool calls, <code>n=4</code>, <code>logprobs=5</code>, 0 non-tie greedy divergences, 0 stop leaks, 12k+ ctx + aborts).
+      </p>
+      <div class="grid-3">
+        <div class="mini-card">
+          <h3>Agent Tuning Playbook</h3>
+          <p>Point your coding agent at <code>AGENTS.md</code> for per-workload tuning (K selection, Gear-2 warmup, TP/DP, and bypass kill-switch).</p>
+          <a href="https://github.com/riceharvest/unispec/blob/main/AGENTS.md" target="_blank">Read AGENTS.md →</a>
+        </div>
+        <div class="mini-card">
+          <h3>Multi-Engine Serving Guide</h3>
+          <p>Copy-paste production configs for vLLM V1, SGLang, llama.cpp, HuggingFace, Strata, and Docker.</p>
+          <a href="https://github.com/riceharvest/unispec/blob/main/docs/SERVING.md" target="_blank">Read SERVING.md →</a>
+        </div>
+        <div class="mini-card">
+          <h3>License &amp; Enterprise PoC</h3>
+          <p>Apache 2.0 code. Weights are <strong>free</strong> for local AI, hobbyists, academics &amp; teams &lt;$1M; 30-day Enterprise PoC included.</p>
+          <a href="https://github.com/riceharvest/unispec/blob/main/LICENSE-WEIGHTS" target="_blank">Read LICENSE-WEIGHTS →</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      UniSpec · Built by <a href="https://x.com/imdariotoo" target="_blank">@imdariotoo</a> · Enterprise &amp; Commercial Licensing: <a href="mailto:dev@darioa.nl">dev@darioa.nl</a><br/>
+      Multi-architecture GPU compute powered by <a href="https://www.cloudrift.ai/" target="_blank">CloudRift</a>.
+    </div>
+  </footer>
+
+  <script>
+    const MODELS = {
+      qwen4: {
+        name: "Qwen4-35B-A3B-NVFP4",
+        meta: "248k vocab · MoE/GDN · Zero weights read",
+        warmup: "88.5 s",
+        b1: "1.98× (271.1 tok/s)",
+        b32: "1.10× (1.00× @ B=64)",
+        tau: "1.45 → 3.24 τ",
+        bars: [22, 26, 33, 41, 50, 58, 66, 74, 81, 88, 94, 100]
+      },
+      qwen3: {
+        name: "Qwen/Qwen3-8B",
+        meta: "152k BPE · BF16 Dense · Zero weights read",
+        warmup: "8.9 s",
+        b1: "2.39×",
+        b32: "1.31× (3,629 tok/s)",
+        tau: "1.52 → 2.95 τ",
+        bars: [25, 34, 45, 56, 65, 73, 79, 84, 88, 91, 93, 95]
+      },
+      gemma4: {
+        name: "Gemma-4-26B-A4B-it",
+        meta: "262k Unigram SP · MoE VLM · Zero weights read",
+        warmup: "10.0 s",
+        b1: "1.42×",
+        b32: "1.08× (p99 21.7 vs 32.1ms)",
+        tau: "1.38 → 2.41 τ",
+        bars: [20, 28, 36, 44, 52, 60, 66, 71, 75, 78, 80, 82]
+      },
+      mistral: {
+        name: "Mistral-Nemo-12B",
+        meta: "131k Held-Out Tekken · Dense · Zero weights read",
+        warmup: "10.4 s",
+        b1: "2.16×",
+        b32: "1.04× (p99 23.5 vs 135ms)",
+        tau: "1.41 → 2.74 τ",
+        bars: [21, 30, 40, 51, 61, 69, 76, 81, 85, 88, 90, 92]
+      },
+      lfm3: {
+        name: "LiquidAI/LFM3-1.7B",
+        meta: "65k vocab · Liquid/Conv/SSM · RTX 3060 / 6000",
+        warmup: "21.6 s",
+        b1: "1.34× (450 tok/s)",
+        b32: "Auto-stepdown guard",
+        tau: "1.32 → 2.58 τ",
+        bars: [18, 25, 34, 43, 52, 61, 68, 74, 79, 83, 86, 88]
+      }
+    };
+
+    function renderModel(key) {
+      const m = MODELS[key];
+      document.getElementById("svg-target-name").textContent = m.name;
+      document.getElementById("svg-target-meta").textContent = m.meta;
+      document.getElementById("hud-model").textContent = m.name;
+      document.getElementById("hud-warmup").textContent = m.warmup;
+      document.getElementById("hud-b1").textContent = m.b1;
+      document.getElementById("hud-b32").textContent = m.b32;
+      document.getElementById("hud-tau").textContent = m.tau;
+      const box = document.getElementById("spark-bars");
+      box.innerHTML = m.bars.map(h => `<div class="spark-bar" style="height:${h}%"></div>`).join("");
+    }
+
+    document.querySelectorAll("#model-pills .m-pill").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#model-pills .m-pill").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        renderModel(btn.dataset.model);
+      });
+    });
+    renderModel("qwen4");
+
+    // Benchmark tabs
+    const BENCH_HTML = {
+      b1: `
+        <p style="color:var(--muted);font-size:0.88rem;margin-bottom:16px;">
+          <strong>RadixArk/Qwen4-35B-A3B-NVFP4</strong> · Batch Size 1 · RTX 5090 · vLLM V1 (<code>qwen4_b1_showdown.json</code>)
+        </p>
+        <div class="bar-row">
+          <div class="bar-head"><span><strong>UniSpec (K=5)</strong> · 48 MB weights (+533 MB VRAM) · τ = 3.241</span><strong>271.1 tok/s (1.98×)</strong></div>
+          <div class="bar-track"><div class="bar-fill fill-us" style="width:100%">271.1 tok/s</div></div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-head"><span>Native MTP (K=3) · +2,200 MB VRAM · τ = 2.735</span><strong>230.7 tok/s (1.69×)</strong></div>
+          <div class="bar-track"><div class="bar-fill fill-mtp" style="width:85%">230.7 tok/s</div></div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-head"><span>Vanilla AR · +0 MB VRAM · τ = 0.985</span><strong>136.8 tok/s (1.00×)</strong></div>
+          <div class="bar-track"><div class="bar-fill fill-ar" style="width:50%">136.8 tok/s</div></div>
+        </div>
+      `,
+      batch: `
+        <p style="color:var(--muted);font-size:0.88rem;margin-bottom:16px;">
+          <strong>Qwen4-35B-A3B-NVFP4 High-Batch Speedup vs. Vanilla AR</strong> · RTX PRO 6000 (<code>qwen4_batch_gear2_sweep.json</code> · <code>qwen4_35b_sglang_dflash2.json</code>)
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Batch Size</th><th>UniSpec (48 MB · vLLM V1)</th><th>Native MTP (2.2 GB · vLLM V1)</th><th>Official DFlash2 (Custom SGLang)</th></tr></thead>
+            <tbody>
+              <tr class="hi"><td><strong>B = 1</strong></td><td><strong style="color:#4ade80;">1.71×</strong> (cold) / <strong style="color:#38bdf8;">1.98×</strong> (K=5)</td><td>1.69×</td><td>1.74×</td></tr>
+              <tr class="hi"><td><strong>B = 8</strong></td><td><strong style="color:#4ade80;">1.27×</strong></td><td>1.18×</td><td>1.15×</td></tr>
+              <tr class="hi"><td><strong>B = 16</strong></td><td><strong style="color:#4ade80;">1.13×</strong></td><td>1.02×</td><td>0.94×</td></tr>
+              <tr class="hi"><td><strong>B = 32</strong></td><td><strong style="color:#4ade80;">1.10×</strong></td><td>0.88×</td><td>0.81×</td></tr>
+              <tr class="hi"><td><strong>B = 64</strong></td><td><strong style="color:#4ade80;">1.00×</strong> (p99 27.0 vs 44.7 ms)</td><td><span class="tag tag-no">0.62×</span></td><td><span class="tag tag-no">0.69×</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+      `,
+      matrix: `
+        <p style="color:var(--muted);font-size:0.88rem;margin-bottom:16px;">
+          <strong>100% Cold Start Live Online Self-Learning Across 5 Model Families</strong> — One 48 MB Checkpoint (<code>multimodel_online_gear2_sweep.json</code>)
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Model (Tokenizer)</th><th>Live Warmup</th><th>B = 1</th><th>B = 8</th><th>B = 16</th><th>B = 32</th></tr></thead>
+            <tbody>
+              <tr><td><strong>Qwen/Qwen3-8B</strong> (152k BPE)</td><td>8.9 s</td><td><strong>2.39×</strong></td><td>1.72×</td><td>1.44×</td><td>1.31×</td></tr>
+              <tr><td><strong>Mistral-Nemo-12B</strong> (131k Tekken)</td><td>10.4 s</td><td><strong>2.16×</strong></td><td>1.21×</td><td>1.14×</td><td>1.04×</td></tr>
+              <tr><td><strong>Gemma-4-26B-A4B-it</strong> (262k VLM)</td><td>10.0 s</td><td><strong>1.42×</strong></td><td>1.21×</td><td>1.11×</td><td>1.08×</td></tr>
+              <tr><td><strong>Qwen4-35B-A3B-NVFP4</strong> (248k MoE/GDN)</td><td>88.5 s</td><td><strong>1.71×</strong></td><td>1.27×</td><td>1.13×</td><td>1.10×</td></tr>
+              <tr><td><strong>LiquidAI/LFM3-1.7B</strong> (65k SSM)</td><td>21.6 s</td><td><strong>1.34×</strong> (450 tok/s)</td><td>1.06×</td><td>1.05×</td><td>Auto-stepdown</td></tr>
+            </tbody>
+          </table>
+        </div>
+      `
+    };
+    const benchPanel = document.getElementById("bench-panel");
+    document.querySelectorAll("#bench-tabs .tab").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#bench-tabs .tab").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        benchPanel.innerHTML = BENCH_HTML[btn.dataset.tab];
+      });
+    });
+    benchPanel.innerHTML = BENCH_HTML.b1;
+
+    // Quickstart tabs
+    const QS_CODE = {
+      vllm: `# 1. Zero-compiler install (prebuilt CUDA 12/13 sm_80..120 wheel, Python 3.11+)
+pip install https://github.com/riceharvest/unispec/releases/download/v1.0.0/unispec-1.0.0-cp311-abi3-manylinux_2_34_x86_64.whl
+
+# 2. Launch ANY model with the live τ & tok/s sparkline HUD (auto-downloads 48 MB prior)
+unispec serve Qwen/Qwen3-8B --engine vllm --k 3
+
+# 3. In a second terminal, watch τ climb live from 1.4 → 2.6+:
+unispec bench http://127.0.0.1:8000 --model Qwen/Qwen3-8B --num-prompts 16`,
+      sglang: `# Launch SGLang with UniSpec 1-fork Micro-Tree ([4-chain + 2-fork])
+unispec serve RadixArk/Qwen4-35B-A3B-NVFP4 --engine sglang --k 5`,
+      llamacpp: `# Works on consumer GPUs (CUDA, Vulkan 1.1 on AMD/Intel, Apple Silicon Metal)
+unispec serve ./model.gguf --engine llamacpp --k 4`,
+      hf: `from transformers import AutoModelForCausalLM, AutoTokenizer
+from unispec.engines import HFUniSpecShim
+
+tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-1.7B")
+model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-1.7B", device_map="cuda", dtype="bfloat16")
+shim = HFUniSpecShim()
+shim.attach(model, tok)  # auto-fetches 48 MB prior, zero target weights read
+ids = tok("Explain speculative decoding in 2 sentences:", return_tensors="pt").input_ids.cuda()
+out = shim.generate_speculative(model, ids, max_new_tokens=96, K=4)`
+    };
+    const qsEl = document.getElementById("qs-code");
+    let activeQs = "vllm";
+    function renderQs(k) { activeQs = k; qsEl.textContent = QS_CODE[k]; }
+    document.querySelectorAll("#qs-tabs .tab").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#qs-tabs .tab").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        renderQs(btn.dataset.qs);
+      });
+    });
+    renderQs("vllm");
+    document.getElementById("qs-copy").addEventListener("click", () => {
+      navigator.clipboard.writeText(QS_CODE[activeQs]);
+      const b = document.getElementById("qs-copy");
+      b.textContent = "Copied!";
+      setTimeout(() => b.textContent = "Copy", 1400);
+    });
+  </script>
+</body>
+</html>
