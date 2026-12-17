@@ -259,6 +259,7 @@ class UniSpecRuntime:
         self._bypass_override: bool | None = None
         self._hud_stop_event: threading.Event | None = None
         self._hud_thread: threading.Thread | None = None
+        self._hud_paused: bool = False
         self._hud_last_k: int = 5
         self._hud_committed_tokens: int = 0
         self._hud_requests_finished: int = 0
@@ -1299,6 +1300,8 @@ class UniSpecRuntime:
             prev_obs = 0
             prev_toks = 0
             while not stop_ev.wait(0.5):
+                if self._hud_paused:
+                    continue
                 try:
                     m = self.get_metrics()
                     now = time.monotonic()

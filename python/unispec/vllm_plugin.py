@@ -2569,11 +2569,13 @@ def _make_base_speculator_subclass() -> type:
                             rt_c = shim_ref.runtime
                             prev_tr = rt_c.cfg.enable_online_training
                             rt_c.cfg.enable_online_training = False
+                            rt_c._hud_paused = True
                             if rt_c.trainer is not None:
                                 rt_c.trainer.wait_idle()
                             try:
                                 return orig_cap(*c_args, **c_kwargs)
                             finally:
+                                rt_c._hud_paused = False
                                 if not (rt_c._auto_adapter_path is not None and rt_c._auto_adapter_path.exists()):
                                     shim_ref.reset_after_warmup()
                                 else:
