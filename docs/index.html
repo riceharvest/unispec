@@ -470,6 +470,8 @@
         (<a href="https://github.com/riceharvest/unispec/blob/main/benchmarks/artifacts/v1_1_http_serving_gates.json" target="_blank" class="mono">all_gates_passed: true</a>:
         16/16 XGrammar <span class="mono">json_schema</span>, reasoning parser, tool calls, <span class="mono">n=4</span>, <span class="mono">logprobs=5</span>,
         0 non-tie greedy divergences, 0 stop leaks, 12k+ context + aborts).
+        Includes v1.1 <strong>4,096-entry burst-hash replay dedup</strong> (blocks repetitive template overfit, gates Gear-2 on ≥512 unique bursts),
+        <strong>LiveStepCostRoofline</strong> auto-shadow (≥1.00× AR floor), and <strong>W_h=32 OpaqueContextBridge</strong>.
       </p>
       <div class="row g-3">
         <div class="col-md-4">
