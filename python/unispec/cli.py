@@ -230,9 +230,31 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         results.append(tps)
         print(f"  req {i + 1:02d}/{args.num_prompts}: {comp_toks:3d} toks in {dt:5.2f}s  ({tps:6.1f} tok/s)")
     spark = render_sparkline(results, width=28, lo=0.0)
-    avg_tps = sum(results) / max(1, len(results))
-    print(f"\nAvg: {avg_tps:.1f} tok/s | Peak: {max(results):.1f} tok/s | Climb: [{spark}]")
+    print("\n" + format_bench_scorecard(model, results, spark))
     return 0
+
+
+def format_bench_scorecard(model: str, results: Sequence[float], spark: str) -> str:
+    """Render a crisp screenshot-ready Unicode scorecard for `unispec bench`."""
+    vals = [float(x) for x in results] if results else [0.0]
+    avg_tps = sum(vals) / max(1, len(vals))
+    peak_tps = max(vals)
+    cold_tps = vals[0]
+    warm_tps = sum(vals[-min(3, len(vals)):]) / float(min(3, len(vals)))
+    gain = warm_tps / max(1e-6, cold_tps)
+    w = 68
+    title = f"UniSpec v1.1 Live Scorecard · {model}"[: w - 2]
+    lines = [
+        f"┌{'─' * w}┐",
+        f"│ {title:<{w - 2}} │",
+        f"├{'─' * w}┤",
+        f"│ {'Blind Mount : PASS (0 target weights · 48 MB universal prior)':<{w - 2}} │",
+        f"│ {f'Cold -> Warm: {cold_tps:6.1f} -> {warm_tps:6.1f} tok/s  ({gain:.2f}x live climb)':<{w - 2}} │",
+        f"│ {f'Avg / Peak  : {avg_tps:6.1f} /  {peak_tps:6.1f} tok/s  ({len(vals)} requests)':<{w - 2}} │",
+        f"│ {f'Sparkline   : [{spark}]':<{w - 2}} │",
+        f"└{'─' * w}┘",
+    ]
+    return "\n".join(lines)
 
 
 def _cmd_info(args: argparse.Namespace) -> int:

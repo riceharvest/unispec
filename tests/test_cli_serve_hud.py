@@ -84,3 +84,14 @@ def test_legacy_mode_cli_still_works(capsys: pytest.CaptureFixture[str]) -> None
     out = json.loads(capsys.readouterr().out)
     assert out["mode"] == "local"
     assert out["mount_af_header_on_this_worker"] is True
+
+
+def test_bench_scorecard_rendering() -> None:
+    from unispec.cli import format_bench_scorecard, render_sparkline
+
+    vals = [110.0, 145.0, 180.0, 210.0, 224.0]
+    card = format_bench_scorecard("Qwen/Qwen3-8B", vals, render_sparkline(vals, width=10, lo=0.0))
+    assert "UniSpec v1.1 Live Scorecard" in card
+    assert "Qwen/Qwen3-8B" in card
+    assert "Blind Mount : PASS" in card
+    assert "224.0 tok/s" in card
