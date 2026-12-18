@@ -87,6 +87,7 @@ struct SlotState {
     last_draft_z_eff: Vec<f32>, // [K_HORIZONS * d_u]
     last_drafts: [i32; K_HORIZONS],
     last_draft_k: usize,
+    pending_neural_toks: Vec<i32>,
 }
 
 impl SlotState {
@@ -106,6 +107,7 @@ impl SlotState {
             last_draft_z_eff: vec![0.0f32; K_HORIZONS * dims.d_u],
             last_drafts: [-1i32; K_HORIZONS],
             last_draft_k: 0,
+            pending_neural_toks: Vec::with_capacity(64),
         }
     }
 
@@ -124,6 +126,16 @@ impl SlotState {
         self.last_draft_z_eff.fill(0.0);
         self.last_drafts = [-1i32; K_HORIZONS];
         self.last_draft_k = 0;
+        self.pending_neural_toks.clear();
+    }
+
+    fn queue_pending_neural(&mut self, toks: &[i32]) {
+        const MAX_PENDING: usize = 32;
+        self.pending_neural_toks.extend_from_slice(toks);
+        if self.pending_neural_toks.len() > MAX_PENDING {
+            let excess = self.pending_neural_toks.len() - MAX_PENDING;
+            self.pending_neural_toks.drain(0..excess);
+        }
     }
 
     fn append_bytes_from_tokens(&mut self, trie: &VocabByteTrie, toks: &[i32]) {
@@ -161,18 +173,23 @@ impl SlotState {
         if n < 4 || k_max == 0 {
             return 0;
         }
-        for mlen in (2..=4usize).rev() {
+        for mlen in (2..=8usize).rev() {
             if n <= mlen {
                 continue;
             }
             let pat = &self.hist[n - mlen..n];
             let search_end = n - mlen;
+            let mlen_cap = match mlen {
+                4.. => k_max,
+                3 => k_max.min(9),
+                _ => k_max.min(2),
+            };
             for pos in (0..search_end).rev() {
                 if pos + mlen >= n {
                     continue;
                 }
                 if &self.hist[pos..pos + mlen] == pat {
-                    let avail = (n - (pos + mlen)).min(k_max);
+                    let avail = (n - (pos + mlen)).min(mlen_cap);
                     if avail > 0 {
                         for j in 0..avail {
                             out[j] = self.hist[pos + mlen + j];
@@ -754,13 +771,14 @@ impl NativeUniSpecRuntime {
                 self.slots[sid].json_mask.ingest_prompt_bytes(&self.workspace_raw_bytes);
             }
         }
-        let s2_start = prompt_ids.len().saturating_sub(128);
+        let s2_start = prompt_ids.len().saturating_sub(32);
+        self.slots[sid].pending_neural_toks.clear();
+        self.slots[sid].queue_pending_neural(&prompt_ids[s2_start..]);
         #[cfg(feature = "cuda")]
         if let Some(ref mut c) = self.cuda {
             if sid < MAX_CUDA_SLOTS {
                 c.select_slot(sid);
                 c.reset_slot(sid);
-                c.observe_tokens(&prompt_ids[s2_start..], false);
                 return;
             }
         }
@@ -769,7 +787,6 @@ impl NativeUniSpecRuntime {
             if sid < MAX_L0_SLOTS {
                 l.select_slot(sid);
                 l.reset_slot(sid);
-                l.observe_tokens(&prompt_ids[s2_start..], false);
                 return;
             }
         }
@@ -778,7 +795,6 @@ impl NativeUniSpecRuntime {
             if sid < MAX_VULKAN_SLOTS {
                 v.select_slot(sid);
                 v.reset_slot(sid);
-                v.observe_tokens(&prompt_ids[s2_start..], false);
                 return;
             }
         }
@@ -786,7 +802,6 @@ impl NativeUniSpecRuntime {
         if let Some(ref mut m) = self.metal {
             if sid == 0 {
                 m.reset_state();
-                m.observe_tokens(&prompt_ids[s2_start..], false);
                 return;
             }
         }
@@ -795,6 +810,70 @@ impl NativeUniSpecRuntime {
         let mut z_out = [0.0f32; MAX_D_U];
         for &tid in &prompt_ids[s2_start..] {
             if tid >= 0 {
+                self.lookup_embed(tid, &mut x[..d_u]);
+                self.core.backbone_step(
+                    &x[..d_u],
+                    &mut self.slots[sid].committed_state,
+                    &mut z_out[..d_u],
+                );
+                self.slots[sid].committed_z.copy_from_slice(&z_out[..d_u]);
+            }
+        }
+    }
+
+    /// Flush any deferred neural tokens into the active backend right before a neural observe/propose.
+    fn flush_pending_neural(&mut self, sid: usize) {
+        if self.slots[sid].pending_neural_toks.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.slots[sid].pending_neural_toks);
+        #[allow(unused_mut)]
+        let mut used_gpu = false;
+        #[cfg(feature = "cuda")]
+        if let Some(ref mut c) = self.cuda {
+            if sid < MAX_CUDA_SLOTS {
+                c.select_slot(sid);
+                c.observe_tokens(&pending, false);
+                used_gpu = true;
+            }
+        }
+        #[cfg(feature = "levelzero")]
+        if !used_gpu {
+            if let Some(ref mut l) = self.l0 {
+                if sid < MAX_L0_SLOTS {
+                    l.select_slot(sid);
+                    l.observe_tokens(&pending, false);
+                    used_gpu = true;
+                }
+            }
+        }
+        #[cfg(feature = "vulkan")]
+        if !used_gpu {
+            if let Some(ref mut v) = self.vulkan {
+                if sid < MAX_VULKAN_SLOTS {
+                    v.select_slot(sid);
+                    v.observe_tokens(&pending, false);
+                    used_gpu = true;
+                }
+            }
+        }
+        #[cfg(feature = "metal")]
+        if !used_gpu {
+            if let Some(ref mut m) = self.metal {
+                if sid == 0 {
+                    m.observe_tokens(&pending, false);
+                    used_gpu = true;
+                }
+            }
+        }
+        if !used_gpu {
+            let d_u = self.core.dims.d_u;
+            let mut x = [0.0f32; MAX_D_U];
+            let mut z_out = [0.0f32; MAX_D_U];
+            for &tid in &pending {
+                if tid < 0 || (tid as usize) >= self.trie.vocab_size {
+                    continue;
+                }
                 self.lookup_embed(tid, &mut x[..d_u]);
                 self.core.backbone_step(
                     &x[..d_u],
@@ -885,93 +964,107 @@ impl NativeUniSpecRuntime {
         let mut z_steps: Vec<Vec<f32>> = Vec::with_capacity(token_ids.len().min(K_HORIZONS));
         let mut valid_toks: Vec<i32> = Vec::with_capacity(token_ids.len().min(K_HORIZONS));
 
-        #[allow(unused_mut)]
-        let mut used_cuda = false;
-        #[cfg(feature = "cuda")]
-        if let Some(ref mut c) = self.cuda {
-            if sid < MAX_CUDA_SLOTS {
-                c.select_slot(sid);
-                let zs = c.observe_tokens(token_ids, true);
-                for (idx, &tid) in token_ids.iter().enumerate() {
-                    if tid >= 0 && valid_toks.len() < K_HORIZONS && idx < zs.len() {
-                        z_steps.push(zs[idx].clone());
-                        valid_toks.push(tid);
-                    }
-                }
-                used_cuda = true;
-            }
-        }
-        #[cfg(feature = "levelzero")]
-        if !used_cuda {
-            if let Some(ref mut l) = self.l0 {
-                if sid < MAX_L0_SLOTS {
-                    l.select_slot(sid);
-                    let zs = l.observe_tokens(token_ids, true);
-                    for (idx, &tid) in token_ids.iter().enumerate() {
-                        if tid >= 0 && valid_toks.len() < K_HORIZONS && idx < zs.len() {
-                            z_steps.push(zs[idx].clone());
-                            valid_toks.push(tid);
-                        }
-                    }
-                    used_cuda = true;
-                }
-            }
-        }
-        #[cfg(feature = "vulkan")]
-        if !used_cuda {
-            if let Some(ref mut v) = self.vulkan {
-                if sid < MAX_VULKAN_SLOTS {
-                    v.select_slot(sid);
-                    let zs = v.observe_tokens(token_ids, true);
-                    for (idx, &tid) in token_ids.iter().enumerate() {
-                        if tid >= 0 && valid_toks.len() < K_HORIZONS && idx < zs.len() {
-                            z_steps.push(zs[idx].clone());
-                            valid_toks.push(tid);
-                        }
-                    }
-                    used_cuda = true;
-                }
-            }
-        }
-        #[cfg(feature = "metal")]
-        if !used_cuda {
-            if let Some(ref mut m) = self.metal {
-                if sid == 0 {
-                    let zs = m.observe_tokens(token_ids, true);
-                    for (idx, &tid) in token_ids.iter().enumerate() {
-                        if tid >= 0 && valid_toks.len() < K_HORIZONS && idx < zs.len() {
-                            z_steps.push(zs[idx].clone());
-                            valid_toks.push(tid);
-                        }
-                    }
-                    used_cuda = true;
-                }
-            }
-        }
-
-        if !used_cuda {
-            let mut x = [0.0f32; MAX_D_U];
-            let mut z_out = [0.0f32; MAX_D_U];
-            for &tid in token_ids {
-                // Guard against phantom padded vocab IDs >= vocab_size (e.g. Qwen/DeepSeek padded lm_head)
-                if tid < 0 || (tid as usize) >= self.trie.vocab_size {
-                    continue;
-                }
-                if z_steps.len() < K_HORIZONS {
-                    z_steps.push(self.slots[sid].committed_z.clone());
-                    valid_toks.push(tid);
-                }
-                self.lookup_embed(tid, &mut x[..d_u]);
-                self.core.backbone_step(
-                    &x[..d_u],
-                    &mut self.slots[sid].committed_state,
-                    &mut z_out[..d_u],
-                );
-                self.slots[sid].committed_z.copy_from_slice(&z_out[..d_u]);
-            }
-        }
+        // Update Tier-1 history & byte tail FIRST so we can lazily defer neural GPU observe
+        // whenever Tier-1 already has an unambiguous full-K match for the upcoming propose() (<5 us!).
         self.slots[sid].append_hist(token_ids);
         self.slots[sid].append_bytes_from_tokens(&self.trie, token_ids);
+
+        let mut probe_t1 = [-1i32; K_HORIZONS];
+        let defer_neural = self.enable_tier1
+            && (self.slots[sid].propose_tier1(K_HORIZONS, &mut probe_t1) >= K_HORIZONS
+                || (!self.workspace_tokens.is_empty()
+                    && Self::propose_workspace_tier1(&self.slots[sid].hist, &self.workspace_tokens, K_HORIZONS, &mut probe_t1) >= K_HORIZONS));
+
+        if defer_neural {
+            self.slots[sid].queue_pending_neural(token_ids);
+        } else {
+            self.flush_pending_neural(sid);
+            #[allow(unused_mut)]
+            let mut used_cuda = false;
+            #[cfg(feature = "cuda")]
+            if let Some(ref mut c) = self.cuda {
+                if sid < MAX_CUDA_SLOTS {
+                    c.select_slot(sid);
+                    let zs = c.observe_tokens(token_ids, true);
+                    for (idx, &tid) in token_ids.iter().enumerate() {
+                        if tid >= 0 && valid_toks.len() < K_HORIZONS && idx < zs.len() {
+                            z_steps.push(zs[idx].clone());
+                            valid_toks.push(tid);
+                        }
+                    }
+                    used_cuda = true;
+                }
+            }
+            #[cfg(feature = "levelzero")]
+            if !used_cuda {
+                if let Some(ref mut l) = self.l0 {
+                    if sid < MAX_L0_SLOTS {
+                        l.select_slot(sid);
+                        let zs = l.observe_tokens(token_ids, true);
+                        for (idx, &tid) in token_ids.iter().enumerate() {
+                            if tid >= 0 && valid_toks.len() < K_HORIZONS && idx < zs.len() {
+                                z_steps.push(zs[idx].clone());
+                                valid_toks.push(tid);
+                            }
+                        }
+                        used_cuda = true;
+                    }
+                }
+            }
+            #[cfg(feature = "vulkan")]
+            if !used_cuda {
+                if let Some(ref mut v) = self.vulkan {
+                    if sid < MAX_VULKAN_SLOTS {
+                        v.select_slot(sid);
+                        let zs = v.observe_tokens(token_ids, true);
+                        for (idx, &tid) in token_ids.iter().enumerate() {
+                            if tid >= 0 && valid_toks.len() < K_HORIZONS && idx < zs.len() {
+                                z_steps.push(zs[idx].clone());
+                                valid_toks.push(tid);
+                            }
+                        }
+                        used_cuda = true;
+                    }
+                }
+            }
+            #[cfg(feature = "metal")]
+            if !used_cuda {
+                if let Some(ref mut m) = self.metal {
+                    if sid == 0 {
+                        let zs = m.observe_tokens(token_ids, true);
+                        for (idx, &tid) in token_ids.iter().enumerate() {
+                            if tid >= 0 && valid_toks.len() < K_HORIZONS && idx < zs.len() {
+                                z_steps.push(zs[idx].clone());
+                                valid_toks.push(tid);
+                            }
+                        }
+                        used_cuda = true;
+                    }
+                }
+            }
+
+            if !used_cuda {
+                let mut x = [0.0f32; MAX_D_U];
+                let mut z_out = [0.0f32; MAX_D_U];
+                for &tid in token_ids {
+                    // Guard against phantom padded vocab IDs >= vocab_size (e.g. Qwen/DeepSeek padded lm_head)
+                    if tid < 0 || (tid as usize) >= self.trie.vocab_size {
+                        continue;
+                    }
+                    if z_steps.len() < K_HORIZONS {
+                        z_steps.push(self.slots[sid].committed_z.clone());
+                        valid_toks.push(tid);
+                    }
+                    self.lookup_embed(tid, &mut x[..d_u]);
+                    self.core.backbone_step(
+                        &x[..d_u],
+                        &mut self.slots[sid].committed_state,
+                        &mut z_out[..d_u],
+                    );
+                    self.slots[sid].committed_z.copy_from_slice(&z_out[..d_u]);
+                }
+            }
+        }
 
         if let Some(hf) = frontier_hidden {
             if self.hidden_dim > 0 && hf.len() >= self.hidden_dim {
@@ -1136,33 +1229,34 @@ impl NativeUniSpecRuntime {
 
     /// Propose up to `k_max` draft token IDs into `out_drafts`. Never mutates `committed_state`!
     pub fn propose(&mut self, slot_id: i32, k_max: usize, out_drafts: &mut [i32]) -> usize {
-        let k = k_max.min(out_drafts.len()).min(K_HORIZONS);
+        let k_t1 = k_max.min(out_drafts.len()).min(15);
+        let k = k_t1.min(K_HORIZONS);
         if slot_id < 0 || (slot_id as usize) >= self.slots.len() || k == 0 {
             return 0;
         }
         let sid = slot_id as usize;
         let d_u = self.core.dims.d_u;
 
-        // 1. Tier-1 suffix match + competing candidate check for Soft Tier-1 Semantic Pointer
-        let mut t1_buf = [-1i32; K_HORIZONS];
+        // 1. Tier-1 suffix match + competing candidate check for Soft Tier-1 Semantic Pointer.
+        // Tier-1 exact matches cost <5 us (0 GPU launch) and are NOT bounded by neural K_HORIZONS=5,
+        // so when k_max > 5 (e.g. K=7..15 on coding/RAG/workspace tasks) we return up to k_t1 tokens!
+        let mut t1_full = [-1i32; 15];
         let mut t1_cands = [-1i32; 4];
-        let n_cands = if self.enable_tier1 && self.enable_soft_tier1 {
-            self.slots[sid].propose_tier1_candidates(&mut t1_cands)
-        } else {
-            0
-        };
         let mut t1_len = if self.enable_tier1 {
-            self.slots[sid].propose_tier1(k, &mut t1_buf)
+            self.slots[sid].propose_tier1(k_t1, &mut t1_full)
         } else {
             0
         };
         if self.enable_tier1 && t1_len == 0 && !self.workspace_tokens.is_empty() {
-            t1_len = Self::propose_workspace_tier1(&self.slots[sid].hist, &self.workspace_tokens, k, &mut t1_buf);
+            t1_len = Self::propose_workspace_tier1(&self.slots[sid].hist, &self.workspace_tokens, k_t1, &mut t1_full);
         }
-        // Fast early-exit when Tier-1 has an unambiguous full-K match (n_cands <= 1)
-        if t1_len >= k && n_cands <= 1 {
-            out_drafts[..k].copy_from_slice(&t1_buf[..k]);
-            let mut k_eff = k;
+        // Fast early-exit when Tier-1 has a full-horizon match (>= k tokens, up to k_t1).
+        // Longest-suffix most-recent match is already prioritized by propose_tier1(); only use
+        // Soft Tier-1 neural disambiguation on short (< k) ambiguous matches.
+        if t1_len >= k {
+            let take = t1_len.min(k_t1);
+            out_drafts[..take].copy_from_slice(&t1_full[..take]);
+            let mut k_eff = take;
             if self.enable_episodic_cache {
                 for j in 0..k_eff {
                     if let Some(ctx3) = Self::trailing_3gram(&self.slots[sid].hist, &out_drafts[..j]) {
@@ -1174,10 +1268,21 @@ impl NativeUniSpecRuntime {
                     }
                 }
             }
-            self.slots[sid].last_drafts[..k_eff].copy_from_slice(&out_drafts[..k_eff]);
-            self.slots[sid].last_draft_k = k_eff;
+            let rec_k = k_eff.min(K_HORIZONS);
+            self.slots[sid].last_drafts[..rec_k].copy_from_slice(&out_drafts[..rec_k]);
+            self.slots[sid].last_draft_k = rec_k;
             return k_eff;
         }
+        #[allow(unused_variables)]
+        let n_cands = if self.enable_tier1 && self.enable_soft_tier1 {
+            self.slots[sid].propose_tier1_candidates(&mut t1_cands)
+        } else {
+            0
+        };
+        let mut t1_buf = [-1i32; K_HORIZONS];
+        let t1_copy = t1_len.min(K_HORIZONS);
+        t1_buf[..t1_copy].copy_from_slice(&t1_full[..t1_copy]);
+        let t1_len = t1_copy;
 
         // 1b. Native JSON / Tool-Call Schema Byte Mask fallback when Tier-1 didn't hit full K (<1 us)
         if self.enable_json_mask {
@@ -1203,10 +1308,12 @@ impl NativeUniSpecRuntime {
         // Shadow-Learn Cold-Start fast bypass: before OpaqueFeatureBridge unlocks (ema < 256) and
         // with no Tier-1 match, return K_eff = 0 immediately (0.00 ms propose, T=1 pure AR speed)
         // while observe() keeps running in shadow mode so AsyncRustTrainer learns at full speed.
-        if is_cold && t1_len == 0 && cur_ema_c < 256 {
+        // Skip cold bypass once the slot has >= 256 history tokens (e.g. after Tier-1 deferred stretches).
+        if is_cold && t1_len == 0 && cur_ema_c < 256 && self.slots[sid].hist.len() < 256 {
             self.slots[sid].last_draft_k = 0;
             return 0;
         }
+        self.flush_pending_neural(sid);
 
         // Dynamic marginal break-even threshold: scales smoothly with live stream speed
         // (e.g. ~0.24-0.26 at 285 tok/s resident VRAM, 0.15 at 30-50 tok/s RAM-offload).
@@ -1556,19 +1663,21 @@ impl NativeUniSpecRuntime {
                     continue;
                 }
                 let sid = slot_id as usize;
-                let mut t1_buf = [-1i32; K_HORIZONS];
+                let k_t1 = k_max.min(15);
+                let mut t1_full = [-1i32; 15];
                 let mut t1_len = if self.enable_tier1 {
-                    self.slots[sid].propose_tier1(k, &mut t1_buf)
+                    self.slots[sid].propose_tier1(k_t1, &mut t1_full)
                 } else {
                     0
                 };
                 if self.enable_tier1 && t1_len == 0 && !self.workspace_tokens.is_empty() {
-                    t1_len = Self::propose_workspace_tier1(&self.slots[sid].hist, &self.workspace_tokens, k, &mut t1_buf);
+                    t1_len = Self::propose_workspace_tier1(&self.slots[sid].hist, &self.workspace_tokens, k_t1, &mut t1_full);
                 }
                 if t1_len >= k {
-                    let dst = &mut out_drafts[b * k_max..b * k_max + k];
-                    dst.copy_from_slice(&t1_buf[..k]);
-                    let mut k_eff = k;
+                    let take = t1_len.min(k_t1);
+                    let dst = &mut out_drafts[b * k_max..b * k_max + take];
+                    dst.copy_from_slice(&t1_full[..take]);
+                    let mut k_eff = take;
                     if self.enable_episodic_cache {
                         for j in 0..k_eff {
                             if let Some(ctx3) = Self::trailing_3gram(&self.slots[sid].hist, &dst[..j]) {
@@ -1580,16 +1689,22 @@ impl NativeUniSpecRuntime {
                             }
                         }
                     }
-                    self.slots[sid].last_drafts[..k_eff].copy_from_slice(&dst[..k_eff]);
-                    self.slots[sid].last_draft_k = k_eff;
+                    let rec_k = k_eff.min(K_HORIZONS);
+                    self.slots[sid].last_drafts[..rec_k].copy_from_slice(&dst[..rec_k]);
+                    self.slots[sid].last_draft_k = rec_k;
                     out_k_eff[b] = k_eff;
                     continue;
                 }
+                let mut t1_buf = [-1i32; K_HORIZONS];
+                let t1_copy = t1_len.min(K_HORIZONS);
+                t1_buf[..t1_copy].copy_from_slice(&t1_full[..t1_copy]);
+                let t1_len = t1_copy;
                 if is_cold && t1_len == 0 && cur_ema_c < 256 {
                     self.slots[sid].last_draft_k = 0;
                     out_k_eff[b] = 0;
                     continue;
                 }
+                self.flush_pending_neural(sid);
                 gpu_b_idx.push(b);
                 gpu_sids.push(slot_id);
                 let h_ptr = if self.slots[sid].has_h && self.hidden_dim > 0 {
