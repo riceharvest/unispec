@@ -1,0 +1,118 @@
+{
+  "device": "Intel(R) Arc(TM) Pro B70 Graphics",
+  "model": "Qwen/Qwen3-4B-Instruct-2507",
+  "max_new_tokens": 256,
+  "ar": {
+    "agg_tok_s": 17.84,
+    "total_tokens": 1523,
+    "wall_s": 85.384
+  },
+  "unispec_k5_baseline": {
+    "K": 5,
+    "tier1_max_ngram": 3,
+    "lazy_neural_flush": false,
+    "agg_tok_s": 11.98,
+    "speedup_vs_ar": 0.671,
+    "total_tokens": 1536,
+    "wall_s": 128.247,
+    "exact_parity": "5/6",
+    "per_task": [
+      {
+        "task": "01_header",
+        "tokens": 256,
+        "wall_s": 16.88,
+        "tok_s": 15.17,
+        "exact_parity": true
+      },
+      {
+        "task": "02_cargo",
+        "tokens": 256,
+        "wall_s": 25.177,
+        "tok_s": 10.17,
+        "exact_parity": false
+      },
+      {
+        "task": "03_pyproject",
+        "tokens": 256,
+        "wall_s": 21.575,
+        "tok_s": 11.87,
+        "exact_parity": true
+      },
+      {
+        "task": "04_slot_state",
+        "tokens": 256,
+        "wall_s": 25.602,
+        "tok_s": 10.0,
+        "exact_parity": true
+      },
+      {
+        "task": "05_l0_header",
+        "tokens": 256,
+        "wall_s": 16.876,
+        "tok_s": 15.17,
+        "exact_parity": true
+      },
+      {
+        "task": "06_readme",
+        "tokens": 256,
+        "wall_s": 22.138,
+        "tok_s": 11.56,
+        "exact_parity": true
+      }
+    ]
+  },
+  "unispec_k15_8gram_lazy": {
+    "K": 15,
+    "tier1_max_ngram": 8,
+    "lazy_neural_flush": true,
+    "agg_tok_s": 95.88,
+    "speedup_vs_ar": 5.375,
+    "total_tokens": 1536,
+    "wall_s": 16.02,
+    "exact_parity": "5/6",
+    "per_task": [
+      {
+        "task": "01_header",
+        "tokens": 256,
+        "wall_s": 1.722,
+        "tok_s": 148.7,
+        "exact_parity": true
+      },
+      {
+        "task": "02_cargo",
+        "tokens": 256,
+        "wall_s": 5.061,
+        "tok_s": 50.58,
+        "exact_parity": false
+      },
+      {
+        "task": "03_pyproject",
+        "tokens": 256,
+        "wall_s": 1.696,
+        "tok_s": 150.99,
+        "exact_parity": true
+      },
+      {
+        "task": "04_slot_state",
+        "tokens": 256,
+        "wall_s": 3.722,
+        "tok_s": 68.79,
+        "exact_parity": true
+      },
+      {
+        "task": "05_l0_header",
+        "tokens": 256,
+        "wall_s": 1.723,
+        "tok_s": 148.58,
+        "exact_parity": true
+      },
+      {
+        "task": "06_readme",
+        "tokens": 256,
+        "wall_s": 2.097,
+        "tok_s": 122.05,
+        "exact_parity": true
+      }
+    ]
+  }
+}
