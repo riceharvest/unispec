@@ -20,7 +20,8 @@ def test_ctx_bridge_day0_zero_and_no_nan() -> None:
     assert float(out.abs().max().item()) == 0.0  # zero-init o_proj guarantees Day-0 exact equivalence
 
 
-def test_ctx_bridge_trains_and_persists_with_v1_compat(tmp_path: Path) -> None:
+def test_ctx_bridge_trains_and_persists_with_v1_compat(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("UNISPEC_MODEL_PATH", raising=False)
     vocab = [f"tok{i}".encode() for i in range(64)]
     cfg = RuntimeConfig(
         core=Core1DS2Config(d_u=64, n_layers=2, byte_head_dim=64, bridge_bottleneck=32, ema_warmup=2),
