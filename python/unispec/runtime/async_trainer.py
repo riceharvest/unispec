@@ -372,7 +372,7 @@ class AsyncAdapterTrainer:
 
                 b_deltas = None
                 if self.shadow_bridge is not None and self.buf_h is not None:
-                    h_b = self.buf_h[idx]
+                    h_b = torch.nan_to_num(self.buf_h[idx], nan=0.0, posinf=0.0, neginf=0.0).clamp(-1e3, 1e3)
                     bd = self.shadow_bridge(h_b)
                     if bd is not None:
                         b_deltas = bd * has_h.view(B, 1, 1).to(dtype=bd.dtype)

@@ -171,6 +171,8 @@ def run_worker(args: argparse.Namespace) -> None:
         "enable_prefix_caching": False,
         "trust_remote_code": True,
     }
+    if int(args.k_val) > 0 and max_b * (int(args.k_val) + 1) > 128:
+        llm_kwargs["compilation_config"] = {"max_cudagraph_capture_size": max(256, max_b * (int(args.k_val) + 1))}
 
     if args.mode == "vanilla_ar":
         pass

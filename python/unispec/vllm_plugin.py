@@ -4223,10 +4223,14 @@ def _make_base_speculator_subclass() -> type:
                         tot_g_v2 = tot_gpu_buf[im_v2].to(device=self.device, dtype=torch.long)
                         n_samp_v2 = num_sampled[:num_reqs].to(device=self.device, dtype=torch.long).clamp(1, k_win)
                         starts = (tot_g_v2 - n_samp_v2).clamp(min=0)
-                        offs = torch.arange(k_win, device=self.device, dtype=torch.long).unsqueeze(0)
+                        offs_cache = getattr(self, "_v2_offs_cache", None)
+                        if offs_cache is None or offs_cache.shape[1] < k_win or offs_cache.device != self.device:
+                            offs_cache = torch.arange(max(k_win, max_k + 1), device=self.device, dtype=torch.long).unsqueeze(0)
+                            self._v2_offs_cache = offs_cache
+                        offs = offs_cache[:, :k_win]
                         pos = (starts.unsqueeze(1) + offs).clamp(0, all_tok_gpu.shape[1] - 1)
                         raw_burst = all_tok_gpu[im_v2.unsqueeze(1), pos].to(torch.int32)
-                        committed_v2 = torch.where(offs < n_samp_v2.unsqueeze(1), raw_burst, torch.full_like(raw_burst, -1))
+                        committed_v2 = torch.where(offs < n_samp_v2.unsqueeze(1), raw_burst, -1)
                     # Cold-slot prompt warmup (fires ONCE per new req_id; batched D2H read, works on vLLM 0.35 & 0.36+!)
                     new_b_indices = [b_i for b_i, rid in enumerate(req_ids_v2) if rid not in warmed_rids]
                     if new_b_indices:
