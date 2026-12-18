@@ -191,17 +191,24 @@ class HFUniSpecShim:
                     bonus = self._sample_tok(v_logits[len(valid_d)], temperature)
 
             emitted = accepted + [bonus]
+            hit_eos = False
+            for e_idx, e_tok in enumerate(emitted):
+                if e_tok in self._eos_set:
+                    emitted = emitted[: e_idx + 1]
+                    hit_eos = True
+                    break
             generated.extend(emitted)
-            cur_len += len(accepted) + 1
+            cur_len += len(emitted)
+            if hit_eos:
+                break
             if hasattr(past_kv, "crop"):
-                try:
-                    past_kv.crop(cur_len)
-                except ValueError:
-                    # transformers >= 5.27 expects a negative count of tokens to drop
-                    cur_cache_len = int(past_kv.get_seq_length()) if hasattr(past_kv, "get_seq_length") else (cur_len + len(valid_d) - len(accepted))
-                    drop_n = cur_cache_len - cur_len
-                    if drop_n > 0:
+                cur_cache_len = int(past_kv.get_seq_length()) if hasattr(past_kv, "get_seq_length") else (cur_len + len(valid_d) - len(accepted))
+                drop_n = cur_cache_len - cur_len
+                if drop_n > 0:
+                    try:
                         past_kv.crop(-drop_n)
+                    except ValueError:
+                        past_kv.crop(cur_len)
 
             # Frontier hidden strictly at the last verified position (never rejected draft positions!)
             h_front = v_h[len(accepted) : len(accepted) + 1] if v_h is not None else None

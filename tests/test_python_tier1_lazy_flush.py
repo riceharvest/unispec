@@ -186,3 +186,38 @@ def test_vllm_sglang_hf_shims_inherit_k15_tier1_fast_exit():
     h_shim.step_observe(["hf1"], torch.tensor([[13]], dtype=torch.int32), prompt_ids_by_req={"hf1": prompt_t})
     hd = h_shim.step_propose(["hf1"], K=15)
     assert hd[0].tolist() == list(range(20, 35))
+
+
+def test_hf_shim_truncates_mid_burst_eos_with_zero_leaks():
+    """Adversarial test: when EOS lands inside an accepted draft burst before bonus, 0 post-EOS tokens leak."""
+    class _Out:
+        def __init__(self, logits):
+            self.logits = logits
+            self.past_key_values = None
+
+    class _MockModel:
+        def __init__(self):
+            self.calls = 0
+
+        def forward(self, input_ids, past_key_values=None, use_cache=True):
+            self.calls += 1
+            B, T = input_ids.shape
+            logits = torch.full((B, T, 256), -10.0)
+            if self.calls == 1:
+                # Prefill -> emit token 13 (triggers Tier-1 burst [20, 0 (EOS), 22, 23, 24])
+                logits[:, -1, 13] = 10.0
+            else:
+                # Verify step: accept 20, accept 0 (EOS), and emit bonus 99 after EOS
+                seq = [20, 0, 22, 99, 99, 99]
+                for i in range(T):
+                    logits[:, i, seq[min(i, len(seq) - 1)]] = 10.0
+            return _Out(logits)
+
+        __call__ = forward
+
+    h_shim = HFUniSpecShim(runtime=_make_cpu_runtime())
+    h_shim._eos_set = {0}
+    prompt = torch.tensor([[10, 11, 12, 13, 20, 0, 22, 23, 24, 90, 10, 11, 12]], dtype=torch.long)
+    out = h_shim.generate_speculative(_MockModel(), prompt, max_new_tokens=32, K=5, temperature=0.0)
+    gen = out[0, prompt.shape[1] :].tolist()
+    assert gen == [13, 20, 0], f"Expected exact truncation at mid-burst EOS, got {gen}"

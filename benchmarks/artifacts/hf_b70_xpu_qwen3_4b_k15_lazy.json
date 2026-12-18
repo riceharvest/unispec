@@ -3,60 +3,60 @@
   "model": "Qwen/Qwen3-4B-Instruct-2507",
   "max_new_tokens": 256,
   "ar": {
-    "agg_tok_s": 17.84,
+    "agg_tok_s": 18.44,
     "total_tokens": 1523,
-    "wall_s": 85.384
+    "wall_s": 82.583
   },
   "unispec_k5_baseline": {
     "K": 5,
     "tier1_max_ngram": 3,
     "lazy_neural_flush": false,
-    "agg_tok_s": 11.98,
-    "speedup_vs_ar": 0.671,
-    "total_tokens": 1536,
-    "wall_s": 128.247,
-    "exact_parity": "5/6",
+    "agg_tok_s": 12.45,
+    "speedup_vs_ar": 0.675,
+    "total_tokens": 1523,
+    "wall_s": 122.358,
+    "exact_parity": "6/6",
     "per_task": [
       {
         "task": "01_header",
         "tokens": 256,
-        "wall_s": 16.88,
-        "tok_s": 15.17,
+        "wall_s": 17.601,
+        "tok_s": 14.54,
         "exact_parity": true
       },
       {
         "task": "02_cargo",
-        "tokens": 256,
-        "wall_s": 25.177,
-        "tok_s": 10.17,
-        "exact_parity": false
+        "tokens": 243,
+        "wall_s": 21.751,
+        "tok_s": 11.17,
+        "exact_parity": true
       },
       {
         "task": "03_pyproject",
         "tokens": 256,
-        "wall_s": 21.575,
-        "tok_s": 11.87,
+        "wall_s": 18.345,
+        "tok_s": 13.95,
         "exact_parity": true
       },
       {
         "task": "04_slot_state",
         "tokens": 256,
-        "wall_s": 25.602,
-        "tok_s": 10.0,
+        "wall_s": 27.457,
+        "tok_s": 9.32,
         "exact_parity": true
       },
       {
         "task": "05_l0_header",
         "tokens": 256,
-        "wall_s": 16.876,
-        "tok_s": 15.17,
+        "wall_s": 17.466,
+        "tok_s": 14.66,
         "exact_parity": true
       },
       {
         "task": "06_readme",
         "tokens": 256,
-        "wall_s": 22.138,
-        "tok_s": 11.56,
+        "wall_s": 19.739,
+        "tok_s": 12.97,
         "exact_parity": true
       }
     ]
@@ -65,52 +65,52 @@
     "K": 15,
     "tier1_max_ngram": 8,
     "lazy_neural_flush": true,
-    "agg_tok_s": 95.88,
-    "speedup_vs_ar": 5.375,
-    "total_tokens": 1536,
-    "wall_s": 16.02,
-    "exact_parity": "5/6",
+    "agg_tok_s": 107.9,
+    "speedup_vs_ar": 5.851,
+    "total_tokens": 1523,
+    "wall_s": 14.115,
+    "exact_parity": "6/6",
     "per_task": [
       {
         "task": "01_header",
         "tokens": 256,
-        "wall_s": 1.722,
-        "tok_s": 148.7,
+        "wall_s": 1.726,
+        "tok_s": 148.3,
         "exact_parity": true
       },
       {
         "task": "02_cargo",
-        "tokens": 256,
-        "wall_s": 5.061,
-        "tok_s": 50.58,
-        "exact_parity": false
+        "tokens": 243,
+        "wall_s": 2.817,
+        "tok_s": 86.25,
+        "exact_parity": true
       },
       {
         "task": "03_pyproject",
         "tokens": 256,
-        "wall_s": 1.696,
-        "tok_s": 150.99,
+        "wall_s": 1.766,
+        "tok_s": 144.96,
         "exact_parity": true
       },
       {
         "task": "04_slot_state",
         "tokens": 256,
-        "wall_s": 3.722,
-        "tok_s": 68.79,
+        "wall_s": 3.842,
+        "tok_s": 66.64,
         "exact_parity": true
       },
       {
         "task": "05_l0_header",
         "tokens": 256,
-        "wall_s": 1.723,
-        "tok_s": 148.58,
+        "wall_s": 1.748,
+        "tok_s": 146.42,
         "exact_parity": true
       },
       {
         "task": "06_readme",
         "tokens": 256,
-        "wall_s": 2.097,
-        "tok_s": 122.05,
+        "wall_s": 2.216,
+        "tok_s": 115.55,
         "exact_parity": true
       }
     ]
