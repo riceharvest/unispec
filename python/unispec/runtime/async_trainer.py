@@ -587,16 +587,22 @@ class AsyncAdapterTrainer:
             return False
         steps_to_run = int(self.cfg.train_steps_per_job)
         if not force_sync:
-            # High-concurrency / warm plateau duty-cycle throttling (<0.5% GPU load once fully matured)
+            # Duty-cycle throttle: NEVER fire GPU backprop on consecutive decode steps!
+            # Previously, `_ingests_since_train += B` triggered a full 4-step training job on EVERY
+            # single decode step at B >= 32 (100% SM contention -> 3-5x step latency blowup).
             if self._train_steps_done >= 2000:
                 if self._decode_steps_since_train < 64:
                     return False
-                steps_to_run = 2
-            elif batch_size >= 16 and self._train_steps_done >= 1000:
+                steps_to_run = 1
+            elif batch_size >= 32:
                 if self._decode_steps_since_train < 32:
                     return False
                 steps_to_run = 1
-            elif self._ingests_since_train < self.cfg.train_every_ingests:
+            elif batch_size >= 8:
+                if self._decode_steps_since_train < 16:
+                    return False
+                steps_to_run = min(steps_to_run, 2)
+            elif self._decode_steps_since_train < 8 or self._ingests_since_train < self.cfg.train_every_ingests:
                 return False
 
         if force_sync or not self.cfg.async_enabled or self._train_stream is None:
