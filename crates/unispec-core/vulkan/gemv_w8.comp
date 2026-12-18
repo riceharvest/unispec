@@ -1,49 +1,56 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-// W8A32 L2-resident GEMV: packed int8x4 weights + f32 per-row scale.
-// 1 subgroup per output row (works across 32-wide NVIDIA/RDNA and 64-wide CDNA/GCN).
+// Vectorized W8A32 L2-resident GEMV: ivec4 (16 int8 weights) + vec4 activations per load.
+// 1 subgroup per output row (works across 16-wide Intel Xe2, 32-wide NVIDIA/RDNA, 64-wide CDNA).
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
-layout(std430, binding = 0) readonly buffer WBuf { int w_q4[]; };
+layout(std430, binding = 0) readonly buffer WBuf { ivec4 w_q16[]; };
 layout(std430, binding = 1) readonly buffer SBuf { float w_scale[]; };
-layout(std430, binding = 2) readonly buffer XBuf { float x_in[]; };
+layout(std430, binding = 2) readonly buffer XBuf { vec4 x_v4[]; };
 layout(std430, binding = 3) readonly buffer BBuf { float bias_in[]; };
 layout(std430, binding = 4) buffer OutBuf { float out_buf[]; };
 
 layout(push_constant) uniform PC {
     uint out_dim;
     uint in_dim;
-    uint w_off;     // offset in int32 elements into w_q4
+    uint w_off;     // offset in int32 elements into w_q4 (always multiple of 4 since in_dim % 16 == 0)
     uint s_off;     // offset in float elements into w_scale
-    uint x_off;     // offset in float elements into x_in
+    uint x_off;     // offset in float elements into x_in (always multiple of 4)
     uint b_off;     // offset in float elements into bias_in
     uint out_off;   // offset in float elements into out_buf
     uint flags;     // bit 0: has_bias, bit 1: add_residual
 } pc;
+
+float dot4_i8(int pk, vec4 xv) {
+    vec4 q = vec4(
+        float(bitfieldExtract(pk, 0, 8)),
+        float(bitfieldExtract(pk, 8, 8)),
+        float(bitfieldExtract(pk, 16, 8)),
+        float(bitfieldExtract(pk, 24, 8))
+    );
+    return dot(q, xv);
+}
 
 void main() {
     uint sub_per_wg = gl_WorkGroupSize.x / gl_SubgroupSize;
     uint row = gl_WorkGroupID.x * sub_per_wg + gl_SubgroupID;
     if (row >= pc.out_dim) return;
 
-    uint n4 = pc.in_dim >> 2;
-    uint row_w = pc.w_off + row * n4;
+    uint n16 = pc.in_dim >> 4;
+    uint row_w16 = (pc.w_off >> 2) + row * n16;
+    uint x_base4 = pc.x_off >> 2;
     float sum = 0.0;
-    for (uint i = gl_SubgroupInvocationID; i < n4; i += gl_SubgroupSize) {
-        int pk = w_q4[row_w + i];
-        uint xi = pc.x_off + (i << 2);
-        float q0 = float(bitfieldExtract(pk, 0, 8));
-        float q1 = float(bitfieldExtract(pk, 8, 8));
-        float q2 = float(bitfieldExtract(pk, 16, 8));
-        float q3 = float(bitfieldExtract(pk, 24, 8));
-        sum = fma(q0, x_in[xi + 0], sum);
-        sum = fma(q1, x_in[xi + 1], sum);
-        sum = fma(q2, x_in[xi + 2], sum);
-        sum = fma(q3, x_in[xi + 3], sum);
+    for (uint i = gl_SubgroupInvocationID; i < n16; i += gl_SubgroupSize) {
+        ivec4 pk4 = w_q16[row_w16 + i];
+        uint xi = x_base4 + (i << 2);
+        sum += dot4_i8(pk4.x, x_v4[xi + 0u]);
+        sum += dot4_i8(pk4.y, x_v4[xi + 1u]);
+        sum += dot4_i8(pk4.z, x_v4[xi + 2u]);
+        sum += dot4_i8(pk4.w, x_v4[xi + 3u]);
     }
     sum = subgroupAdd(sum);
-    if (gl_SubgroupInvocationID == 0) {
+    if (gl_SubgroupInvocationID == 0u) {
         float v = sum * w_scale[pc.s_off + row];
         if ((pc.flags & 1u) != 0u) v += bias_in[pc.b_off + row];
         if ((pc.flags & 2u) != 0u) v += out_buf[pc.out_off + row];

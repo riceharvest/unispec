@@ -3,6 +3,8 @@ pub mod core_1d_s2;
 #[cfg(feature = "cuda")]
 pub mod cuda_backend;
 pub mod ffi;
+#[cfg(feature = "levelzero")]
+pub mod l0_backend;
 #[cfg(feature = "metal")]
 pub mod metal_backend;
 pub mod online_trainer;

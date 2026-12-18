@@ -1,0 +1,312 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused single-workgroup ByteHead + VocabByteTrie walk for Core1DS2 Vulkan backend.
+// Replaces ~84 separate compute dispatches & pipeline barriers per draft token with ONE dispatch,
+// adds instant Tier-1 bypass (0 compute) and real GPU early-exit when EOT/EOS/dead-end is reached.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer ActBuf { float act_buf[]; };
+layout(std430, binding = 1) readonly buffer WF32Buf { float w_f32[]; };
+layout(std430, binding = 2) readonly buffer AdapterBuf { float ad_buf[]; };
+layout(std430, binding = 3) readonly buffer TrieTokBuf { int trie_tok[]; };
+layout(std430, binding = 4) readonly buffer ChildBitsBuf { uint trie_child_bits[]; };
+layout(std430, binding = 5) readonly buffer EdgeKeysBuf { uvec2 edge_keys[]; };
+layout(std430, binding = 6) readonly buffer EdgeValsBuf { int edge_vals[]; };
+layout(std430, binding = 7) buffer StateIBuf { int state_i[]; };
+layout(std430, binding = 8) buffer StateFBuf { float state_f[]; };
+
+layout(push_constant) uniform PC {
+    uint d_u;
+    uint hd;
+    uint every_step_z;
+    uint max_walk_steps;
+    uint step_idx;
+    uint hash_mask;
+    uint max_probe;
+    int primary_eos_id;
+    uint act_z_eff;
+    uint off_z_to_gru;
+    uint off_sub_byte;
+    uint off_bg_w_ih;
+    uint off_bg_b_ih;
+    uint off_bg_w_hh;
+    uint off_bg_b_hh;
+    uint off_b_norm;
+    uint off_b_head_w;
+    uint off_b_head_b;
+    uint ad_lora_a;
+    uint ad_lora_b;
+} pc;
+
+shared float s_z_eff[1024];
+shared float s_z_proj[512];
+shared float s_bh[512];
+shared float s_b_emb[512];
+shared float s_b_norm[512];
+shared float s_lora[32];
+shared float s_logits[258];
+shared float s_sub[32];
+shared int s_ctrl[8];   // [0]=cur_node, [1]=cur_b_in, [2]=deepest_tok, [3]=done, [4]=out_tok, [5]=steps
+shared float s_logp;
+
+float d_sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+uint knuth_slot(uvec2 key, uint mask) {
+    const uint c_lo = 2654435761u;
+    uint p_hi, p_lo;
+    umulExtended(key.x, c_lo, p_hi, p_lo);
+    uint hi_part = p_hi + key.y * c_lo;
+    uint shifted = (p_lo >> 4) | (hi_part << 28);
+    return shifted & mask;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    // 0. Instant Tier-1 bypass: if step_idx < t1_len and t1_buf[step_idx] >= 0, skip all ByteHead compute.
+    if (tid == 0u) {
+        int t1_len = state_i[6];
+        int t1_tok = -1;
+        if (int(pc.step_idx) < t1_len) {
+            t1_tok = state_i[7 + pc.step_idx];
+        }
+        if (t1_tok >= 0) {
+            state_i[4] = t1_tok;
+            state_i[12 + pc.step_idx] = t1_tok;
+            state_f[1 + pc.step_idx] = 0.0;
+            s_ctrl[3] = 2; // bypassed
+        } else {
+            s_ctrl[0] = 0;    // cur_node
+            s_ctrl[1] = 258;  // cur_b_in = BYTE_VOCAB
+            s_ctrl[2] = -1;   // deepest_tok
+            s_ctrl[3] = 0;    // done
+            s_ctrl[4] = 0;    // out_tok
+            s_ctrl[5] = 0;    // byte_steps
+            s_logp = 0.0;
+        }
+    }
+    barrier();
+    if (s_ctrl[3] == 2) return;
+
+    uint d = pc.d_u;
+    uint hd = pc.hd;
+
+    // 1. Load z_eff into SLM, compute z_proj = z_to_gru @ z_eff and bh = tanh(z_proj)
+    for (uint i = tid; i < d; i += 256u) {
+        s_z_eff[i] = act_buf[pc.act_z_eff + i];
+    }
+    barrier();
+
+    for (uint row = tid; row < hd; row += 256u) {
+        uint wbase = pc.off_z_to_gru + row * d;
+        float acc = 0.0;
+        for (uint j = 0u; j < d; ++j) {
+            acc = fma(w_f32[wbase + j], s_z_eff[j], acc);
+        }
+        s_z_proj[row] = acc;
+        s_bh[row] = tanh(acc);
+    }
+    barrier();
+
+    // 2. Persistent ByteHead + Trie walk loop with real GPU early-exit
+    for (uint ws = 0u; ws < pc.max_walk_steps; ++ws) {
+        if (s_ctrl[3] != 0) break;
+
+        int b_in = s_ctrl[1];
+        if (b_in < 0 || b_in > 258) b_in = 258;
+        uint emb_base = pc.off_sub_byte + uint(b_in) * hd;
+        for (uint i = tid; i < hd; i += 256u) {
+            float v = w_f32[emb_base + i];
+            if (pc.every_step_z != 0u) v += s_z_proj[i];
+            s_b_emb[i] = v;
+        }
+        barrier();
+
+        // Fused GRU step: compute r, z, n gates and new bh[row] in registers
+        for (uint row = tid; row < hd; row += 256u) {
+            uint wi_r = pc.off_bg_w_ih + row * hd;
+            uint wi_z = pc.off_bg_w_ih + (hd + row) * hd;
+            uint wi_n = pc.off_bg_w_ih + (2u * hd + row) * hd;
+            uint wh_r = pc.off_bg_w_hh + row * hd;
+            uint wh_z = pc.off_bg_w_hh + (hd + row) * hd;
+            uint wh_n = pc.off_bg_w_hh + (2u * hd + row) * hd;
+
+            float gi_r = w_f32[pc.off_bg_b_ih + row];
+            float gi_z = w_f32[pc.off_bg_b_ih + hd + row];
+            float gi_n = w_f32[pc.off_bg_b_ih + 2u * hd + row];
+            float gh_r = w_f32[pc.off_bg_b_hh + row];
+            float gh_z = w_f32[pc.off_bg_b_hh + hd + row];
+            float gh_n = w_f32[pc.off_bg_b_hh + 2u * hd + row];
+
+            for (uint j = 0u; j < hd; ++j) {
+                float xe = s_b_emb[j];
+                float hh = s_bh[j];
+                gi_r = fma(w_f32[wi_r + j], xe, gi_r);
+                gi_z = fma(w_f32[wi_z + j], xe, gi_z);
+                gi_n = fma(w_f32[wi_n + j], xe, gi_n);
+                gh_r = fma(w_f32[wh_r + j], hh, gh_r);
+                gh_z = fma(w_f32[wh_z + j], hh, gh_z);
+                gh_n = fma(w_f32[wh_n + j], hh, gh_n);
+            }
+            float r = d_sigmoid(gi_r + gh_r);
+            float z = d_sigmoid(gi_z + gh_z);
+            float nn = tanh(gi_n + r * gh_n);
+            float h_old = s_bh[row];
+            // Write into s_b_norm temporarily so other threads can still read old s_bh
+            s_b_norm[row] = nn + z * (h_old - nn);
+        }
+        barrier();
+
+        // Copy new bh + compute RMSNorm sum-of-squares in one pass
+        float ss = 0.0;
+        for (uint i = tid; i < hd; i += 256u) {
+            float v = s_b_norm[i];
+            s_bh[i] = v;
+            ss = fma(v, v, ss);
+        }
+        ss = subgroupAdd(ss);
+        if (gl_SubgroupInvocationID == 0u) {
+            s_sub[gl_SubgroupID] = ss;
+        }
+        barrier();
+        if (tid == 0u) {
+            uint n_sub = 256u / gl_SubgroupSize;
+            float tot = 0.0;
+            for (uint j = 0u; j < n_sub; ++j) tot += s_sub[j];
+            s_sub[0] = inversesqrt(tot / float(hd) + 1e-6);
+        }
+        barrier();
+
+        float inv = s_sub[0];
+        for (uint i = tid; i < hd; i += 256u) {
+            s_b_norm[i] = s_bh[i] * inv * w_f32[pc.off_b_norm + i];
+        }
+        barrier();
+
+        // LoRA A projection (32 rows)
+        if (tid < 32u) {
+            uint la_base = pc.ad_lora_a + tid * hd;
+            float acc = 0.0;
+            for (uint j = 0u; j < hd; ++j) {
+                acc = fma(ad_buf[la_base + j], s_b_norm[j], acc);
+            }
+            s_lora[tid] = acc;
+        }
+        barrier();
+
+        // ByteHead logits + LoRA B (258 rows across 256 threads)
+        for (uint b = tid; b < 258u; b += 256u) {
+            uint bw_base = pc.off_b_head_w + b * hd;
+            float acc = w_f32[pc.off_b_head_b + b];
+            for (uint j = 0u; j < hd; ++j) {
+                acc = fma(w_f32[bw_base + j], s_b_norm[j], acc);
+            }
+            uint lb_base = pc.ad_lora_b + b * 32u;
+            for (uint r = 0u; r < 32u; ++r) {
+                acc = fma(ad_buf[lb_base + r], s_lora[r], acc);
+            }
+            s_logits[b] = acc;
+        }
+        barrier();
+
+        // Trie walk step (thread 0)
+        if (tid == 0u) {
+            int node = s_ctrl[0];
+            s_ctrl[5] += 1;
+
+            float best_val = -1e30;
+            int best_idx = 256;
+            uint base = uint(node) * 8u;
+            for (uint w = 0u; w < 8u; ++w) {
+                uint bits = trie_child_bits[base + w];
+                while (bits != 0u) {
+                    int tz = findLSB(bits);
+                    int b = int(w << 5) + tz;
+                    float v = s_logits[b];
+                    if (v > best_val) {
+                        best_val = v;
+                        best_idx = b;
+                    }
+                    bits &= (bits - 1u);
+                }
+            }
+            int node_tok = trie_tok[node];
+            if (node_tok >= 0) {
+                float ve = s_logits[256];
+                if (ve > best_val) {
+                    best_val = ve;
+                    best_idx = 256;
+                }
+            }
+            if (node == 0 && pc.primary_eos_id >= 0) {
+                float vs = s_logits[257];
+                if (vs > best_val) {
+                    best_val = vs;
+                    best_idx = 257;
+                }
+            }
+
+            float sum_exp = 0.0;
+            for (uint w = 0u; w < 8u; ++w) {
+                uint bits = trie_child_bits[base + w];
+                while (bits != 0u) {
+                    int tz = findLSB(bits);
+                    int b = int(w << 5) + tz;
+                    sum_exp += exp(s_logits[b] - best_val);
+                    bits &= (bits - 1u);
+                }
+            }
+            if (node_tok >= 0) sum_exp += exp(s_logits[256] - best_val);
+            if (node == 0 && pc.primary_eos_id >= 0) sum_exp += exp(s_logits[257] - best_val);
+            s_logp -= log(max(sum_exp, 1.0));
+
+            if (best_idx == 257 && node == 0 && pc.primary_eos_id >= 0) {
+                s_ctrl[4] = pc.primary_eos_id;
+                s_ctrl[3] = 1;
+            } else if (best_idx == 256) {
+                s_ctrl[4] = (node_tok >= 0) ? node_tok : ((s_ctrl[2] >= 0) ? s_ctrl[2] : 0);
+                s_ctrl[3] = 1;
+            } else {
+                uvec2 key = uvec2((uint(node) << 8) | uint(best_idx), uint(node) >> 24);
+                uint slot = knuth_slot(key, pc.hash_mask);
+                int nxt = -1;
+                for (uint p = 0u; p < pc.max_probe; ++p) {
+                    uvec2 ek = edge_keys[slot];
+                    if (ek.x == key.x && ek.y == key.y) {
+                        nxt = edge_vals[slot];
+                        break;
+                    }
+                    if (ek.x == 0xFFFFFFFFu && ek.y == 0xFFFFFFFFu) {
+                        break;
+                    }
+                    slot = (slot + 1u) & pc.hash_mask;
+                }
+                if (nxt >= 0) {
+                    s_ctrl[0] = nxt;
+                    int nt = trie_tok[nxt];
+                    if (nt >= 0) s_ctrl[2] = nt;
+                    s_ctrl[1] = best_idx;
+                } else {
+                    s_ctrl[4] = (node_tok >= 0) ? node_tok : ((s_ctrl[2] >= 0) ? s_ctrl[2] : 0);
+                    s_ctrl[3] = 1;
+                }
+            }
+        }
+        barrier();
+    }
+
+    // 3. Finalize token & normalized log-prob
+    if (tid == 0u) {
+        int t = s_ctrl[4];
+        if (s_ctrl[3] == 0) {
+            int nt = trie_tok[s_ctrl[0]];
+            t = (nt >= 0) ? nt : ((s_ctrl[2] >= 0) ? s_ctrl[2] : 0);
+        }
+        int steps = max(s_ctrl[5], 1);
+        float norm_lp = s_logp / pow(float(steps), 0.7);
+        state_i[4] = t;
+        state_i[12 + pc.step_idx] = t;
+        state_f[1 + pc.step_idx] = norm_lp;
+    }
+}

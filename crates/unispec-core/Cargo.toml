@@ -25,6 +25,7 @@ sha2 = "0.10"
 default = []
 cuda = []
 vulkan = []
+levelzero = []
 metal = []
 python = ["dep:pyo3"]
 extension-module = ["python", "pyo3/extension-module"]

@@ -21,6 +21,8 @@ use crate::cuda_backend::{CudaCore1DS2, CudaOnlineTrainer, MAX_CUDA_SLOTS};
 use crate::metal_backend::MetalCore1DS2;
 use crate::online_trainer::{AsyncRustTrainer, ReplaySample};
 use crate::vocab_trie::{compute_adapter_cache_path, JsonSchemaByteMask, VocabByteTrie};
+#[cfg(feature = "levelzero")]
+use crate::l0_backend::{L0Core1DS2, MAX_L0_SLOTS};
 #[cfg(feature = "vulkan")]
 use crate::vulkan_backend::{VulkanCore1DS2, MAX_VULKAN_SLOTS};
 
@@ -429,6 +431,8 @@ pub struct NativeUniSpecRuntime {
     conf_probe_counter: usize,
     #[cfg(feature = "cuda")]
     pub cuda: Option<CudaCore1DS2>,
+    #[cfg(feature = "levelzero")]
+    pub l0: Option<L0Core1DS2>,
     #[cfg(feature = "vulkan")]
     pub vulkan: Option<VulkanCore1DS2>,
     #[cfg(feature = "metal")]
@@ -483,6 +487,12 @@ impl NativeUniSpecRuntime {
         #[cfg(feature = "cuda")]
         if let Some(ref mut c) = cuda {
             c.sync_adapter_if_needed(&adapter, 0);
+        }
+        #[cfg(feature = "levelzero")]
+        let mut l0 = L0Core1DS2::try_new(&core, &trie, &e_full_q8, &e_full_scale, hidden_dim);
+        #[cfg(feature = "levelzero")]
+        if let Some(ref mut l) = l0 {
+            l.sync_adapter_if_needed(&adapter, 0);
         }
         #[cfg(feature = "vulkan")]
         let mut vulkan = VulkanCore1DS2::try_new(&core, &trie, &e_full_q8, &e_full_scale, hidden_dim);
@@ -552,6 +562,8 @@ impl NativeUniSpecRuntime {
             conf_probe_counter: 0,
             #[cfg(feature = "cuda")]
             cuda,
+            #[cfg(feature = "levelzero")]
+            l0,
             #[cfg(feature = "vulkan")]
             vulkan,
             #[cfg(feature = "metal")]
@@ -752,6 +764,15 @@ impl NativeUniSpecRuntime {
                 return;
             }
         }
+        #[cfg(feature = "levelzero")]
+        if let Some(ref mut l) = self.l0 {
+            if sid < MAX_L0_SLOTS {
+                l.select_slot(sid);
+                l.reset_slot(sid);
+                l.observe_tokens(&prompt_ids[s2_start..], false);
+                return;
+            }
+        }
         #[cfg(feature = "vulkan")]
         if let Some(ref mut v) = self.vulkan {
             if sid < MAX_VULKAN_SLOTS {
@@ -878,6 +899,22 @@ impl NativeUniSpecRuntime {
                     }
                 }
                 used_cuda = true;
+            }
+        }
+        #[cfg(feature = "levelzero")]
+        if !used_cuda {
+            if let Some(ref mut l) = self.l0 {
+                if sid < MAX_L0_SLOTS {
+                    l.select_slot(sid);
+                    let zs = l.observe_tokens(token_ids, true);
+                    for (idx, &tid) in token_ids.iter().enumerate() {
+                        if tid >= 0 && valid_toks.len() < K_HORIZONS && idx < zs.len() {
+                            z_steps.push(zs[idx].clone());
+                            valid_toks.push(tid);
+                        }
+                    }
+                    used_cuda = true;
+                }
             }
         }
         #[cfg(feature = "vulkan")]
@@ -1276,8 +1313,8 @@ impl NativeUniSpecRuntime {
             }
         }
 
-        // 2b. Vulkan / Metal single-submit W8A32 GPU path (mirrors CUDA path)
-        #[cfg(any(feature = "vulkan", feature = "metal"))]
+        // 2b. Level-Zero / Vulkan / Metal single-submit W8A32 GPU path (mirrors CUDA path)
+        #[cfg(any(feature = "levelzero", feature = "vulkan", feature = "metal"))]
         {
             let mut ran_gpu = false;
             let mut logps = [0.0f32; K_HORIZONS];
@@ -1290,8 +1327,17 @@ impl NativeUniSpecRuntime {
             };
             let (swaps, _, _, _) = self.trainer.stats();
 
+            #[cfg(feature = "levelzero")]
+            if sid < MAX_L0_SLOTS {
+                if let Some(ref mut l) = self.l0 {
+                    l.select_slot(sid);
+                    l.sync_adapter_if_needed(&adapter, swaps);
+                    l.propose_with_conf(k, h_opt, &t1_buf, t1_pass_len, out_drafts, &mut logps, &mut z_effs);
+                    ran_gpu = true;
+                }
+            }
             #[cfg(feature = "vulkan")]
-            if sid < MAX_VULKAN_SLOTS {
+            if !ran_gpu && sid < MAX_VULKAN_SLOTS {
                 if let Some(ref mut v) = self.vulkan {
                     v.select_slot(sid);
                     v.sync_adapter_if_needed(&adapter, swaps);
@@ -1516,6 +1562,12 @@ impl NativeUniSpecRuntime {
             if sid < MAX_CUDA_SLOTS {
                 if let Some(ref mut c) = self.cuda {
                     c.reset_slot(sid);
+                }
+            }
+            #[cfg(feature = "levelzero")]
+            if sid < MAX_L0_SLOTS {
+                if let Some(ref mut l) = self.l0 {
+                    l.reset_slot(sid);
                 }
             }
             #[cfg(feature = "vulkan")]
