@@ -1,0 +1,142 @@
+{
+  "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
+  "v1_0_25b": {
+    "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
+    "n_prompts": 20,
+    "max_tokens": 64,
+    "modes": {
+      "vanilla_ar": {
+        "mode": "vanilla_ar",
+        "init_s": 513.1,
+        "alloc_mb": 0.0,
+        "json": {
+          "tau": 1.0,
+          "wall_tok_s": 163.1,
+          "decode_tok_s": 180.9,
+          "decode_step_ms": 5.53
+        },
+        "chat": {
+          "tau": 1.0,
+          "wall_tok_s": 163.8,
+          "decode_tok_s": 180.8,
+          "decode_step_ms": 5.53
+        },
+        "all": {
+          "tau": 1.0,
+          "wall_tok_s": 163.5,
+          "decode_tok_s": 180.9,
+          "decode_step_ms": 5.53
+        },
+        "seq_exact_match_rate": 1.0,
+        "token_match_rate": 1.0
+      },
+      "native_mtp": {
+        "mode": "native_mtp",
+        "init_s": 72.8,
+        "alloc_mb": 0.0,
+        "json": {
+          "tau": 3.516,
+          "wall_tok_s": 372.4,
+          "decode_tok_s": 430.8,
+          "decode_step_ms": 8.5
+        },
+        "chat": {
+          "tau": 2.286,
+          "wall_tok_s": 255.5,
+          "decode_tok_s": 274.2,
+          "decode_step_ms": 8.51
+        },
+        "all": {
+          "tau": 2.771,
+          "wall_tok_s": 303.1,
+          "decode_tok_s": 335.1,
+          "decode_step_ms": 8.51
+        },
+        "seq_exact_match_rate": 0.15,
+        "token_match_rate": 0.3891
+      },
+      "unispec_gear2_k5": {
+        "mode": "unispec_gear2_k5",
+        "init_s": 69.9,
+        "alloc_mb": 0.0,
+        "json": {
+          "tau": 2.896,
+          "wall_tok_s": 241.8,
+          "decode_tok_s": 283.9,
+          "decode_step_ms": 10.52
+        },
+        "chat": {
+          "tau": 1.293,
+          "wall_tok_s": 113.6,
+          "decode_tok_s": 121.5,
+          "decode_step_ms": 10.69
+        },
+        "all": {
+          "tau": 1.788,
+          "wall_tok_s": 154.5,
+          "decode_tok_s": 170.1,
+          "decode_step_ms": 10.64
+        },
+        "seq_exact_match_rate": 0.25,
+        "token_match_rate": 0.475
+      }
+    }
+  },
+  "v1_1_60b": {
+    "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
+    "n_prompts": 20,
+    "max_tokens": 64,
+    "modes": {
+      "vanilla_ar": {
+        "mode": "vanilla_ar",
+        "init_s": 48.6,
+        "alloc_mb": 0.0,
+        "json": {
+          "tau": 1.0,
+          "wall_tok_s": 163.2,
+          "decode_tok_s": 180.9,
+          "decode_step_ms": 5.53
+        },
+        "chat": {
+          "tau": 1.0,
+          "wall_tok_s": 163.5,
+          "decode_tok_s": 180.9,
+          "decode_step_ms": 5.53
+        },
+        "all": {
+          "tau": 1.0,
+          "wall_tok_s": 163.4,
+          "decode_tok_s": 180.9,
+          "decode_step_ms": 5.53
+        },
+        "seq_exact_match_rate": 1.0,
+        "token_match_rate": 1.0
+      },
+      "unispec_gear2_k5": {
+        "mode": "unispec_gear2_k5",
+        "init_s": 62.1,
+        "alloc_mb": 0.0,
+        "json": {
+          "tau": 3.168,
+          "wall_tok_s": 263.7,
+          "decode_tok_s": 318.7,
+          "decode_step_ms": 10.3
+        },
+        "chat": {
+          "tau": 1.342,
+          "wall_tok_s": 116.6,
+          "decode_tok_s": 126.0,
+          "decode_step_ms": 10.7
+        },
+        "all": {
+          "tau": 1.885,
+          "wall_tok_s": 161.7,
+          "decode_tok_s": 180.6,
+          "decode_step_ms": 10.59
+        },
+        "seq_exact_match_rate": 0.2,
+        "token_match_rate": 0.4633
+      }
+    }
+  }
+}

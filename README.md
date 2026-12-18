@@ -24,6 +24,20 @@ UniSpec replaces per-model, multi-gigabyte, teacher-distilled draft heads (`Nati
   <img src="docs/assets/unispec_live_hud_demo.gif" alt="UniSpec Live Self-Learning HUD vs Vanilla AR" width="96%" />
 </p>
 
+### What's New in `v1.1` (`60B` Multi-Horizon CPC Prior — Same `48 MB` Footprint)
+
+- **+0.23 to +0.74 τ Day-0 cold-start leap** across chat, code, and JSON (resumed `21B → 60B` unique tokens with `CPC t+2..t+4` lookahead + `5B` W8A16 STE cooldown; **beats `2.6 GB` Native MTP on `Qwen4-35B` JSON `τ` (`3.17` vs `3.05`) on Request #0 before online learning even starts**).
+- **64-slot native GPU state (`CUDA` & `Vulkan 1.1`):** flat `1.65 ms` (Blackwell CUDA) / `3.4 ms` (RTX 3060 Vulkan) across `slot 0..63` with bit-exact state isolation.
+- **Zero-sync steady-state hot path (`vLLM 0.36+` ready):** eliminated per-step CUDA syncs (`-2.04 ms/step` on `Qwen4-35B`, `all_gates_passed: true` on live `vllm serve` HTTP gates with `3/3` greedy exact, `16/16` XGrammar, `0` stop leaks).
+
+<p align="center">
+  <img src="docs/assets/v1_1_60b_upgrade.png" alt="UniSpec v1.1 (60B CPC) Day-0 Upgrade & 64-Slot Native GPU Scaling" width="96%" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/v1_1_qwen4_day0_vs_mtp.png" alt="Qwen4-35B-A3B-NVFP4 UniSpec v1.1 Cold Day-0 vs Native MTP" width="96%" />
+</p>
+
 <p align="center">
   <img src="docs/assets/unispec_knockouts.png" alt="Where 48 MB UniSpec Decisively Beats Static Drafters" width="96%" />
 </p>

@@ -1,0 +1,13 @@
+{
+  "backend": "cuda",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+  "latency": {
+    "slot_0_ms": 1.6454,
+    "slot_1_ms": 1.6467,
+    "slot_7_ms": 1.6494,
+    "slot_15_ms": 1.653
+  },
+  "slot0_exact": true,
+  "slot7_exact": true,
+  "ref_drafts": [104, 111, 32]
+}

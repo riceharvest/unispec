@@ -1,0 +1,157 @@
+{
+  "suite": "online_multimodel",
+  "batches": "1,8,16,32,64",
+  "results": {
+    "LiquidAI/LFM3-1.7B": {
+      "vanilla_ar": {
+        "model": "LiquidAI/LFM3-1.7B",
+        "mode": "vanilla_ar",
+        "k_val": 0,
+        "init_s": 111.2,
+        "alloc_mb": 0.0,
+        "online_log": {},
+        "batches": {
+          "1": {
+            "batch_size": 1,
+            "tok_s": 349.0,
+            "tau": 1.0,
+            "mean_step_ms": 2.81,
+            "p99_tpot_ms": 2.95,
+            "tot_toks": 640,
+            "tot_steps": 640,
+            "sample_texts": [
+              " \n\nWe need to write code for a dataclass ServiceConfig_1160 and a validate method for 'cache-reconciler' region us-east-1, port 8260, max_retries=1. The validate method should raise ValueError on invalid port or negative timeout. We need to know what fields",
+              " The answer should be in one or two paragraphs. The answer should be in one or two paragraphs. The answer should be in one or two paragraphs. The answer should be in one or two paragraphs. (No need to repeat the instruction.)\n\nWe need to produce a concise answer: one or two paragraphs, in clear,",
+              " End MCP JSON-RPC. End MCP. End MCP. End MCP. End MCP. End MCP. End MCP. End MCP. End MCP. End MCP. End MCP. End MCP. End MCP. End MCP. End MCP. End",
+              " The answer should be self-contained and not assume any prior knowledge. Use markdown for clarity. Let's craft.\n\nWe need to define idempotent webhook retry pipelines: When a webhook is called, the server may retry on failure. Idempotency ensures that retries don't cause duplicate side"
+            ]
+          },
+          "8": {
+            "batch_size": 8,
+            "continuous": true,
+            "total_reqs": 24,
+            "tok_s": 2411.6,
+            "tau": 0.987,
+            "mean_step_ms": 3.19,
+            "p99_tpot_ms": 4.23,
+            "tot_toks": 1536,
+            "tot_steps": 195
+          },
+          "16": {
+            "batch_size": 16,
+            "continuous": true,
+            "total_reqs": 48,
+            "tok_s": 4386.6,
+            "tau": 0.986,
+            "mean_step_ms": 3.5,
+            "p99_tpot_ms": 5.62,
+            "tot_toks": 3072,
+            "tot_steps": 195
+          },
+          "32": {
+            "batch_size": 32,
+            "continuous": true,
+            "total_reqs": 96,
+            "tok_s": 9154.2,
+            "tau": 0.985,
+            "mean_step_ms": 3.26,
+            "p99_tpot_ms": 10.53,
+            "tot_toks": 6144,
+            "tot_steps": 195
+          },
+          "64": {
+            "batch_size": 64,
+            "continuous": true,
+            "total_reqs": 192,
+            "tok_s": 16379.4,
+            "tau": 0.972,
+            "mean_step_ms": 3.55,
+            "p99_tpot_ms": 16.55,
+            "tot_toks": 12288,
+            "tot_steps": 198
+          }
+        }
+      },
+      "unispec_online_gear2": {
+        "model": "LiquidAI/LFM3-1.7B",
+        "mode": "unispec_online_gear2",
+        "k_val": 3,
+        "init_s": 37.9,
+        "alloc_mb": 0.0,
+        "online_log": {
+          "online_prompts": 60,
+          "online_wall_s": 5.3,
+          "early_tau": 1.401,
+          "late_tau": 1.714,
+          "train_steps_done": -1,
+          "gear2_trained": null,
+          "swaps_applied": -1,
+          "ema_count": -1,
+          "native_cuda_batch": null
+        },
+        "batches": {
+          "1": {
+            "batch_size": 1,
+            "tok_s": 261.4,
+            "tau": 2.415,
+            "mean_step_ms": 8.56,
+            "p99_tpot_ms": 6.83,
+            "tot_toks": 640,
+            "tot_steps": 265,
+            "sample_texts": [
+              " \n\nWe need to write code for a dataclass ServiceConfig_1160 and a validate method for 'cache-reconciler' region us-east-1, port 8260, max_retries=1. The validate method should raise ValueError on invalid port or negative timeout. We need to know what fields",
+              " The answer should be in one or two paragraphs. The answer should be in one or two paragraphs. The answer should be in one or two paragraphs. The answer should be in one or two paragraphs. (No need to repeat the instruction.)\n\nWe need to produce a concise answer: one or two paragraphs, in clear,",
+              " End MCP JSON-RPC. End MCP. End MCP. End MCP. End MCP. End MCP. End MCP. End MCP. End MCP. End MCP. End MCP. End MCP. End MCP. End MCP. End MCP. End",
+              " The answer should be self-contained and not assume any prior knowledge. Use markdown for clarity. Let's craft.\n\nWe need to define idempotent webhook retry pipelines: When a webhook is called, the server may retry on failure. Idempotency ensures that retries don't cause duplicate side"
+            ]
+          },
+          "8": {
+            "batch_size": 8,
+            "continuous": true,
+            "total_reqs": 24,
+            "tok_s": 1225.1,
+            "tau": 2.303,
+            "mean_step_ms": 11.71,
+            "p99_tpot_ms": 12.23,
+            "tot_toks": 1536,
+            "tot_steps": 113
+          },
+          "16": {
+            "batch_size": 16,
+            "continuous": true,
+            "total_reqs": 48,
+            "tok_s": 2458.2,
+            "tau": 2.365,
+            "mean_step_ms": 13.64,
+            "p99_tpot_ms": 11.24,
+            "tot_toks": 3072,
+            "tot_steps": 100
+          },
+          "32": {
+            "batch_size": 32,
+            "continuous": true,
+            "total_reqs": 96,
+            "tok_s": 4652.9,
+            "tau": 2.382,
+            "mean_step_ms": 13.17,
+            "p99_tpot_ms": 13.22,
+            "tot_toks": 6144,
+            "tot_steps": 109
+          },
+          "64": {
+            "batch_size": 64,
+            "continuous": true,
+            "total_reqs": 192,
+            "tok_s": 5999.0,
+            "tau": 2.43,
+            "mean_step_ms": 21.11,
+            "p99_tpot_ms": 14.78,
+            "tot_toks": 12288,
+            "tot_steps": 118
+          }
+        }
+      },
+      "lossless_t0_exact": true
+    }
+  }
+}

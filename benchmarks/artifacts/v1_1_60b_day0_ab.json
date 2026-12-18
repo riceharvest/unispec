@@ -1,0 +1,21 @@
+{
+  "target_model": "Qwen/Qwen3-4B-Instruct-2507",
+  "v1_0_25B": {
+    "chat_t1_off": 1.461,
+    "chat_t1_on": 1.546,
+    "code_t1_off": 1.636,
+    "code_t1_on": 1.67
+  },
+  "v1_1_60B_chat_cpc": {
+    "chat_t1_off": 1.714,
+    "chat_t1_on": 1.774,
+    "code_t1_off": 1.864,
+    "code_t1_on": 1.895
+  },
+  "delta": {
+    "chat_t1_off": 0.253,
+    "chat_t1_on": 0.228,
+    "code_t1_off": 0.228,
+    "code_t1_on": 0.225
+  }
+}

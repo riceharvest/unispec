@@ -1,0 +1,45 @@
+{
+  "model": "Qwen/Qwen3-8B",
+  "k": 3,
+  "gate1_live_http_sse": {
+    "sse_utf8_usage_ok": true,
+    "sse_completion_tokens": 231,
+    "reasoning_parser_ok": true,
+    "xgrammar_b16_pass": "16/16",
+    "xgrammar_b16_ok": true,
+    "tool_call_ok": true,
+    "n4_fork_ok": true,
+    "logprobs_ok": true,
+    "passed": true
+  },
+  "gate2_stochastic_and_stop": {
+    "greedy_t0_exact": "3/3",
+    "non_tie_divergences": 0,
+    "divergence_details": [],
+    "stop_leaks": 0,
+    "ar_stochastic_acc": 1.0,
+    "unispec_stochastic_acc": 1.0,
+    "acc_delta": 0.0,
+    "passed": true
+  },
+  "gate3_longctx_chaos_poisson": {
+    "ar": {
+      "long_ctx_ok": true,
+      "chaos_aborts_ok": true,
+      "poisson_requests": 24,
+      "poisson_output_tok_s": 293.6,
+      "p99_ttft_ms": 36.26,
+      "p99_itl_ms": 11.69
+    },
+    "unispec": {
+      "long_ctx_ok": true,
+      "chaos_aborts_ok": true,
+      "poisson_requests": 24,
+      "poisson_output_tok_s": 297.4,
+      "p99_ttft_ms": 68.54,
+      "p99_itl_ms": 24.57
+    },
+    "passed": true
+  },
+  "all_gates_passed": true
+}
