@@ -47,7 +47,7 @@ UniSpec replaces per-model, multi-gigabyte, teacher-distilled draft heads (`Nati
 </p>
 
 <p align="center">
-  <img src="docs/assets/vs_mtp_dflash2_scaling.png" alt="Qwen4-35B-A3B High-Batch Scaling vs Native MTP and DFlash2" width="96%" />
+  <img src="docs/assets/vs_mtp_dflash2_scaling.png" alt="High-Batch Production Scaling (B = 8..64) — Throughput & p99 Tail Latency" width="96%" />
 </p>
 
 <p align="center">
@@ -90,8 +90,8 @@ pip install https://github.com/riceharvest/unispec/releases/download/v1.0.0/unis
 # Option A: One-command CLI with live τ & tok/s sparkline HUD (auto-enables in TTY; pass `--no-hud` for logs, `--dry-run` to inspect)
 unispec serve RadixArk/Qwen4-35B-A3B-NVFP4 --engine vllm --k 5
 
-# Watch live climb from another terminal:
-unispec bench http://127.0.0.1:8000 --model RadixArk/Qwen4-35B-A3B-NVFP4 --num-prompts 16
+# Watch live climb from another terminal (SSE decode tok/s + concurrency sweep):
+unispec bench http://127.0.0.1:8000 --model RadixArk/Qwen4-35B-A3B-NVFP4 --num-prompts 16 --concurrency 1,8
 
 # Option B: Direct vllm serve
 UNISPEC_AUTO_DOWNLOAD=1 vllm serve RadixArk/Qwen4-35B-A3B-NVFP4 \
@@ -139,9 +139,10 @@ out_ids = shim.generate_speculative(model, input_ids, max_new_tokens=128, K=5, t
 #### `Strata` &amp; Custom C / C++ / Rust Engines (`crates/unispec-core/include/unispec.h`)
 ```c
 UniSpecHandle* h = unispec_mount(ckpt_path, vocab_bytes, vocab_offsets, vocab_size, eos_ids, n_eos, hidden_dim, cache_dir, model_id);
+// Call ONCE per request after prompt prefill (resets slot_id — never call in decode loop!)
 unispec_warmup_prompt(h, slot_id, prompt_ids, prompt_len);
-unispec_observe(h, slot_id, committed_ids, n_committed, frontier_h_fp32, alpha_step);
-int k_eff = unispec_propose(h, slot_id, 5, drafts);
+unispec_observe(h, slot_id, committed_ids, n_committed, n_acc, n_prop, frontier_h_fp32_or_null, top16_ids_or_null, top16_lp_or_null);
+size_t k_eff = unispec_propose(h, slot_id, 5, drafts);  // all slots 0..63 run on GPU (CUDA & Vulkan)
 unispec_on_finish(h, slot_id);
 ```
 
@@ -157,7 +158,7 @@ See **[`docs/SERVING.md`](docs/SERVING.md)** for full Dockerfiles, `TP = 2..8`, 
 |---|---|---|
 | **10,000-step continuous soak** (`379` live swaps) | `ΔVRAM = +0.000 MB`, `ΔRSS = +0.04 MB` | [`test_production_gates_6_7_8.py`](tests/test_production_gates_6_7_8.py) |
 | **Tight HBM (`--gpu-memory-utilization 0.94`)** | `0` OOMs on live online adaptation (`+0.0026 MB` post-`mount()`) | [`test_hidden_gates_1_4_5.py`](tests/test_hidden_gates_1_4_5.py) |
-| **Live HTTP SSE, correctness & chaos (`vllm serve`)** | `all_gates_passed: true` — `16/16` XGrammar `json_schema`, `--reasoning-parser`, `--enable-auto-tool-choice`, `n=4`, `logprobs=5`, `0` non-tie greedy divergences, `0` stop leaks, `24/24` `T=0.6` eval (`0.0%` delta), `12k+` ctx + aborts + Poisson QPS | [`run_v1_1_http_serving_gates.py`](benchmarks/run_v1_1_http_serving_gates.py) · [`v1_1_http_serving_gates.json`](benchmarks/artifacts/v1_1_http_serving_gates.json) |
+| **Live HTTP SSE, correctness & chaos (`vllm serve`)** | `all_gates_passed: true` — `16/16` XGrammar `json_schema`, `--reasoning-parser`, `--enable-auto-tool-choice`, `n=4`, `logprobs=5`, `3/3` greedy exact (`0` divergences), `0` stop leaks, `24/24` `T=0.6` eval (`0.0%` delta), `12k+` ctx + aborts + Poisson QPS | [`run_v1_1_http_serving_gates.py`](benchmarks/run_v1_1_http_serving_gates.py) · [`v1_1_60b_http_serving_gates.json`](benchmarks/artifacts/v1_1_60b_http_serving_gates.json) |
 | **Crash-safe, DP=8 & multi-tenant** | Atomic saves (`320` concurrent ops, `0` races), `0.0%` cross-tenant leakage, `UNISPEC_BYPASS=1` kill-switch | [`test_production_gates_6_7_8.py`](tests/test_production_gates_6_7_8.py) · [`test_hidden_gates_1_4_5.py`](tests/test_hidden_gates_1_4_5.py) |
 
 <details>
@@ -190,6 +191,8 @@ See **[`docs/SERVING.md`](docs/SERVING.md)** for full Dockerfiles, `TP = 2..8`, 
 - [`lfm3_continuous_k3_sweep.json`](benchmarks/artifacts/lfm3_continuous_k3_sweep.json)
 - [`pi_rtx3060_lfm3_ar_12unique.json`](benchmarks/artifacts/pi_rtx3060_lfm3_ar_12unique.json) · [`pi_rtx3060_lfm3_unispec_12unique.json`](benchmarks/artifacts/pi_rtx3060_lfm3_unispec_12unique.json)
 - [`qwen4_35b_sglang_dflash2.json`](benchmarks/artifacts/qwen4_35b_sglang_dflash2.json)
+- [`v1_1_60b_day0_ab.json`](benchmarks/artifacts/v1_1_60b_day0_ab.json) · [`v1_1_60b_qwen4_b1_showdown.json`](benchmarks/artifacts/v1_1_60b_qwen4_b1_showdown.json) · [`v1_1_60b_http_serving_gates.json`](benchmarks/artifacts/v1_1_60b_http_serving_gates.json)
+- [`v1_1_60b_lfm3_1p7b_fixed_batch_sweep.json`](benchmarks/artifacts/v1_1_60b_lfm3_1p7b_fixed_batch_sweep.json) · [`cuda_multislot_verify.json`](benchmarks/artifacts/cuda_multislot_verify.json)
 - [`v1_1_http_serving_gates.json`](benchmarks/artifacts/v1_1_http_serving_gates.json)
 - [`v1_1_wh32_qwen3_8b.json`](benchmarks/artifacts/v1_1_wh32_qwen3_8b.json)
 - [`v1_1_sglang_micro_tree.json`](benchmarks/artifacts/v1_1_sglang_micro_tree.json)
