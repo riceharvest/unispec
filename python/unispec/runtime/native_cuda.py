@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import ctypes
 import glob
+import logging
 import os
 from pathlib import Path
 from typing import Any
 
 import torch
+
+logger = logging.getLogger(__name__)
 
 
 _LIB_CACHE: ctypes.CDLL | None = None
@@ -33,6 +36,9 @@ def _ensure_cuda_libs_global() -> None:
         p = site_pkgs / pat
         if p.is_dir():
             search_dirs.append(str(p))
+    for sys_dir in ("/usr/local/cuda/lib64", "/usr/local/cuda/targets/x86_64-linux/lib"):
+        if os.path.isdir(sys_dir):
+            search_dirs.append(sys_dir)
     for d in search_dirs:
         for prefix in ("libcudart.so*", "libcublasLt.so*", "libcublas.so*"):
             for cand in sorted(glob.glob(os.path.join(d, prefix))):
@@ -82,7 +88,8 @@ def load_native_batch_lib() -> ctypes.CDLL | None:
             lib.unispec_batch_destroy.restype = None
             _LIB_CACHE = lib
             return lib
-        except OSError:
+        except OSError as exc:
+            logger.warning("UniSpec failed to load native CUDA batch library %s: %s", p, exc)
             continue
     return None
 

@@ -4276,10 +4276,54 @@ def _make_base_speculator_subclass() -> type:
                         (n_acc / n_prop.clamp(min=1.0)).clamp(0.0, 1.0),
                         torch.full_like(n_prop, -1.0),
                     )
-                # Zero-overhead ridge bypass when vLLM native scheduler sets `k_steps == 0`
+                # Zero-sync LiveStepCostRoofline step-time & tau accounting (per batch bucket):
+                # Uses pure-host perf_counter() + a 1-step-delayed 4-byte pinned non_blocking copy of mean(num_sampled)
+                # so there is ZERO GPU sync on the hot path and `t_spec / t_ar > tau` cleanly auto-shadows to K=0!
+                _rf_now = time.perf_counter()
+                _rf_rt = self._v2_shim.runtime
+                _rf_prev_ts = float(getattr(self, "_v2_rf_prev_ts", 0.0))
+                _rf_prev_b = int(getattr(self, "_v2_rf_prev_b", 0))
+                _rf_prev_was_spec = bool(getattr(self, "_v2_rf_prev_was_spec", False))
+                _rf_tau_pin = getattr(self, "_v2_rf_tau_pin", None)
+                if _rf_prev_ts > 0.0 and _rf_prev_b > 0 and _rf_rt.cfg.enable_roofline_guard:
+                    _rf_dt_ms = (_rf_now - _rf_prev_ts) * 1000.0
+                    if 0.2 <= _rf_dt_ms <= 250.0:
+                        _rf_tau_est = float(_rf_tau_pin[0].item()) if _rf_tau_pin is not None else 1.0
+                        if not (_rf_tau_est >= 1.0 and _rf_tau_est <= float(max_k + 1)):
+                            _rf_tau_est = 1.0
+                        _rf_rt.roofline.record_step(
+                            _rf_dt_ms,
+                            is_spec=_rf_prev_was_spec,
+                            committed_tokens=max(1, int(round(_rf_tau_est * _rf_prev_b))),
+                            batch_size=_rf_prev_b,
+                        )
+                if (
+                    num_sampled is not None
+                    and num_sampled.numel() >= num_reqs
+                    and num_reqs > 0
+                    and (self.device.type != "cuda" or not torch.cuda.is_current_stream_capturing())
+                ):
+                    if _rf_tau_pin is None:
+                        _rf_tau_pin = torch.ones((1,), dtype=torch.float32, pin_memory=(self.device.type == "cuda"))
+                        self._v2_rf_tau_pin = _rf_tau_pin
+                    _rf_tau_pin.copy_(num_sampled[:num_reqs].to(dtype=torch.float32).mean().view(1), non_blocking=True)
+                self._v2_rf_prev_ts = _rf_now
+                self._v2_rf_prev_b = num_reqs
+
+                _rf_shadow = (
+                    k_steps > 0
+                    and _rf_rt.cfg.enable_roofline_guard
+                    and _rf_rt.is_tp_master
+                    and _rf_rt.roofline.should_shadow(batch_size=num_reqs)
+                )
+
+                # Zero-overhead ridge/roofline bypass when vLLM native scheduler sets `k_steps == 0`
+                # or LiveStepCostRoofline auto-shadows to protect `>= 1.00x` Vanilla AR floor.
                 # Still shadow-observes 4 subsampled rows every 8th step (<0.02 ms amortized) so adapter warms silently!
-                if k_steps == 0:
+                if k_steps == 0 or _rf_shadow:
                     self._v2_last_was_bypass = True
+                    self._v2_rf_prev_was_spec = False
+                    self._last_binary_gate_k_per_req = [0] * num_reqs
                     sh_ctr = int(getattr(self, "_v2_shadow_ctr", 0)) + 1
                     self._v2_shadow_ctr = sh_ctr
                     if (sh_ctr % 8) == 0 and num_reqs > 0:
@@ -4292,6 +4336,7 @@ def _make_base_speculator_subclass() -> type:
                             frontier_hidden_states=h_front[:n_sh] if h_front is not None else None,
                         )
                     return torch.zeros((num_reqs, max_k), dtype=torch.long, device=self.device)
+                self._v2_rf_prev_was_spec = True
 
                 _t_obs0 = time.perf_counter()
                 if os.environ.get("UNISPEC_DEBUG_V2") == "1" and int(getattr(self, "_v2_dbg_n", 0)) < 5:

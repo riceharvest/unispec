@@ -73,20 +73,49 @@ class RuntimeConfig:
     device: str = "cuda"
 
 
-class LiveStepCostRoofline:
-    """Enforces a `>= 1.00x` Vanilla AR floor via live `t_spec / t_ar` vs. rolling `tau` auto-shadowing."""
+class _RooflineBucket:
+    __slots__ = ("t_ar_ms", "t_spec_ms", "ar_samples", "spec_samples", "rolling_tau", "auto_shadow", "shadow_steps")
 
-    def __init__(self, *, margin: float = 1.03, min_samples: int = 8, probe_interval: int = 32) -> None:
-        self.margin = float(margin)
-        self.min_samples = int(min_samples)
-        self.probe_interval = max(1, int(probe_interval))
+    def __init__(self) -> None:
         self.t_ar_ms: float = 0.0
         self.t_spec_ms: float = 0.0
         self.ar_samples: int = 0
         self.spec_samples: int = 0
         self.rolling_tau: float = 1.5
         self.auto_shadow: bool = False
-        self._shadow_steps: int = 0
+        self.shadow_steps: int = 0
+
+
+class LiveStepCostRoofline:
+    """Enforces a `>= 1.00x` Vanilla AR floor per batch bucket via live `t_spec / t_ar` vs. rolling `tau` auto-shadowing."""
+
+    _BUCKETS = (1, 4, 8, 16, 32, 64, 128)
+
+    def __init__(self, *, margin: float = 1.03, min_samples: int = 8, probe_interval: int = 32) -> None:
+        self.margin = float(margin)
+        self.min_samples = int(min_samples)
+        self.probe_interval = max(1, int(probe_interval))
+        self._buckets: dict[int, _RooflineBucket] = {}
+        self._last_bucket: int = 1
+        self._cal_ar_target: int = max(3, min(4, self.min_samples))
+        self._global_t_ar_ms: float = 0.0
+        self._global_ar_samples: int = 0
+
+    @classmethod
+    def _bucket_for(cls, batch_size: int) -> int:
+        b = max(1, int(batch_size))
+        for cap in cls._BUCKETS:
+            if b <= cap:
+                return cap
+        return cls._BUCKETS[-1]
+
+    def _get(self, batch_size: int = 1) -> _RooflineBucket:
+        bk = self._bucket_for(batch_size)
+        st = self._buckets.get(bk)
+        if st is None:
+            st = _RooflineBucket()
+            self._buckets[bk] = st
+        return st
 
     def record_step(
         self,
@@ -98,41 +127,91 @@ class LiveStepCostRoofline:
     ) -> None:
         if step_ms <= 0.0:
             return
+        bk = self._bucket_for(batch_size)
+        self._last_bucket = bk
+        st = self._get(bk)
         ema = 0.15
         if is_spec:
-            self.t_spec_ms = step_ms if self.spec_samples == 0 else (1.0 - ema) * self.t_spec_ms + ema * step_ms
-            self.spec_samples += 1
+            st.t_spec_ms = step_ms if st.spec_samples == 0 else (1.0 - ema) * st.t_spec_ms + ema * step_ms
+            st.spec_samples += 1
             tau_obs = float(max(1, committed_tokens)) / float(max(1, batch_size))
-            self.rolling_tau = tau_obs if self.spec_samples == 1 else (1.0 - ema) * self.rolling_tau + ema * tau_obs
+            st.rolling_tau = tau_obs if st.spec_samples == 1 else (1.0 - ema) * st.rolling_tau + ema * tau_obs
         else:
-            self.t_ar_ms = step_ms if self.ar_samples == 0 else (1.0 - ema) * self.t_ar_ms + ema * step_ms
-            self.ar_samples += 1
+            st.t_ar_ms = step_ms if st.ar_samples == 0 else (1.0 - ema) * st.t_ar_ms + ema * step_ms
+            st.ar_samples += 1
+            self._global_t_ar_ms = (
+                step_ms if self._global_ar_samples == 0 else (1.0 - ema) * self._global_t_ar_ms + ema * step_ms
+            )
+            self._global_ar_samples += 1
 
-        if self.ar_samples >= self.min_samples and self.spec_samples >= self.min_samples:
-            ratio = self.t_spec_ms / max(1e-3, self.t_ar_ms)
-            self.auto_shadow = self.rolling_tau < (self.margin * ratio)
+        eff_ar_samples = st.ar_samples if st.ar_samples >= self._cal_ar_target else self._global_ar_samples
+        eff_t_ar = st.t_ar_ms if st.ar_samples >= self._cal_ar_target else self._global_t_ar_ms
+        if eff_ar_samples >= self._cal_ar_target and st.spec_samples >= self.min_samples and eff_t_ar > 0.0:
+            ratio = st.t_spec_ms / max(1e-3, eff_t_ar)
+            st.auto_shadow = st.rolling_tau < (self.margin * ratio)
 
-    def should_shadow(self) -> bool:
-        if not self.auto_shadow:
+    def should_shadow(self, batch_size: int | None = None) -> bool:
+        bk = self._last_bucket if batch_size is None else self._bucket_for(batch_size)
+        st = self._buckets.get(bk)
+        if st is None:
             return False
-        self._shadow_steps += 1
-        if (self._shadow_steps % self.probe_interval) == 0:
+        # One-time 4-step AR baseline calibration per batch bucket once min_samples spec steps exist
+        eff_ar = st.ar_samples if batch_size is not None else max(st.ar_samples, self._global_ar_samples)
+        if st.spec_samples >= self.min_samples and eff_ar < self._cal_ar_target and not st.auto_shadow:
+            return True
+        if not st.auto_shadow:
+            return False
+        st.shadow_steps += 1
+        if (st.shadow_steps % self.probe_interval) == 0:
             return False
         return True
 
     @property
+    def t_ar_ms(self) -> float:
+        st = self._get(self._last_bucket)
+        return st.t_ar_ms if st.ar_samples > 0 else self._global_t_ar_ms
+
+    @property
+    def t_spec_ms(self) -> float:
+        return self._get(self._last_bucket).t_spec_ms
+
+    @property
+    def ar_samples(self) -> int:
+        st = self._get(self._last_bucket)
+        return st.ar_samples if st.ar_samples > 0 else self._global_ar_samples
+
+    @property
+    def spec_samples(self) -> int:
+        return self._get(self._last_bucket).spec_samples
+
+    @property
+    def rolling_tau(self) -> float:
+        return self._get(self._last_bucket).rolling_tau
+
+    @property
+    def auto_shadow(self) -> bool:
+        return self._get(self._last_bucket).auto_shadow
+
+    @auto_shadow.setter
+    def auto_shadow(self, val: bool) -> None:
+        b = bool(val)
+        self._get(self._last_bucket).auto_shadow = b
+        for st in self._buckets.values():
+            st.auto_shadow = b
+
+    @property
     def step_ratio(self) -> float:
-        if self.ar_samples == 0 or self.spec_samples == 0:
+        st = self._get(self._last_bucket)
+        eff_ar = st.t_ar_ms if st.ar_samples > 0 else self._global_t_ar_ms
+        if eff_ar <= 0.0 or st.spec_samples == 0:
             return 1.0
-        return self.t_spec_ms / max(1e-3, self.t_ar_ms)
+        return st.t_spec_ms / max(1e-3, eff_ar)
 
     def reset(self) -> None:
-        self.t_ar_ms = 0.0
-        self.t_spec_ms = 0.0
-        self.ar_samples = 0
-        self.spec_samples = 0
-        self.rolling_tau = 1.5
-        self.auto_shadow = False
+        self._buckets.clear()
+        self._last_bucket = 1
+        self._global_t_ar_ms = 0.0
+        self._global_ar_samples = 0
         self._shadow_steps = 0
 
 
@@ -1063,7 +1142,7 @@ class UniSpecRuntime:
             return out
 
         # Gate 8 + LiveStepCostRoofline auto-shadow guard (SPMD-safe: still broadcasts -1s to TP ranks!)
-        if self.is_bypass_active() or (self.cfg.enable_roofline_guard and self.roofline.should_shadow()):
+        if self.is_bypass_active() or (self.cfg.enable_roofline_guard and self.roofline.should_shadow(batch_size=B)):
             out = torch.full((B, K), -1, dtype=torch.int32, device=self.device)
             if self.tp_group is not None and dist.is_initialized():
                 dist.broadcast(out, src=self.tp_src_rank, group=self.tp_group)

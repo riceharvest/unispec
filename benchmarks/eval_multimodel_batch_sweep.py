@@ -215,16 +215,17 @@ def run_worker(args: argparse.Namespace) -> None:
         rt = None
 
     online_log: dict[str, Any] = {}
-    if args.mode == "unispec_online_gear2" and rt is not None:
-        # Pure LIVE online Gear-1 + Gear-2 w2-LoRA self-learning (ZERO offline pre-bake!)
-        rt.cfg.enable_online_training = True
-        rt.cfg.replay.enable_gear2_w2_lora = True
-        rt.cfg.replay.gear2_start_step = 40
-        rt.cfg.replay.gear2_every_n_steps = 3
+    if args.mode == "unispec_online_gear2":
+        # Pure LIVE online Gear-1 + Gear-2 w2-LoRA self-learning (works both in-proc and under SyncMPClient!)
+        if rt is not None:
+            rt.cfg.enable_online_training = True
+            rt.cfg.replay.enable_gear2_w2_lora = True
+            rt.cfg.replay.gear2_start_step = 40
+            rt.cfg.replay.gear2_every_n_steps = 3
         sp_warm = SamplingParams(temperature=0.0, max_tokens=64, ignore_eos=True)
         train_prompts = build_mixed_prompts(int(args.online_prompts), seed_offset=1000)
         t_ol0 = time.perf_counter()
-        # Stream in micro-batches of 4 for fast online climb (~20s)
+        # Stream in micro-batches of 4 for fast online climb (~15-20s)
         eng = llm.llm_engine
         early_toks = early_steps = late_toks = late_steps = 0
         n_p = len(train_prompts)
@@ -246,7 +247,7 @@ def run_worker(args: argparse.Namespace) -> None:
             elif s_i >= n_p - 12:
                 late_toks += tk_c
                 late_steps += st_c * len(chunk)
-        if rt.trainer is not None:
+        if rt is not None and rt.trainer is not None:
             rt.trainer.wait_idle()
             rt.trainer.maybe_swap_live_weights()
             if rt._native is not None and rt.core is not None:
@@ -257,15 +258,15 @@ def run_worker(args: argparse.Namespace) -> None:
             "online_wall_s": round(ol_s, 1),
             "early_tau": round(early_toks / max(1, early_steps), 3),
             "late_tau": round(late_toks / max(1, late_steps), 3),
-            "train_steps_done": int(rt.trainer._train_steps_done) if rt.trainer is not None else 0,
-            "gear2_trained": bool(rt.trainer._g2_trained) if rt.trainer is not None else False,
-            "swaps_applied": int(rt.trainer._swaps_applied) if rt.trainer is not None else 0,
-            "ema_count": int(rt.core.bridge.ema_count.item()) if (rt.core and rt.core.bridge) else 0,
-            "native_cuda_batch": bool(rt._native is not None),
+            "train_steps_done": int(rt.trainer._train_steps_done) if (rt is not None and rt.trainer is not None) else -1,
+            "gear2_trained": bool(rt.trainer._g2_trained) if (rt is not None and rt.trainer is not None) else None,
+            "swaps_applied": int(rt.trainer._swaps_applied) if (rt is not None and rt.trainer is not None) else -1,
+            "ema_count": int(rt.core.bridge.ema_count.item()) if (rt is not None and rt.core and rt.core.bridge) else -1,
+            "native_cuda_batch": bool(rt._native is not None) if rt is not None else None,
         }
         print(f"  [Online Gear-2 Self-Learn] {online_log}", flush=True)
-        # Freeze steady-state training during timed batch sweep so all B=1..64 see identical converged weights
-        rt.cfg.enable_online_training = False
+        if rt is not None:
+            rt.cfg.enable_online_training = False
     elif args.mode == "unispec_warm_gear2" and rt is not None:
         rt.cfg.enable_online_training = False
         if rt._native is not None and rt.core is not None:
