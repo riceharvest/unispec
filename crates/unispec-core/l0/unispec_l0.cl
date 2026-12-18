@@ -1,7 +1,6 @@
-// Native Intel Level-Zero (Xe2 / Arc / Battlemage) kernels for Core1DS2-50M (`--features levelzero`).
-// Compiled via `ocloc compile -spv_only` to portable SPIR-V and loaded with `zeModuleCreate`.
-
-#pragma OPENCL EXTENSION cl_khr_subgroups : enable
+// Native Intel Level-Zero (Xe2 / Arc / Battlemage) B-parallel kernels for Core1DS2-50M (`--features levelzero`).
+// Every kernel uses `get_group_id(1)` as batch index `b` so B=1..8 concurrent slots share the
+// exact same 48 MB L2-resident weights in ONE single pre-recorded Level-Zero command list!
 
 inline float d_sigmoid(float x) { return 1.0f / (1.0f + native_exp(-x)); }
 inline float d_silu(float x) { return x / (1.0f + native_exp(-x)); }
@@ -14,8 +13,32 @@ inline float dot4_i8(int pk, float4 xv) {
     return fma(q0, xv.x, fma(q1, xv.y, fma(q2, xv.z, q3 * xv.w)));
 }
 
-// 1. Vectorized W8A32 GEMV: 16 int8 weights (int4) + 4x float4 activations per iteration.
-// 1 subgroup (16 lanes on Xe2) per output row; 8 rows per 128-thread workgroup.
+// 0. Batched slot state load (dir=0: d_slot_states[slot_ids[b]] -> d_act[b]) or save (dir=1: d_act[b] -> d_slot_states[slot_ids[b]]).
+__kernel void slot_copy(
+    __global float* slot_states,
+    __global float* act_buf,
+    __global const int* slot_ids,
+    uint slot_floats,
+    uint act_stride,
+    uint comm_off,
+    uint dir
+) {
+    uint b = get_group_id(1);
+    uint i = get_global_id(0);
+    if (i >= slot_floats) return;
+    int sid = slot_ids[b];
+    if (sid < 0 || sid >= 64) return;
+    uint s_idx = (uint)sid * slot_floats + i;
+    uint a_idx = b * act_stride + comm_off + i;
+    if (dir == 0u) {
+        act_buf[a_idx] = slot_states[s_idx];
+    } else {
+        slot_states[s_idx] = act_buf[a_idx];
+    }
+}
+
+// 1. Batched vectorized W8A32 GEMV: 16 int8 weights (int4) + 4x float4 activations.
+// Grid: { (out_dim + 7) / 8, B, 1 }, Local: { 128, 1, 1 } (SIMD16 -> 8 rows/WG).
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void gemv_w8(
     __global const int4* w_q16,
@@ -25,20 +48,23 @@ __kernel void gemv_w8(
     __global float* out_buf,
     uint out_dim,
     uint in_dim,
-    uint w_off,    // in int32 elements (multiple of 4)
+    uint w_off,
     uint s_off,
-    uint x_off,    // in float elements (multiple of 4)
+    uint x_off,
     uint b_off,
     uint out_off,
-    uint flags     // bit 0: has_bias, bit 1: add_residual
+    uint flags,
+    uint act_stride
 ) {
+    uint b = get_group_id(1);
     uint sub_per_wg = get_local_size(0) / get_sub_group_size();
     uint row = get_group_id(0) * sub_per_wg + get_sub_group_id();
     if (row >= out_dim) return;
 
+    uint a_base = b * act_stride;
     uint n16 = in_dim >> 4;
     uint row_w16 = (w_off >> 2) + row * n16;
-    uint x_base4 = x_off >> 2;
+    uint x_base4 = (a_base + x_off) >> 2;
     float sum = 0.0f;
     for (uint i = get_sub_group_local_id(); i < n16; i += get_sub_group_size()) {
         int4 pk4 = w_q16[row_w16 + i];
@@ -52,12 +78,12 @@ __kernel void gemv_w8(
     if (get_sub_group_local_id() == 0u) {
         float v = sum * w_scale[s_off + row];
         if ((flags & 1u) != 0u) v += bias_in[b_off + row];
-        if ((flags & 2u) != 0u) v += out_buf[out_off + row];
-        out_buf[out_off + row] = v;
+        if ((flags & 2u) != 0u) v += out_buf[a_base + out_off + row];
+        out_buf[a_base + out_off + row] = v;
     }
 }
 
-// 2. Vectorized FP32 GEMV for ByteHead & OnlineAdapter matrices.
+// 2. Batched vectorized FP32 GEMV for ByteHead & OnlineAdapter matrices.
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void gemv_f32(
     __global const float4* w_v4,
@@ -71,16 +97,19 @@ __kernel void gemv_f32(
     uint x_off,
     uint b_off,
     uint out_off,
-    uint flags // bit 0: has_bias, bit 1: add_residual, bit 2: silu, bit 3: tanh, bit 4: add_x_eye, bit 5: skip_if_done
+    uint flags,
+    uint act_stride
 ) {
-    if ((flags & 32u) != 0u && state_i[3] != 0) return;
+    uint b = get_group_id(1);
+    if ((flags & 32u) != 0u && state_i[b * 32u + 3u] != 0) return;
     uint sub_per_wg = get_local_size(0) / get_sub_group_size();
     uint row = get_group_id(0) * sub_per_wg + get_sub_group_id();
     if (row >= out_dim) return;
 
+    uint a_base = b * act_stride;
     uint n4 = in_dim >> 2;
     uint row_w4 = (w_off >> 2) + row * n4;
-    uint x_base4 = x_off >> 2;
+    uint x_base4 = (a_base + x_off) >> 2;
     float sum = 0.0f;
     for (uint i = get_sub_group_local_id(); i < n4; i += get_sub_group_size()) {
         float4 wv = w_v4[row_w4 + i];
@@ -91,20 +120,20 @@ __kernel void gemv_f32(
     if (get_sub_group_local_id() == 0u) {
         float v = sum;
         if ((flags & 1u) != 0u) v += bias_in[b_off + row];
-        if ((flags & 2u) != 0u) v += out_buf[out_off + row];
+        if ((flags & 2u) != 0u) v += out_buf[a_base + out_off + row];
         if ((flags & 16u) != 0u) {
-            uint xi = x_off + row;
+            uint xi = a_base + x_off + row;
             float4 xv = x_v4[xi >> 2];
             uint lane = xi & 3u;
             v += (lane == 0u) ? xv.x : ((lane == 1u) ? xv.y : ((lane == 2u) ? xv.z : xv.w));
         }
         if ((flags & 4u) != 0u) v = d_silu(v);
         if ((flags & 8u) != 0u) v = tanh(v);
-        out_buf[out_off + row] = v;
+        out_buf[a_base + out_off + row] = v;
     }
 }
 
-// 3. Single-WG RMSNorm (mode 0) & Bridge EMA-norm + RMSNorm (mode 1).
+// 3. Batched single-WG RMSNorm (mode 0) & Bridge EMA-norm + RMSNorm (mode 1).
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void rmsnorm(
     __global const float* x_in,
@@ -117,19 +146,22 @@ __kernel void rmsnorm(
     uint w_off,
     uint out_off,
     uint mode,
-    uint flags
+    uint flags,
+    uint act_stride
 ) {
     __local float s_sub[16];
+    uint b = get_group_id(1);
+    uint a_base = b * act_stride;
     uint tid = get_local_id(0);
     float ss = 0.0f;
     if (mode == 0u) {
         for (uint i = tid; i < n; i += 256u) {
-            float v = x_in[x_off + i];
+            float v = x_in[a_base + x_off + i];
             ss = fma(v, v, ss);
         }
     } else {
         for (uint i = tid; i < n; i += 256u) {
-            float v = x_in[x_off + i];
+            float v = x_in[a_base + x_off + i];
             if (isnan(v) || isinf(v)) v = 0.0f;
             v = clamp(v, -1e4f, 1e4f);
             float std_v = sqrt(fmax(ema_var[i], 1e-6f)) + 1e-4f;
@@ -151,23 +183,23 @@ __kernel void rmsnorm(
     float inv = s_sub[0];
     if (mode == 0u) {
         for (uint i = tid; i < n; i += 256u) {
-            float v = x_in[x_off + i] * inv;
+            float v = x_in[a_base + x_off + i] * inv;
             if ((flags & 1u) != 0u) v *= w_in[w_off + i];
-            out_buf[out_off + i] = v;
+            out_buf[a_base + out_off + i] = v;
         }
     } else {
         for (uint i = tid; i < n; i += 256u) {
-            float v = x_in[x_off + i];
+            float v = x_in[a_base + x_off + i];
             if (isnan(v) || isinf(v)) v = 0.0f;
             v = clamp(v, -1e4f, 1e4f);
             float std_v = sqrt(fmax(ema_var[i], 1e-6f)) + 1e-4f;
             float hs = (v - ema_mu[i]) / std_v;
-            out_buf[out_off + i] = hs * inv;
+            out_buf[a_base + out_off + i] = hs * inv;
         }
     }
 }
 
-// 4. Fused elementwise ops (GRU gates, SwiGLU, int8 embed, bridge delta, sub-byte gather, copy).
+// 4. Batched elementwise ops.
 __kernel void elem_ops(
     __global float* buf_a,
     __global float* buf_b,
@@ -183,30 +215,31 @@ __kernel void elem_ops(
     uint off_c,
     uint off_d,
     uint p0,
-    uint p1
+    uint p1,
+    uint act_stride
 ) {
+    uint b = get_group_id(1);
     uint i = get_global_id(0);
     if (i >= n) return;
+    uint a_base = b * act_stride;
+    uint si_base = b * 32u;
 
     if (mode == 0u) {
-        // GRU gates: buf_a=gi, buf_b=gh, buf_c=h, buf_d=x (add residual if p0!=0)
-        float r = d_sigmoid(buf_a[off_a + i] + buf_b[off_b + i]);
-        float z = d_sigmoid(buf_a[off_a + n + i] + buf_b[off_b + n + i]);
-        float nn = tanh(buf_a[off_a + 2u * n + i] + r * buf_b[off_b + 2u * n + i]);
-        float h_old = buf_c[off_c + i];
+        float r = d_sigmoid(buf_a[a_base + off_a + i] + buf_b[a_base + off_b + i]);
+        float z = d_sigmoid(buf_a[a_base + off_a + n + i] + buf_b[a_base + off_b + n + i]);
+        float nn = tanh(buf_a[a_base + off_a + 2u * n + i] + r * buf_b[a_base + off_b + 2u * n + i]);
+        float h_old = buf_c[a_base + off_c + i];
         float h_new = nn + z * (h_old - nn);
-        buf_c[off_c + i] = h_new;
+        buf_c[a_base + off_c + i] = h_new;
         if (p0 != 0u) {
-            buf_d[off_d + i] += h_new;
+            buf_d[a_base + off_d + i] += h_new;
         }
     } else if (mode == 1u) {
-        // SwiGLU: buf_a=gu[2*n], buf_b=act[n]
-        float g = buf_a[off_a + i];
-        float u = buf_a[off_a + n + i];
-        buf_b[off_b + i] = d_silu(g) * u;
+        float g = buf_a[a_base + off_a + i];
+        float u = buf_a[a_base + off_a + n + i];
+        buf_b[a_base + off_b + i] = d_silu(g) * u;
     } else if (mode == 2u) {
-        // Embed Q8 lookup: tok = int_buf[p0], vocab_size = p1, out = buf_a[off_a + i]
-        int tid = int_buf[p0];
+        int tid = int_buf[si_base + p0];
         if (tid < 0) tid = 0;
         if (tid >= (int)p1) tid = (int)p1 - 1;
         uint n4 = n >> 2;
@@ -214,86 +247,91 @@ __kernel void elem_ops(
         int pk = e_q8[word_idx];
         int shift = (int)((i & 3u) << 3);
         float q = (float)((char)((pk >> shift) & 0xFF));
-        buf_a[off_a + i] = q * e_scale[tid];
+        buf_a[a_base + off_a + i] = q * e_scale[tid];
     } else if (mode == 3u) {
-        // Add bridge delta: buf_a=z, buf_b=deltas, buf_c=z_step, int_buf[17]=has_h, int_buf[18]=ema_ge_256
-        float v = buf_a[off_a + i];
-        if (int_buf[17] != 0 && int_buf[18] != 0) {
-            v += buf_b[off_b + p0 * n + i] * 0.0625f;
+        float v = buf_a[a_base + off_a + i];
+        if (int_buf[si_base + 17u] != 0 && int_buf[si_base + 18u] != 0) {
+            v += buf_b[a_base + off_b + p0 * n + i] * 0.0625f;
         }
-        buf_c[off_c + i] = v;
+        buf_c[a_base + off_c + i] = v;
     } else if (mode == 4u) {
-        // Gather sub_byte_emb: buf_a=sub_byte_emb, buf_b=z_proj, buf_c=out, int_buf[p0]=cur_b_in, p1=every_step_z
-        int b = int_buf[p0];
-        if (b < 0 || b > 258) b = 258;
-        float v = buf_a[off_a + (uint)b * n + i];
+        // buf_a is static d_w_f32 (NOT offset by a_base!), buf_b/buf_c are d_act
+        int bi = int_buf[si_base + p0];
+        if (bi < 0 || bi > 258) bi = 258;
+        float v = buf_a[off_a + (uint)bi * n + i];
         if (p1 != 0u) {
-            v += buf_b[off_b + i];
+            v += buf_b[a_base + off_b + i];
         }
-        buf_c[off_c + i] = v;
+        buf_c[a_base + off_c + i] = v;
     } else if (mode == 5u) {
-        buf_b[off_b + i] = buf_a[off_a + i];
+        buf_b[a_base + off_b + i] = buf_a[a_base + off_a + i];
     }
 }
 
-// 5. Single-thread VocabByteTrie init (mode 0), step (mode 1), finalize (mode 2) with native 64-bit Knuth hash.
+// 5. Batched VocabByteTrie init (mode 0), step (mode 1), finalize (mode 2).
+// Grid: { 1, B, 1 }, Local: { 1, 1, 1 }.
 __kernel void trie_walk(
-    __global const float* logits,
+    __global const float* act_buf,
     __global const int* trie_tok,
     __global const uint* trie_child_bits,
     __global const ulong* edge_keys,
     __global const int* edge_vals,
     __global int* state_i,
     __global float* state_f,
+    uint logits_off,
+    uint act_stride,
     uint mode,
     uint step_idx,
     uint hash_mask,
     uint max_probe,
     int primary_eos_id
 ) {
+    uint b = get_group_id(1);
+    __global const float* logits = act_buf + b * act_stride + logits_off;
+    __global int* si = state_i + b * 32u;
+    __global float* sf = state_f + b * 16u;
+
     if (mode == 0u) {
-        state_i[0] = 0;    // cur_node
-        state_i[1] = 258;  // cur_b_in
-        state_i[2] = -1;   // deepest_tok
-        state_i[3] = 0;    // done_flag
-        state_i[4] = 0;    // out_tok
-        state_i[5] = 0;    // byte_steps
-        state_f[0] = 0.0f; // log_p_tok
-        // Instant Tier-1 bypass: set done_flag=1 so ByteHead walk GEMVs skip immediately!
-        int t1_len = state_i[6];
-        if ((int)step_idx < t1_len && state_i[7 + step_idx] >= 0) {
-            state_i[3] = 1;
+        si[0] = 0;
+        si[1] = 258;
+        si[2] = -1;
+        si[3] = 0;
+        si[4] = 0;
+        si[5] = 0;
+        sf[0] = 0.0f;
+        int t1_len = si[6];
+        if ((int)step_idx < t1_len && si[7 + step_idx] >= 0) {
+            si[3] = 1;
         }
         return;
     }
 
     if (mode == 2u) {
-        int t = state_i[4];
-        float lp = state_f[0];
-        if (state_i[3] == 0) {
-            int nt = trie_tok[state_i[0]];
-            t = (nt >= 0) ? nt : ((state_i[2] >= 0) ? state_i[2] : 0);
+        int t = si[4];
+        float lp = sf[0];
+        if (si[3] == 0) {
+            int nt = trie_tok[si[0]];
+            t = (nt >= 0) ? nt : ((si[2] >= 0) ? si[2] : 0);
         }
-        int steps = max(state_i[5], 1);
+        int steps = max(si[5], 1);
         float norm_lp = lp / pow((float)steps, 0.7f);
-        int t1_len = state_i[6];
+        int t1_len = si[6];
         if ((int)step_idx < t1_len) {
-            int t1_tok = state_i[7 + step_idx];
+            int t1_tok = si[7 + step_idx];
             if (t1_tok >= 0) {
                 t = t1_tok;
                 norm_lp = 0.0f;
             }
         }
-        state_i[4] = t;
-        state_i[12 + step_idx] = t;
-        state_f[1 + step_idx] = norm_lp;
+        si[4] = t;
+        si[12 + step_idx] = t;
+        sf[1 + step_idx] = norm_lp;
         return;
     }
 
-    // mode == 1: single trie walk step
-    if (state_i[3] != 0) return;
-    int node = state_i[0];
-    state_i[5] += 1;
+    if (si[3] != 0) return;
+    int node = si[0];
+    si[5] += 1;
 
     float best_val = -1e30f;
     int best_idx = 256;
@@ -302,11 +340,11 @@ __kernel void trie_walk(
         uint bits = trie_child_bits[base + w];
         while (bits != 0u) {
             int tz = ctz(bits);
-            int b = (int)(w << 5) + tz;
-            float v = logits[b];
+            int ch = (int)(w << 5) + tz;
+            float v = logits[ch];
             if (v > best_val) {
                 best_val = v;
-                best_idx = b;
+                best_idx = ch;
             }
             bits &= (bits - 1u);
         }
@@ -332,24 +370,24 @@ __kernel void trie_walk(
         uint bits = trie_child_bits[base + w];
         while (bits != 0u) {
             int tz = ctz(bits);
-            int b = (int)(w << 5) + tz;
-            sum_exp += native_exp(logits[b] - best_val);
+            int ch = (int)(w << 5) + tz;
+            sum_exp += native_exp(logits[ch] - best_val);
             bits &= (bits - 1u);
         }
     }
     if (node_tok >= 0) sum_exp += native_exp(logits[256] - best_val);
     if (node == 0 && primary_eos_id >= 0) sum_exp += native_exp(logits[257] - best_val);
-    state_f[0] -= log(fmax(sum_exp, 1.0f));
+    sf[0] -= log(fmax(sum_exp, 1.0f));
 
     if (best_idx == 257 && node == 0 && primary_eos_id >= 0) {
-        state_i[4] = primary_eos_id;
-        state_i[3] = 1;
+        si[4] = primary_eos_id;
+        si[3] = 1;
         return;
     }
     if (best_idx == 256) {
-        int t = (node_tok >= 0) ? node_tok : ((state_i[2] >= 0) ? state_i[2] : 0);
-        state_i[4] = t;
-        state_i[3] = 1;
+        int t = (node_tok >= 0) ? node_tok : ((si[2] >= 0) ? si[2] : 0);
+        si[4] = t;
+        si[3] = 1;
         return;
     }
 
@@ -366,13 +404,13 @@ __kernel void trie_walk(
         slot = (slot + 1u) & hash_mask;
     }
     if (nxt >= 0) {
-        state_i[0] = nxt;
+        si[0] = nxt;
         int nt = trie_tok[nxt];
-        if (nt >= 0) state_i[2] = nt;
-        state_i[1] = best_idx;
+        if (nt >= 0) si[2] = nt;
+        si[1] = best_idx;
     } else {
-        int t = (node_tok >= 0) ? node_tok : ((state_i[2] >= 0) ? state_i[2] : 0);
-        state_i[4] = t;
-        state_i[3] = 1;
+        int t = (node_tok >= 0) ? node_tok : ((si[2] >= 0) ? si[2] : 0);
+        si[4] = t;
+        si[3] = 1;
     }
 }

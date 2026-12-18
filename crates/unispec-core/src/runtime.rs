@@ -1515,6 +1515,177 @@ impl NativeUniSpecRuntime {
         td
     }
 
+    /// True B-parallel batched proposal across concurrent slots (single GPU launch on Level-Zero).
+    pub fn propose_batch(
+        &mut self,
+        slot_ids: &[i32],
+        k_max: usize,
+        out_drafts: &mut [i32],
+        out_k_eff: &mut [usize],
+    ) {
+        let batch_size = slot_ids.len().min(out_k_eff.len());
+        let k = k_max.min(K_HORIZONS);
+        if batch_size == 0 || k == 0 || out_drafts.len() < batch_size * k_max {
+            for ke in out_k_eff.iter_mut().take(batch_size) {
+                *ke = 0;
+            }
+            return;
+        }
+
+        #[cfg(feature = "levelzero")]
+        if batch_size >= 2 && self.l0.is_some() {
+            let d_u = self.core.dims.d_u;
+            let adapter = self.trainer.snapshot_live();
+            let (cur_swaps, _, cur_ema_c, _) = self.trainer.stats();
+            let is_cold = self.enable_shadow_cold
+                && ((!self.has_warm_adapter && (cur_ema_c < 256 || cur_swaps < 15))
+                    || self.alpha_ema < 0.25);
+            let live_tok_per_ms = (self.tok_per_round_ema / self.round_ms_ema.max(0.5)).clamp(0.01, 1.0);
+            let tail_thresh = (live_tok_per_ms * 0.85).clamp(0.15, 0.28);
+
+            let mut gpu_b_idx: Vec<usize> = Vec::with_capacity(batch_size);
+            let mut gpu_sids: Vec<i32> = Vec::with_capacity(batch_size);
+            let mut gpu_h_ptrs: Vec<*const f32> = Vec::with_capacity(batch_size);
+            let mut gpu_t1_bufs: Vec<i32> = Vec::with_capacity(batch_size * K_HORIZONS);
+            let mut gpu_t1_lens: Vec<i32> = Vec::with_capacity(batch_size);
+
+            for b in 0..batch_size {
+                let slot_id = slot_ids[b];
+                out_k_eff[b] = 0;
+                if slot_id < 0 || (slot_id as usize) >= self.slots.len() || (slot_id as usize) >= MAX_L0_SLOTS {
+                    continue;
+                }
+                let sid = slot_id as usize;
+                let mut t1_buf = [-1i32; K_HORIZONS];
+                let mut t1_len = if self.enable_tier1 {
+                    self.slots[sid].propose_tier1(k, &mut t1_buf)
+                } else {
+                    0
+                };
+                if self.enable_tier1 && t1_len == 0 && !self.workspace_tokens.is_empty() {
+                    t1_len = Self::propose_workspace_tier1(&self.slots[sid].hist, &self.workspace_tokens, k, &mut t1_buf);
+                }
+                if t1_len >= k {
+                    let dst = &mut out_drafts[b * k_max..b * k_max + k];
+                    dst.copy_from_slice(&t1_buf[..k]);
+                    let mut k_eff = k;
+                    if self.enable_episodic_cache {
+                        for j in 0..k_eff {
+                            if let Some(ctx3) = Self::trailing_3gram(&self.slots[sid].hist, &dst[..j]) {
+                                if let Some(corr) = self.episodic_cache.lookup(ctx3, dst[j]) {
+                                    dst[j] = corr;
+                                    k_eff = j + 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    self.slots[sid].last_drafts[..k_eff].copy_from_slice(&dst[..k_eff]);
+                    self.slots[sid].last_draft_k = k_eff;
+                    out_k_eff[b] = k_eff;
+                    continue;
+                }
+                if is_cold && t1_len == 0 && cur_ema_c < 256 {
+                    self.slots[sid].last_draft_k = 0;
+                    out_k_eff[b] = 0;
+                    continue;
+                }
+                gpu_b_idx.push(b);
+                gpu_sids.push(slot_id);
+                let h_ptr = if self.slots[sid].has_h && self.hidden_dim > 0 {
+                    self.slots[sid].last_h.as_ptr()
+                } else {
+                    std::ptr::null()
+                };
+                gpu_h_ptrs.push(h_ptr);
+                gpu_t1_bufs.extend_from_slice(&t1_buf);
+                gpu_t1_lens.push(t1_len as i32);
+            }
+
+            let nb = gpu_b_idx.len();
+            if nb > 0 {
+                let mut raw_drafts = vec![0i32; nb * k];
+                let mut raw_logps = vec![0.0f32; nb * k];
+                let mut raw_z_effs = vec![0.0f32; nb * k * d_u];
+                if let Some(ref mut l) = self.l0 {
+                    l.sync_adapter_if_needed(&adapter, cur_swaps);
+                    l.propose_batch_with_conf(
+                        &gpu_sids,
+                        k,
+                        &gpu_h_ptrs,
+                        &gpu_t1_bufs,
+                        &gpu_t1_lens,
+                        &mut raw_drafts,
+                        &mut raw_logps,
+                        &mut raw_z_effs,
+                    );
+                }
+
+                for gi in 0..nb {
+                    let b = gpu_b_idx[gi];
+                    let sid = gpu_sids[gi] as usize;
+                    let t1_len = gpu_t1_lens[gi] as usize;
+                    let t1_slice = &gpu_t1_bufs[gi * K_HORIZONS..(gi + 1) * K_HORIZONS];
+                    let dst = &mut out_drafts[b * k_max..b * k_max + k];
+                    dst.copy_from_slice(&raw_drafts[gi * k..(gi + 1) * k]);
+
+                    let mut k_eff = 0usize;
+                    let mut cum_s = 1.0f32;
+                    let mut truncated = false;
+                    let mut skipped_cold = false;
+                    for j in 0..k {
+                        let z_off = (gi * k + j) * d_u;
+                        let z_j = &raw_z_effs[z_off..z_off + d_u];
+                        let (s_j, logit_p) = self.conf_head.score(j, raw_logps[gi * k + j], z_j);
+                        self.slots[sid].last_draft_logit_p[j] = logit_p;
+                        self.slots[sid].last_draft_z_eff[j * d_u..(j + 1) * d_u].copy_from_slice(z_j);
+                        let is_t1 = j < t1_len && t1_slice[j] >= 0;
+                        if j == 0 && is_cold && !is_t1 && s_j < 0.60 {
+                            self.slots[sid].last_draft_k = 0;
+                            out_k_eff[b] = 0;
+                            skipped_cold = true;
+                            break;
+                        }
+                        if j >= 1 && !is_t1 && (cum_s * s_j < tail_thresh) {
+                            truncated = true;
+                            break;
+                        }
+                        cum_s *= s_j;
+                        k_eff += 1;
+                    }
+                    if skipped_cold {
+                        continue;
+                    }
+                    if truncated && k_eff < k {
+                        self.conf_probe_counter = self.conf_probe_counter.wrapping_add(1);
+                        if self.conf_probe_counter % 10 == 0 {
+                            k_eff += 1;
+                        }
+                    }
+                    if self.enable_episodic_cache {
+                        for j in 0..k_eff {
+                            if let Some(ctx3) = Self::trailing_3gram(&self.slots[sid].hist, &dst[..j]) {
+                                if let Some(corr) = self.episodic_cache.lookup(ctx3, dst[j]) {
+                                    dst[j] = corr;
+                                    k_eff = j + 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    self.slots[sid].last_drafts[..k_eff].copy_from_slice(&dst[..k_eff]);
+                    self.slots[sid].last_draft_k = k_eff;
+                    out_k_eff[b] = k_eff;
+                }
+            }
+            return;
+        }
+
+        for b in 0..batch_size {
+            out_k_eff[b] = self.propose(slot_ids[b], k_max, &mut out_drafts[b * k_max..(b + 1) * k_max]);
+        }
+    }
+
     fn snapshot_adapter_for_save(&self) -> OnlineAdapter {
         #[cfg(feature = "cuda")]
         if let Some(ref ct) = self.cuda_trainer {

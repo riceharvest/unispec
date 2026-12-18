@@ -85,6 +85,19 @@ extern "C" {
         out_z_eff_or_null: *mut f32,
     );
 
+    fn unispec_l0_propose_batch(
+        c: *mut UniSpecL0Ctx,
+        batch_size: i32,
+        slot_ids: *const i32,
+        k: i32,
+        h_raws_or_null: *const *const f32,
+        t1_bufs: *const i32,
+        t1_lens: *const i32,
+        out_drafts: *mut i32,
+        out_logps_or_null: *mut f32,
+        out_z_eff_or_null: *mut f32,
+    );
+
     fn unispec_l0_destroy(c: *mut UniSpecL0Ctx);
 }
 
@@ -252,6 +265,36 @@ impl L0Core1DS2 {
                 h_ptr,
                 t1_buf.as_ptr(),
                 t1_len as i32,
+                out_drafts.as_mut_ptr(),
+                out_logps.as_mut_ptr(),
+                out_z_eff.as_mut_ptr(),
+            );
+        }
+    }
+
+    pub fn propose_batch_with_conf(
+        &mut self,
+        slot_ids: &[i32],
+        k: usize,
+        h_ptrs: &[*const f32],
+        t1_bufs: &[i32],
+        t1_lens: &[i32],
+        out_drafts: &mut [i32],
+        out_logps: &mut [f32],
+        out_z_eff: &mut [f32],
+    ) {
+        if slot_ids.is_empty() || k == 0 {
+            return;
+        }
+        unsafe {
+            unispec_l0_propose_batch(
+                self.ptr,
+                slot_ids.len() as i32,
+                slot_ids.as_ptr(),
+                k as i32,
+                h_ptrs.as_ptr(),
+                t1_bufs.as_ptr(),
+                t1_lens.as_ptr(),
                 out_drafts.as_mut_ptr(),
                 out_logps.as_mut_ptr(),
                 out_z_eff.as_mut_ptr(),

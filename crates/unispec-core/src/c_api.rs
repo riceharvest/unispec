@@ -348,9 +348,7 @@ pub unsafe extern "C" fn unispec_propose_batch(
     let sids = slice::from_raw_parts(slot_ids, batch_size);
     let drafts_all = slice::from_raw_parts_mut(out_drafts, batch_size * k_max);
     let keffs = slice::from_raw_parts_mut(out_k_eff, batch_size);
-    for b in 0..batch_size {
-        keffs[b] = rt.propose(sids[b], k_max, &mut drafts_all[b * k_max..(b + 1) * k_max]);
-    }
+    rt.propose_batch(sids, k_max, drafts_all, keffs);
 }
 
 #[no_mangle]
