@@ -137,6 +137,32 @@ size_t unispec_propose(
     int32_t* out_draft_ids
 );
 
+/* Batched observe across `batch_size` concurrent slots on one shared `UniSpecHandle*`. */
+void unispec_observe_batch(
+    UniSpecHandle* h,
+    size_t batch_size,
+    const int32_t* slot_ids,
+    const int32_t* const* token_ids_ptrs,
+    const size_t* token_lens,
+    const int32_t* num_accepted,
+    const int32_t* num_proposed,
+    const float* const* frontier_hidden_ptrs,
+    const int32_t* const* top16_ids_ptrs,
+    const float* const* top16_logprobs_ptrs
+);
+
+/* Batched propose across `batch_size` concurrent slots on one shared `UniSpecHandle*`.
+ * Writes up to `k_max` draft token IDs into `out_drafts[b * k_max ..]` and actual count into `out_k_eff[b]`.
+ */
+void unispec_propose_batch(
+    UniSpecHandle* h,
+    size_t batch_size,
+    const int32_t* slot_ids,
+    size_t k_max,
+    int32_t* out_drafts,
+    size_t* out_k_eff
+);
+
 void unispec_on_finish(UniSpecHandle* h, int32_t slot_id);
 
 void unispec_get_stats(UniSpecHandle* h, UniSpecStats* out);

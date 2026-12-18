@@ -264,6 +264,96 @@ pub unsafe extern "C" fn unispec_propose(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn unispec_observe_batch(
+    h: *mut UniSpecHandle,
+    batch_size: usize,
+    slot_ids: *const i32,
+    token_ids_ptrs: *const *const i32,
+    token_lens: *const usize,
+    num_accepted: *const i32,
+    num_proposed: *const i32,
+    frontier_hidden_ptrs: *const *const f32,
+    top16_ids_ptrs: *const *const i32,
+    top16_logprobs_ptrs: *const *const f32,
+) {
+    if h.is_null()
+        || batch_size == 0
+        || slot_ids.is_null()
+        || token_ids_ptrs.is_null()
+        || token_lens.is_null()
+        || num_accepted.is_null()
+        || num_proposed.is_null()
+    {
+        return;
+    }
+    let rt = &mut (*h).rt;
+    let sids = slice::from_raw_parts(slot_ids, batch_size);
+    let tptrs = slice::from_raw_parts(token_ids_ptrs, batch_size);
+    let tlens = slice::from_raw_parts(token_lens, batch_size);
+    let nacc = slice::from_raw_parts(num_accepted, batch_size);
+    let nprop = slice::from_raw_parts(num_proposed, batch_size);
+    for b in 0..batch_size {
+        if tptrs[b].is_null() || tlens[b] == 0 {
+            continue;
+        }
+        let toks = slice::from_raw_parts(tptrs[b], tlens[b]);
+        let h_opt = if !frontier_hidden_ptrs.is_null() && rt.hidden_dim > 0 {
+            let hp = *frontier_hidden_ptrs.add(b);
+            if !hp.is_null() {
+                Some(slice::from_raw_parts(hp, rt.hidden_dim))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (ti_opt, tlp_opt) = if !top16_ids_ptrs.is_null() && !top16_logprobs_ptrs.is_null() {
+            let tip = *top16_ids_ptrs.add(b);
+            let tlpp = *top16_logprobs_ptrs.add(b);
+            if !tip.is_null() && !tlpp.is_null() {
+                let len = tlens[b] * 16;
+                (
+                    Some(slice::from_raw_parts(tip, len)),
+                    Some(slice::from_raw_parts(tlpp, len)),
+                )
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        rt.observe(sids[b], toks, nacc[b], nprop[b], h_opt, ti_opt, tlp_opt);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn unispec_propose_batch(
+    h: *mut UniSpecHandle,
+    batch_size: usize,
+    slot_ids: *const i32,
+    k_max: usize,
+    out_drafts: *mut i32,
+    out_k_eff: *mut usize,
+) {
+    if h.is_null()
+        || batch_size == 0
+        || slot_ids.is_null()
+        || out_drafts.is_null()
+        || out_k_eff.is_null()
+        || k_max == 0
+    {
+        return;
+    }
+    let rt = &mut (*h).rt;
+    let sids = slice::from_raw_parts(slot_ids, batch_size);
+    let drafts_all = slice::from_raw_parts_mut(out_drafts, batch_size * k_max);
+    let keffs = slice::from_raw_parts_mut(out_k_eff, batch_size);
+    for b in 0..batch_size {
+        keffs[b] = rt.propose(sids[b], k_max, &mut drafts_all[b * k_max..(b + 1) * k_max]);
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn unispec_on_finish(h: *mut UniSpecHandle, slot_id: i32) {
     if !h.is_null() {
         (*h).rt.on_finish(slot_id);
