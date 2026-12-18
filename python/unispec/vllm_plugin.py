@@ -2342,8 +2342,10 @@ def _make_base_speculator_subclass() -> type:
 
             self._v2_topk_step_ctr: int = 0
 
-            def _wrapped_v2_call(rs_self: Any, logits: torch.Tensor, input_batch: Any, draft_logits: Any = None) -> Any:
-                out = orig_call(rs_self, logits, input_batch, draft_logits)
+            def _wrapped_v2_call(rs_self: Any, *args: Any, **kwargs: Any) -> Any:
+                out = orig_call(rs_self, *args, **kwargs)
+                logits = args[0] if len(args) > 0 else kwargs.get("logits")
+                input_batch = args[1] if len(args) > 1 else kwargs.get("input_batch")
                 if (
                     getattr(rs_self, "_unispec_v2_spec", None) is spec_ref
                     and spec_ref._v2_shim is not None
@@ -2416,8 +2418,10 @@ def _make_base_speculator_subclass() -> type:
             orig_call = cls.__call__
             spec_ref = self
 
-            def _wrapped_call(rs_self: Any, logits: torch.Tensor, input_batch: Any, draft_logits: Any = None) -> Any:
-                out = orig_call(rs_self, logits, input_batch, draft_logits)
+            def _wrapped_call(rs_self: Any, *args: Any, **kwargs: Any) -> Any:
+                out = orig_call(rs_self, *args, **kwargs)
+                logits = args[0] if len(args) > 0 else kwargs.get("logits")
+                input_batch = args[1] if len(args) > 1 else kwargs.get("input_batch")
                 if getattr(rs_self, "_unispec_speculator", None) is spec_ref and spec_ref.shm_ring is not None:
                     try:
                         n_acc, n_rej = extract_verify_logits_to_shm(
