@@ -52,6 +52,9 @@ class RuntimeConfig:
     max_draft_batch: int = 128
     graph_buckets: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128)
     enable_tier1: bool = True
+    tier1_max_ngram: int = 8
+    # None = auto (enabled on CPU/MPS/XPU or eager CUDA; disabled on CUDA-graph steady-state to preserve 0 host syncs)
+    enable_lazy_neural_flush: bool | None = None
     enable_cuda_graphs: bool = True
     eager_capture_on_mount: bool = False
     eager_capture_k: int = 5
@@ -289,46 +292,75 @@ class _GpuTier1SuffixRing:
         self.lens[s] = (self.lens[s] + T).clamp(max=self.window)
 
     @torch.no_grad()
-    def propose_batch(self, slot_ids: torch.Tensor, K: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """Pure-GPU 2-gram / 3-gram exact suffix match over right-aligned trailing window (zero sync)."""
+    def propose_batch_with_mlen(
+        self, slot_ids: torch.Tensor, K: int, *, max_ngram: int = 8
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Pure-GPU 2..8-gram exact suffix match with confidence-scaled horizon caps (zero sync).
+
+        Longest match wins (`score = pos + m * 100_000`), most-recent wins ties:
+          - `mlen >= 4`: full `K` (supports `K <= 15` Tier-1 fast-exit!)
+          - `mlen == 3`: `min(K, 9)`
+          - `mlen == 2`: `min(K, 2)` (lets neural Core1DS2 finish remaining steps instead of
+            overwriting with low-confidence 2-gram continuations)
+        """
         s = slot_ids.to(device=self.device, dtype=torch.long)
         B = s.shape[0]
         W = self.window
         K = int(K)
         h = self.hist[s]  # [B, W], most recent token is at W - 1
 
-        # Match trailing 3-gram (h[:, -3], h[:, -2], h[:, -1]) across positions [2 .. W - 2 - K]
-        search_end = max(3, W - 1 - K)
-        if search_end <= 3:
+        max_m = max(2, min(int(max_ngram), 8, W - 2 - K))
+        start_pos = max_m - 1
+        search_end = W - 1 - K
+        if K <= 0 or search_end <= start_pos:
             return (
-                torch.full((B, K), -1, dtype=torch.int32, device=self.device),
-                torch.zeros((B, K), dtype=torch.bool, device=self.device),
+                torch.full((B, max(0, K)), -1, dtype=torch.int32, device=self.device),
+                torch.zeros((B, max(0, K)), dtype=torch.bool, device=self.device),
+                torch.zeros((B,), dtype=torch.int32, device=self.device),
             )
 
-        t1 = h[:, -1].unsqueeze(1)  # [B, 1]
+        # Match trailing m-grams (m = 2..max_m) across positions [start_pos .. search_end - 1]
+        pos_idx = torch.arange(start_pos, search_end, device=self.device, dtype=torch.int32).unsqueeze(0)
+        score = torch.full((B, search_end - start_pos), -1, dtype=torch.int32, device=self.device)
+
+        t1 = h[:, -1].unsqueeze(1)
         t2 = h[:, -2].unsqueeze(1)
-        t3 = h[:, -3].unsqueeze(1)
-        valid_tail = (t1 >= 0) & (t2 >= 0)
+        cur_match = (t1 >= 0) & (t2 >= 0) & (h[:, start_pos:search_end] == t1) & (h[:, start_pos - 1 : search_end - 1] == t2)
+        score = torch.where(cur_match, pos_idx + 200_000, score)
 
-        p_slice = h[:, 2:search_end]
-        p_m1 = h[:, 1 : search_end - 1]
-        p_m2 = h[:, 0 : search_end - 2]
+        for m in range(3, max_m + 1):
+            tm = h[:, -m].unsqueeze(1)
+            pm = h[:, start_pos - (m - 1) : search_end - (m - 1)]
+            cur_match = cur_match & (tm >= 0) & (pm == tm)
+            score = torch.where(cur_match, pos_idx + (m * 100_000), score)
 
-        match2 = valid_tail & (p_slice == t1) & (p_m1 == t2)
-        match3 = match2 & (t3 >= 0) & (p_m2 == t3)
-
-        # Score = 2 * pos + (100000 if 3-gram else 0), so 3-grams beat 2-grams and most recent wins ties
-        pos_idx = torch.arange(2, search_end, device=self.device, dtype=torch.int32).unsqueeze(0)
-        score = torch.where(match3, pos_idx + 100000, torch.where(match2, pos_idx, torch.full_like(pos_idx, -1)))
         best_score, rel_idx = score.max(dim=1)  # [B]
         has_hit = best_score >= 0
-        best_pos = rel_idx.to(torch.long) + 2  # index in [0..W-1]
+        best_mlen = torch.where(has_hit, best_score // 100_000, torch.zeros_like(best_score))
+        best_pos = rel_idx.to(torch.long) + start_pos  # index in [0..W-1]
+
+        # Confidence-scaled horizon cap: mlen>=4 -> K, mlen==3 -> min(K, 9), mlen==2 -> min(K, 2)
+        cap_k = torch.where(
+            best_mlen >= 4,
+            torch.full_like(best_mlen, K),
+            torch.where(
+                best_mlen == 3,
+                torch.full_like(best_mlen, min(K, 9)),
+                torch.where(best_mlen == 2, torch.full_like(best_mlen, min(K, 2)), torch.zeros_like(best_mlen)),
+            ),
+        )
 
         k_offs = torch.arange(1, K + 1, device=self.device, dtype=torch.long).unsqueeze(0)  # [1, K]
         gather_idx = (best_pos.unsqueeze(1) + k_offs).clamp(0, W - 1)  # [B, K]
         drafts = h.gather(1, gather_idx)  # [B, K]
-        mask = has_hit.unsqueeze(1) & (drafts >= 0)
+        mask = has_hit.unsqueeze(1) & (k_offs <= cap_k.unsqueeze(1)) & (drafts >= 0)
         drafts = torch.where(mask, drafts, torch.full_like(drafts, -1))
+        return drafts, mask, best_mlen
+
+    @torch.no_grad()
+    def propose_batch(self, slot_ids: torch.Tensor, K: int, *, max_ngram: int = 8) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pure-GPU 2..8-gram exact suffix match over right-aligned trailing window (zero sync)."""
+        drafts, mask, _ = self.propose_batch_with_mlen(slot_ids, K, max_ngram=max_ngram)
         return drafts, mask
 
 
@@ -380,6 +412,8 @@ class UniSpecRuntime:
         self.committed_z: torch.Tensor | None = None      # [max_slots, d_u]
         self.slot_last_h: torch.Tensor | None = None      # [max_slots, D]
         self.slot_has_h: torch.Tensor | None = None       # [max_slots] bool
+        self.pending_neural_toks: torch.Tensor | None = None  # [max_slots, 32] int32 (lazy Tier-1 deferral)
+        self.pending_neural_len: torch.Tensor | None = None   # [max_slots] int32
 
         # Pure-GPU rolling acceptance & circuit-breaker counters (zero host sync!)
         self.alpha_ema: torch.Tensor | None = None        # fp32[1]
@@ -553,6 +587,9 @@ class UniSpecRuntime:
             self.slot_ctx_ptr = None
             self.slot_ctx_len = None
         self.slot_has_h = torch.zeros((self.cfg.max_slots,), device=self.device, dtype=torch.bool)
+        self.pending_neural_toks = torch.full((self.cfg.max_slots, 32), -1, device=self.device, dtype=torch.int32)
+        self.pending_neural_len = torch.zeros((self.cfg.max_slots,), device=self.device, dtype=torch.int32)
+        self._pending_arange = torch.arange(32, device=self.device, dtype=torch.long).unsqueeze(0)
 
         self.alpha_ema = torch.ones(1, device=self.device, dtype=torch.float32)
         self.slot_alpha_ema = torch.full((self.cfg.max_slots,), 0.65, device=self.device, dtype=torch.float32)
@@ -627,6 +664,10 @@ class UniSpecRuntime:
         if self.slot_ctx_len is not None:
             self.slot_ctx_len.zero_()
         self.slot_has_h.zero_()
+        if self.pending_neural_toks is not None:
+            self.pending_neural_toks.fill_(-1)
+        if self.pending_neural_len is not None:
+            self.pending_neural_len.zero_()
         self.tier1.hist.fill_(-1)
         self.tier1.lens.zero_()
         self.alpha_ema.fill_(1.0)
@@ -685,6 +726,9 @@ class UniSpecRuntime:
         self.tier1.append_tokens(s, p[-self.cfg.history_window :].unsqueeze(0))
         self.committed_state[slot_id].zero_()
         self.committed_z[slot_id].zero_()
+        if self.pending_neural_toks is not None and self.pending_neural_len is not None:
+            self.pending_neural_toks[slot_id].fill_(-1)
+            self.pending_neural_len[slot_id] = 0
         s2_cap = min(int(self.cfg.prompt_s2_warmup_tokens), 36)
         tail = p[-s2_cap:].unsqueeze(0)
         if self._native is not None:
@@ -744,6 +788,9 @@ class UniSpecRuntime:
         s_long = torch.tensor(valid_sids, device=self.device, dtype=torch.long)
         self.committed_state[s_long] = 0
         self.committed_z[s_long] = 0
+        if self.pending_neural_toks is not None and self.pending_neural_len is not None:
+            self.pending_neural_toks[s_long] = -1
+            self.pending_neural_len[s_long] = 0
 
         padded = torch.full((B_c, max_t), -1, device=self.device, dtype=torch.int32)
         for i, t in enumerate(tails):
@@ -789,8 +836,6 @@ class UniSpecRuntime:
         upd_slot = valid_slot & has_any_tok
         self.committed_state[s] = torch.where(upd_slot.view(B, 1, 1), st_out, st_in)
         self.committed_z[s] = torch.where(upd_slot.view(B, 1), z_seq[:, -1, :], prev_z0)
-
-        self.tier1.append_tokens(s, toks, valid_slot=valid_slot)
 
         am = acc_mask.to(device=self.device, dtype=torch.float32)
         valid_am = am >= 0.0
@@ -868,6 +913,75 @@ class UniSpecRuntime:
         self._obs_cg_pool[key] = entry
         return entry
 
+    def _lazy_flush_enabled(self) -> bool:
+        if self.cfg.enable_lazy_neural_flush is not None:
+            return bool(self.cfg.enable_lazy_neural_flush)
+        # Preserve strict 0-host-sync CUDA-graph contract on CUDA when graphs are enabled
+        return not (self.device.type == "cuda" and self.cfg.enable_cuda_graphs)
+
+    @torch.no_grad()
+    def _queue_pending_neural(self, s_idx: torch.Tensor, toks: torch.Tensor, valid_slot: torch.Tensor) -> None:
+        """Append `[B, T]` committed tokens into the pre-allocated `[max_slots, 32]` lazy queue (0 cudaMalloc)."""
+        if self.pending_neural_toks is None or self.pending_neural_len is None:
+            return
+        B, T = toks.shape
+        if B == 0 or T == 0:
+            return
+        if T >= 32:
+            tail = toks[:, -32:]
+            new_l = (tail >= 0).sum(dim=1).to(torch.int32)
+            self.pending_neural_toks[s_idx] = torch.where(valid_slot.view(B, 1), tail, self.pending_neural_toks[s_idx])
+            self.pending_neural_len[s_idx] = torch.where(valid_slot, new_l, self.pending_neural_len[s_idx])
+            return
+        cur = self.pending_neural_toks[s_idx]  # [B, 32]
+        n_valid = (toks >= 0).sum(dim=1).to(torch.long)
+        n_valid = torch.where(valid_slot, n_valid, torch.zeros_like(n_valid))
+        base_idx = self._pending_arange + n_valid.unsqueeze(1)  # [B, 32]
+        in_old = base_idx < 32
+        old_vals = cur.gather(1, base_idx.clamp(max=31))
+        new_pos = (base_idx - 32).clamp(0, T - 1)
+        new_vals = toks.gather(1, new_pos)
+        self.pending_neural_toks[s_idx] = torch.where(in_old, old_vals, new_vals)
+        self.pending_neural_len[s_idx] = (self.pending_neural_len[s_idx] + n_valid.to(torch.int32)).clamp(max=32)
+
+    @torch.no_grad()
+    def _flush_pending_neural(self, sel_s: torch.Tensor) -> None:
+        """Catch up neural GRU state on any slots that skipped observe() during Tier-1 bursts."""
+        if (
+            self.pending_neural_toks is None
+            or self.pending_neural_len is None
+            or self.core is None
+            or self.committed_state is None
+            or self.committed_z is None
+            or sel_s.numel() == 0
+        ):
+            return
+        if self.device.type == "cuda" and (self.cfg.enable_cuda_graphs and self.cfg.enable_lazy_neural_flush is not True):
+            return
+        if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            return
+        lens = self.pending_neural_len[sel_s]
+        if not bool((lens > 0).any().item()):
+            return
+        need_mask = lens > 0
+        s_flush = sel_s[need_mask]
+        max_len = int(lens[need_mask].max().item())
+        if max_len <= 0:
+            return
+        toks_flush = self.pending_neural_toks[s_flush, 32 - max_len :]  # [B_f, max_len] right-aligned
+        if self._native is not None and int(s_flush.shape[0]) <= 128:
+            s_i32 = s_flush.to(device=self.device, dtype=torch.int32).contiguous()
+            for pos in range(0, max_len, 6):
+                chunk = toks_flush[:, pos : pos + 6].contiguous()
+                self._native.observe_dev(s_i32, chunk, None)
+        else:
+            st = self.committed_state[s_flush]
+            z_seq, st_out = self.core.advance_state_tokens(st, toks_flush)
+            self.committed_state[s_flush] = st_out
+            self.committed_z[s_flush] = z_seq[:, -1, :]
+        self.pending_neural_toks[s_flush] = -1
+        self.pending_neural_len[s_flush] = 0
+
     @torch.no_grad()
     def observe(
         self,
@@ -906,6 +1020,68 @@ class UniSpecRuntime:
             if h_f.ndim == 3:
                 h_f = h_f[:, -1, :]
 
+        is_capturing = self.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+        s_raw_all = slot_ids.to(device=self.device, dtype=torch.long)
+        valid_slot_all = (s_raw_all >= 0) & (s_raw_all < self.cfg.max_slots)
+        s_idx_all = s_raw_all.clamp(0, self.cfg.max_slots - 1)
+
+        # Snapshot pre-append Gear-2 context before updating Tier-1 history once for all paths
+        ctx_toks_snap_pre = (
+            self.tier1.hist[s_idx_all, -self.cfg.replay.gear2_ctx_len :].clone()
+            if (self.cfg.enable_online_training and self.cfg.replay.enable_gear2_w2_lora)
+            else None
+        )
+        self.tier1.append_tokens(s_idx_all, toks, valid_slot=valid_slot_all)
+
+        # Lazy Neural Flush: if Tier-1 is enabled and EVERY valid slot already has a full >=3-gram
+        # exact match (>=5 tokens) after appending `toks`, skip the neural GRU observe (~0.3 ms -> ~0.01 ms)
+        # and queue `toks` into the pre-allocated 32-token ring for lazy catchup when Tier-1 misses.
+        if self.cfg.enable_tier1 and self._lazy_flush_enabled() and not is_capturing:
+            _, t1_m_after, t1_mlen_after = self.tier1.propose_batch_with_mlen(
+                s_idx_all, 5, max_ngram=self.cfg.tier1_max_ngram
+            )
+            tier1_ready = ((t1_mlen_after >= 3) & t1_m_after.all(dim=1)) | (~valid_slot_all)
+            if bool(tier1_ready.all().item()) and bool(valid_slot_all.any().item()):
+                self._queue_pending_neural(s_idx_all, toks, valid_slot_all)
+                if accepted_mask is not None and accepted_mask.numel() > 0:
+                    am = accepted_mask.to(device=self.device, dtype=torch.float32)
+                    if am.ndim > 1:
+                        am = am.mean(dim=-1)
+                    valid_am = am >= 0.0
+                    denom = valid_am.sum()
+                    has_any = denom > 0
+                    acc_rate = torch.where(valid_am, am, torch.zeros_like(am)).sum() / denom.clamp(min=1.0)
+                    new_ema = self.alpha_ema * 0.95 + acc_rate * 0.05
+                    self.alpha_ema.copy_(torch.where(has_any, new_ema, self.alpha_ema))
+                    if self.slot_alpha_ema is not None:
+                        upd_sa = valid_slot_all & valid_am
+                        cur_sa = self.slot_alpha_ema[s_idx_all]
+                        self.slot_alpha_ema[s_idx_all] = torch.where(
+                            upd_sa, cur_sa * 0.75 + am.clamp(0.0, 1.0) * 0.25, cur_sa
+                        )
+                self.observe_steps.add_(1)
+                if h_f is not None and self.slot_last_h is not None:
+                    self.slot_last_h[s_idx_all] = torch.where(valid_slot_all.view(B, 1), h_f, self.slot_last_h[s_idx_all])
+                    self.slot_has_h[s_idx_all] = torch.where(valid_slot_all, torch.ones_like(valid_slot_all), self.slot_has_h[s_idx_all])
+                    if self.core.bridge is not None:
+                        self.core.bridge.update_ema(h_f, valid_mask=valid_slot_all)
+                        if self.slot_ctx_ring is not None and self.slot_ctx_ptr is not None and self.slot_ctx_len is not None:
+                            u_ctx = self.core.bridge.project_ctx(h_f).to(dtype=self.dtype)
+                            ptrs = self.slot_ctx_ptr[s_idx_all].long()
+                            cur_ring = self.slot_ctx_ring[s_idx_all, ptrs]
+                            self.slot_ctx_ring[s_idx_all, ptrs] = torch.where(valid_slot_all.view(B, 1), u_ctx, cur_ring)
+                            w_mask = int(self.slot_ctx_ring.shape[1]) - 1
+                            self.slot_ctx_ptr[s_idx_all] = torch.where(valid_slot_all, (self.slot_ctx_ptr[s_idx_all] + 1) & w_mask, self.slot_ctx_ptr[s_idx_all])
+                            self.slot_ctx_len[s_idx_all] = torch.where(
+                                valid_slot_all,
+                                (self.slot_ctx_len[s_idx_all] + 1).clamp(max=int(self.slot_ctx_ring.shape[1])),
+                                self.slot_ctx_len[s_idx_all],
+                            )
+                return
+            self._flush_pending_neural(s_idx_all)
+        elif not is_capturing:
+            self._flush_pending_neural(s_idx_all)
+
         if (
             self._native is not None
             and B <= 128
@@ -925,12 +1101,7 @@ class UniSpecRuntime:
             s_raw = s_i32.to(torch.long)
             valid_slot = (s_raw >= 0) & (s_raw < self.cfg.max_slots)
             s_idx = s_raw.clamp(0, self.cfg.max_slots - 1)
-            ctx_toks_snap = (
-                self.tier1.hist[s_idx, -self.cfg.replay.gear2_ctx_len :].clone()
-                if (need_z and self.cfg.replay.enable_gear2_w2_lora)
-                else None
-            )
-            self.tier1.append_tokens(s_idx, toks_c, valid_slot=valid_slot)
+            ctx_toks_snap = ctx_toks_snap_pre
 
             if accepted_mask is not None and accepted_mask.numel() > 0:
                 am = accepted_mask.to(device=self.device, dtype=torch.float32)
@@ -993,11 +1164,7 @@ class UniSpecRuntime:
             and T <= 16
             and (self.device.type != "cuda" or not torch.cuda.is_current_stream_capturing())
         )
-        ctx_toks_snap_cg = (
-            self.tier1.hist[slot_ids.to(device=self.device, dtype=torch.long).clamp(0, self.cfg.max_slots - 1), -self.cfg.replay.gear2_ctx_len :].clone()
-            if (self.cfg.enable_online_training and self.cfg.replay.enable_gear2_w2_lora)
-            else None
-        )
+        ctx_toks_snap_cg = ctx_toks_snap_pre
         if use_cg:
             B_bucket = self._select_bucket(B)
             entry = self._get_or_capture_observe_graph(B_bucket, T)
@@ -1189,47 +1356,62 @@ class UniSpecRuntime:
         valid_slot = (s_raw >= 0) & (s_raw < self.cfg.max_slots)
         s = s_raw.clamp(0, self.cfg.max_slots - 1)
 
-        # Tier-1 GPU suffix consensus lookup across all B requests (0.02 ms, zero sync)
+        # Tier-1 GPU 2..8-gram suffix consensus lookup across all B requests (0.02 ms, zero sync)
         if self.cfg.enable_tier1:
-            t1_drafts, t1_mask = self.tier1.propose_batch(s, K)
+            t1_drafts, t1_mask, t1_mlen = self.tier1.propose_batch_with_mlen(
+                s, K, max_ngram=self.cfg.tier1_max_ngram
+            )
         else:
             t1_drafts = torch.full((B, K), -1, dtype=torch.int32, device=self.device)
             t1_mask = torch.zeros((B, K), dtype=torch.bool, device=self.device)
+            t1_mlen = torch.zeros((B,), dtype=torch.int32, device=self.device)
 
-        use_cg = (
-            self.cfg.enable_cuda_graphs
-            and self.device.type == "cuda"
-            and (self.device.type != "cuda" or not torch.cuda.is_current_stream_capturing())
+        is_capturing = self.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+        use_cg = self.cfg.enable_cuda_graphs and self.device.type == "cuda" and not is_capturing
+
+        # Fast Tier-1 Early-Exit: when every valid slot has a >=3-gram exact match covering at least
+        # min(K, 5) tokens, skip the neural GPU backbone completely (<0.02 ms) and return up to K<=15 tokens!
+        k_req_t1 = min(K, 5)
+        t1_fast_exit = (
+            self.cfg.enable_tier1
+            and self._lazy_flush_enabled()
+            and not is_capturing
+            and k_req_t1 > 0
+            and bool((((t1_mlen >= 3) & t1_mask[:, :k_req_t1].all(dim=1)) | (~valid_slot)).all().item())
         )
 
         def _run_neural(sel_s: torch.Tensor, sel_t1_d: torch.Tensor, sel_t1_m: torch.Tensor) -> torch.Tensor:
+            self._flush_pending_neural(sel_s)
             n_sel = int(sel_s.shape[0])
+            k_neural = min(K, 5) if K > 8 else K
+            sub_t1_d = sel_t1_d[:, :k_neural]
+            sub_t1_m = sel_t1_m[:, :k_neural]
             if (
                 self._native is not None
                 and self._native_out_scratch is not None
                 and n_sel <= 128
-                and K <= 8
-                and (self.device.type != "cuda" or not torch.cuda.is_current_stream_capturing())
+                and k_neural <= 8
+                and not is_capturing
             ):
                 s_i32 = sel_s.to(device=self.device, dtype=torch.int32).contiguous()
                 h_in = self.slot_last_h[sel_s].contiguous() if self.slot_last_h is not None else None
                 ctx_r_in = self.slot_ctx_ring[sel_s] if self.slot_ctx_ring is not None else None
                 ctx_l_in = self.slot_ctx_len[sel_s] if self.slot_ctx_len is not None else None
-                out_buf = self._native_out_scratch.view(-1)[: n_sel * K].view(n_sel, K)
+                out_buf = self._native_out_scratch.view(-1)[: n_sel * k_neural].view(n_sel, k_neural)
                 self._native.propose_dev(
                     s_i32,
-                    K,
+                    k_neural,
                     h_in,
-                    sel_t1_d.contiguous(),
-                    sel_t1_m.to(torch.uint8).contiguous(),
+                    sub_t1_d.contiguous(),
+                    sub_t1_m.to(torch.uint8).contiguous(),
                     out_buf,
                     ctx_ring_f16=ctx_r_in,
                     ctx_len_i32=ctx_l_in,
                 )
-                return out_buf.clone()
-            if use_cg:
+                neural_out = out_buf.clone()
+            elif use_cg:
                 B_bucket = self._select_bucket(n_sel)
-                entry = self._get_or_capture_graph(B_bucket, K)
+                entry = self._get_or_capture_graph(B_bucket, k_neural)
                 entry["state"][:n_sel].copy_(self.committed_state[sel_s])
                 entry["z"][:n_sel].copy_(self.committed_z[sel_s])
                 if entry["h"] is not None and self.slot_last_h is not None:
@@ -1239,29 +1421,38 @@ class UniSpecRuntime:
                     entry["ctx_len"][:n_sel].copy_(self.slot_ctx_len[sel_s])
                     if n_sel < B_bucket:
                         entry["ctx_len"][n_sel:].zero_()
-                entry["t1_d"][:n_sel].copy_(sel_t1_d)
-                entry["t1_m"][:n_sel].copy_(sel_t1_m)
+                entry["t1_d"][:n_sel].copy_(sub_t1_d)
+                entry["t1_m"][:n_sel].copy_(sub_t1_m)
                 if n_sel < B_bucket:
                     entry["t1_m"][n_sel:].zero_()
                 entry["graph"].replay()
-                return entry["out"][:n_sel].clone()
-            st_scratch = self.committed_state[sel_s].clone()
-            z_scratch = self.committed_z[sel_s].clone()
-            h_scratch = self.slot_last_h[sel_s].clone() if self.slot_last_h is not None else None
-            ctx_r_scratch = self.slot_ctx_ring[sel_s].clone() if self.slot_ctx_ring is not None else None
-            ctx_l_scratch = self.slot_ctx_len[sel_s].clone() if self.slot_ctx_len is not None else None
-            return self.core.rollout_k_steps_gpu(
-                st_scratch,
-                z_scratch,
-                h_scratch,
-                K=K,
-                t1_drafts=sel_t1_d,
-                t1_mask=sel_t1_m,
-                ctx_ring=ctx_r_scratch,
-                ctx_len=ctx_l_scratch,
-            )
+                neural_out = entry["out"][:n_sel].clone()
+            else:
+                st_scratch = self.committed_state[sel_s].clone()
+                z_scratch = self.committed_z[sel_s].clone()
+                h_scratch = self.slot_last_h[sel_s].clone() if self.slot_last_h is not None else None
+                ctx_r_scratch = self.slot_ctx_ring[sel_s].clone() if self.slot_ctx_ring is not None else None
+                ctx_l_scratch = self.slot_ctx_len[sel_s].clone() if self.slot_ctx_len is not None else None
+                neural_out = self.core.rollout_k_steps_gpu(
+                    st_scratch,
+                    z_scratch,
+                    h_scratch,
+                    K=k_neural,
+                    t1_drafts=sub_t1_d,
+                    t1_mask=sub_t1_m,
+                    ctx_ring=ctx_r_scratch,
+                    ctx_len=ctx_l_scratch,
+                )
+            if k_neural == K:
+                return neural_out
+            # Hybrid K > 8 stitch: preserve exact Tier-1 tokens across all 0..K, fill non-Tier-1 prefix with neural
+            full_out = torch.where(sel_t1_m, sel_t1_d, torch.full_like(sel_t1_d, -1))
+            full_out[:, :k_neural] = torch.where(sub_t1_m, sub_t1_d, neural_out)
+            return full_out
 
-        if self.cfg.enable_knapsack and B > self.cfg.max_draft_batch:
+        if t1_fast_exit:
+            out = torch.where(t1_mask, t1_drafts, torch.full_like(t1_drafts, -1))
+        elif self.cfg.enable_knapsack and B > self.cfg.max_draft_batch:
             # Top-M high-yield slot pre-selection (0 extra CUDA-graph buckets, ~0.8 ms flat at B=128!)
             slot_a = (
                 self.slot_alpha_ema[s]
@@ -1413,6 +1604,13 @@ class UniSpecRuntime:
             self.slot_ctx_len[s] = torch.where(valid, torch.zeros_like(self.slot_ctx_len[s]), self.slot_ctx_len[s])
             self.slot_ctx_ring[s] = torch.where(valid.view(B, 1, 1), torch.zeros_like(self.slot_ctx_ring[s]), self.slot_ctx_ring[s])
         self.slot_has_h[s] = torch.where(valid, torch.zeros_like(valid), self.slot_has_h[s])
+        if self.pending_neural_toks is not None and self.pending_neural_len is not None:
+            self.pending_neural_toks[s] = torch.where(
+                valid.view(B, 1), torch.full_like(self.pending_neural_toks[s], -1), self.pending_neural_toks[s]
+            )
+            self.pending_neural_len[s] = torch.where(
+                valid, torch.zeros_like(self.pending_neural_len[s]), self.pending_neural_len[s]
+            )
         self.tier1.hist[s] = torch.where(valid.view(B, 1), torch.full_like(self.tier1.hist[s], -1), self.tier1.hist[s])
         self.tier1.lens[s] = torch.where(valid, torch.zeros_like(self.tier1.lens[s]), self.tier1.lens[s])
         if self.slot_alpha_ema is not None:
