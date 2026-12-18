@@ -22,6 +22,7 @@ static constexpr int K_HORIZONS = 5;
 static constexpr int OBS_MAX_T = 6;
 static constexpr int BRIDGE_BOTTLENECK = 256;
 static constexpr int64_t BRIDGE_EMA_WARMUP = 256;
+static constexpr int MAX_VK_SLOTS = 64;
 
 #define VK_CHECK(call)                                                          \
     do {                                                                        \
@@ -91,7 +92,9 @@ struct UniSpecVulkanCtx {
     VkBuf buf_e_q8, buf_e_scale;
     VkBuf buf_trie_tok, buf_trie_bits, buf_edge_keys, buf_edge_vals;
     VkBuf buf_act, buf_state_i, buf_state_f;
+    VkBuf buf_slot_states;       // [MAX_VK_SLOTS * (n_layers + 1) * d_u] device-local per-slot state table
     VkBuf buf_io_in, buf_io_out; // persistently mapped host-visible I/O
+    int active_slot = 0;
 
     // Pre-recorded command buffers
     VkCommandBuffer cmd_propose[K_HORIZONS + 1]{};
@@ -698,6 +701,9 @@ UniSpecVulkanCtx* unispec_vulkan_create(
     create_buf(c, hash_cap * sizeof(int64_t), dev_usage, dev_mem, c->buf_edge_keys);
     create_buf(c, hash_cap * sizeof(int32_t), dev_usage, dev_mem, c->buf_edge_vals);
     create_buf(c, c->act_total_floats * sizeof(float), dev_usage, dev_mem, c->buf_act);
+    size_t slot_state_bytes = (size_t)(n_layers + 1) * d_u * sizeof(float);
+    create_buf(c, (size_t)MAX_VK_SLOTS * slot_state_bytes, dev_usage, dev_mem, c->buf_slot_states);
+    c->active_slot = 0;
     create_buf(c, 32 * sizeof(int32_t), dev_usage, dev_mem, c->buf_state_i);
     create_buf(c, 16 * sizeof(float), dev_usage, dev_mem, c->buf_state_f);
 
@@ -722,6 +728,16 @@ UniSpecVulkanCtx* unispec_vulkan_create(
     upload_device_buf(c, zeros_ad.data(), zeros_ad.size() * sizeof(float), c->buf_adapter);
     std::vector<float> zeros_act(c->act_total_floats, 0.0f);
     upload_device_buf(c, zeros_act.data(), zeros_act.size() * sizeof(float), c->buf_act);
+    {
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkResetCommandBuffer(c->cmd_util, 0);
+        vkBeginCommandBuffer(c->cmd_util, &bi);
+        vkCmdFillBuffer(c->cmd_util, c->buf_slot_states.buf, 0,
+                        (size_t)MAX_VK_SLOTS * (size_t)(n_layers + 1) * d_u * sizeof(float), 0);
+        vkEndCommandBuffer(c->cmd_util);
+        submit_and_wait(c, c->cmd_util);
+    }
 
     // Create 5 compute pipelines
     make_pipeline(c->device, SPV_GEMV_W8, sizeof(SPV_GEMV_W8), 5, sizeof(PCGemvW8), c->dsl_w8, c->pl_w8, c->pipe_w8);
@@ -830,16 +846,45 @@ void unispec_vulkan_sync_adapter(
     submit_and_wait(c, c->cmd_util);
 }
 
-void unispec_vulkan_reset_state(UniSpecVulkanCtx* c) {
-    if (!c) return;
+void unispec_vulkan_select_slot(UniSpecVulkanCtx* c, int slot_id) {
+    if (!c || slot_id < 0 || slot_id >= MAX_VK_SLOTS || slot_id == c->active_slot) return;
+    size_t slot_bytes = (size_t)(c->n_layers + 1) * c->d_u * sizeof(float);
+    VkDeviceSize comm_off = (VkDeviceSize)c->act_comm_state * sizeof(float);
+    VkDeviceSize old_off = (VkDeviceSize)c->active_slot * slot_bytes;
+    VkDeviceSize new_off = (VkDeviceSize)slot_id * slot_bytes;
+
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkResetCommandBuffer(c->cmd_util, 0);
     vkBeginCommandBuffer(c->cmd_util, &bi);
-    vkCmdFillBuffer(c->cmd_util, c->buf_act.buf, c->act_comm_state * sizeof(float),
-                    (size_t)(c->n_layers + 1) * c->d_u * sizeof(float), 0);
+    VkBufferCopy save_cp{comm_off, old_off, slot_bytes};
+    vkCmdCopyBuffer(c->cmd_util, c->buf_act.buf, c->buf_slot_states.buf, 1, &save_cp);
+    mem_barrier(c->cmd_util);
+    VkBufferCopy load_cp{new_off, comm_off, slot_bytes};
+    vkCmdCopyBuffer(c->cmd_util, c->buf_slot_states.buf, c->buf_act.buf, 1, &load_cp);
     vkEndCommandBuffer(c->cmd_util);
     submit_and_wait(c, c->cmd_util);
+    c->active_slot = slot_id;
+}
+
+void unispec_vulkan_reset_slot(UniSpecVulkanCtx* c, int slot_id) {
+    if (!c || slot_id < 0 || slot_id >= MAX_VK_SLOTS) return;
+    size_t slot_bytes = (size_t)(c->n_layers + 1) * c->d_u * sizeof(float);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkResetCommandBuffer(c->cmd_util, 0);
+    vkBeginCommandBuffer(c->cmd_util, &bi);
+    vkCmdFillBuffer(c->cmd_util, c->buf_slot_states.buf, (VkDeviceSize)slot_id * slot_bytes, slot_bytes, 0);
+    if (slot_id == c->active_slot) {
+        vkCmdFillBuffer(c->cmd_util, c->buf_act.buf, (VkDeviceSize)c->act_comm_state * sizeof(float), slot_bytes, 0);
+    }
+    vkEndCommandBuffer(c->cmd_util);
+    submit_and_wait(c, c->cmd_util);
+}
+
+void unispec_vulkan_reset_state(UniSpecVulkanCtx* c) {
+    if (!c) return;
+    unispec_vulkan_reset_slot(c, c->active_slot);
 }
 
 void unispec_vulkan_observe_tokens(UniSpecVulkanCtx* c, const int32_t* token_ids, size_t num_tokens, float* out_z_steps) {
@@ -903,6 +948,7 @@ void unispec_vulkan_destroy(UniSpecVulkanCtx* c) {
     destroy_buf(c->device, c->buf_edge_keys);
     destroy_buf(c->device, c->buf_edge_vals);
     destroy_buf(c->device, c->buf_act);
+    destroy_buf(c->device, c->buf_slot_states);
     destroy_buf(c->device, c->buf_state_i);
     destroy_buf(c->device, c->buf_state_f);
     destroy_buf(c->device, c->buf_io_in);

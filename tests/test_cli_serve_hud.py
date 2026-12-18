@@ -95,3 +95,75 @@ def test_bench_scorecard_rendering() -> None:
     assert "Qwen/Qwen3-8B" in card
     assert "Blind Mount : PASS" in card
     assert "224.0 tok/s" in card
+
+
+def test_bench_sse_and_concurrency_no_nameerror(capsys):
+    import http.server
+    import json
+    import threading
+    from unispec.cli import main
+
+    class _MockSSEHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            assert body.get("stream") is True
+            assert body.get("model") == "test-model"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            chunks = [
+                {"choices": [{"delta": {"content": "hello "}}]},
+                {"choices": [{"delta": {"content": "world"}}]},
+                {"choices": [], "usage": {"completion_tokens": 12}},
+            ]
+            for c in chunks:
+                self.wfile.write(f"data: {json.dumps(c)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockSSEHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        rc = main(
+            [
+                "bench",
+                f"http://127.0.0.1:{port}",
+                "--model",
+                "test-model",
+                "--num-prompts",
+                "2",
+                "--concurrency",
+                "1,2",
+                "--max-tokens",
+                "16",
+            ]
+        )
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "decode" in out
+        assert "TTFT" in out
+        assert "B=1" in out
+        assert "B=2" in out
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_python_adapter_cache_path_hashes_full_long_model_id(tmp_path):
+    from unispec.runtime.runtime import compute_adapter_cache_path
+
+    vocab = [b"a", b"b", b"c"]
+    id_a = "/mnt/models/huggingface/very-long-shared-organization-prefix/Qwen3.5-35B-A3B-Q4_K_M.gguf"
+    id_b = "/mnt/models/huggingface/very-long-shared-organization-prefix/Qwen3.5-35B-A3B-Q8_0.gguf"
+    pa = compute_adapter_cache_path(str(tmp_path), vocab, 2048, model_id=id_a)
+    pb = compute_adapter_cache_path(str(tmp_path), vocab, 2048, model_id=id_b)
+    assert pa != pb
+    assert str(pa).endswith("_d2048.safetensors")
+    assert str(pb).endswith("_d2048.safetensors")

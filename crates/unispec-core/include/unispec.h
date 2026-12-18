@@ -21,6 +21,10 @@ typedef struct UniSpecStats {
 /* Mount zero-weight universal `unispec-v1` (`model.safetensors`) onto any model's vocab_bytes.
  * `vocab_offsets` has length `vocab_size + 1` (CSR offsets into `flat_vocab_bytes`).
  * Pass `adapter_cache_dir = NULL` to disable adapter persistence; `hidden_dim = 0` for token-only mode.
+ * `model_id` is hashed in full (`sha256(model_id)[:8]`) alongside `vocab_bytes` and `hidden_dim` to form
+ * the adapter cache filename, so long shared-prefix paths never collide.
+ * Share ONE `UniSpecHandle*` across concurrent requests using `slot_id = 0..63` (all 64 slots run on GPU
+ * via device-local slot state tables on CUDA & Vulkan and share one `AsyncRustTrainer` + adapter cache).
  */
 UniSpecHandle* unispec_mount(
     const char* ckpt_path,
@@ -36,6 +40,13 @@ UniSpecHandle* unispec_mount(
 
 void unispec_set_tier1(UniSpecHandle* h, int32_t enabled);
 
+/* Warm up a newly started request slot from its prompt tokens (up to 4096 tokens for Tier-1 suffix
+ * memory and the trailing 128 tokens for the Core1DS2 recurrent state).
+ *
+ * IMPORTANT: `unispec_warmup_prompt()` RESETS `slot_id` (clearing recurrent state, Tier-1 history,
+ * and cached frontier hidden state) before ingesting `prompt_ids`. Call it ONCE per request before
+ * the first `unispec_propose()` / `unispec_observe()` — NEVER inside the decode loop!
+ */
 void unispec_warmup_prompt(
     UniSpecHandle* h,
     int32_t slot_id,

@@ -202,7 +202,65 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             pass
 
 
+def _run_one_bench_req(
+    url: str,
+    model: str,
+    prompt: str,
+    max_tokens: int,
+    temperature: float,
+) -> tuple[int, float, float, float]:
+    """Send one streaming SSE request and return `(comp_toks, decode_tps, ttft_s, wall_s)`."""
+    body = json.dumps(
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": int(max_tokens),
+            "temperature": float(temperature),
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    t0 = time.perf_counter()
+    t_first: float | None = None
+    comp_toks = 0
+    chunks = 0
+    with urllib.request.urlopen(req, timeout=180) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="ignore").strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                obj = json.loads(payload)
+            except Exception:
+                continue
+            usage = obj.get("usage")
+            if isinstance(usage, dict) and usage.get("completion_tokens"):
+                comp_toks = int(usage["completion_tokens"])
+            choices = obj.get("choices") or []
+            if choices:
+                delta = choices[0].get("delta") or {}
+                if delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning"):
+                    if t_first is None:
+                        t_first = time.perf_counter()
+                    chunks += 1
+    t_end = time.perf_counter()
+    wall_s = max(1e-4, t_end - t0)
+    if comp_toks <= 0:
+        comp_toks = max(1, chunks)
+    ttft_s = (t_first - t0) if t_first is not None else 0.0
+    decode_s = max(1e-4, (t_end - t_first) if (t_first is not None and comp_toks > 1) else wall_s)
+    decode_toks = max(1, comp_toks - 1) if (t_first is not None and comp_toks > 1) else comp_toks
+    decode_tps = decode_toks / decode_s
+    return comp_toks, decode_tps, ttft_s, wall_s
+
+
 def _cmd_bench(args: argparse.Namespace) -> int:
+    from concurrent.futures import ThreadPoolExecutor
+
     url = args.base_url.rstrip("/") + "/v1/chat/completions"
     prompts = [
         "Write a Python function to merge k sorted linked lists with type annotations.",
@@ -210,27 +268,50 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         "Explain how speculative decoding preserves exact target token distributions in 4 bullet points.",
         "Implement a thread-safe LRU cache in Rust using HashMap and VecDeque.",
     ]
-    results = []
-    for i in range(int(args.num_prompts)):
-        body = json.dumps(
-            {
-                "model": args.model,
-                "messages": [{"role": "user", "content": prompts[i % len(prompts)]}],
-                "max_tokens": int(args.max_tokens),
-                "temperature": float(args.temperature),
-            }
-        ).encode("utf-8")
-        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-        t0 = time.perf_counter()
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        dt = max(1e-4, time.perf_counter() - t0)
-        comp_toks = int(data.get("usage", {}).get("completion_tokens", 0))
-        tps = comp_toks / dt
-        results.append(tps)
-        print(f"  req {i + 1:02d}/{args.num_prompts}: {comp_toks:3d} toks in {dt:5.2f}s  ({tps:6.1f} tok/s)")
-    spark = render_sparkline(results, width=28, lo=0.0)
-    print("\n" + format_bench_scorecard(model, results, spark))
+    conc_list = [max(1, int(x.strip())) for x in str(getattr(args, "concurrency", "1")).split(",") if x.strip()]
+    all_decode_tps: list[float] = []
+    for conc in conc_list:
+        n_req = max(int(args.num_prompts), conc)
+        if len(conc_list) > 1:
+            print(f"\n=== Concurrency B={conc} ({n_req} requests) ===")
+        results: list[float] = []
+        if conc == 1:
+            for i in range(n_req):
+                comp_toks, dec_tps, ttft_s, wall_s = _run_one_bench_req(
+                    url, args.model, prompts[i % len(prompts)], int(args.max_tokens), float(args.temperature)
+                )
+                results.append(dec_tps)
+                print(
+                    f"  req {i + 1:02d}/{n_req}: {comp_toks:3d} toks | "
+                    f"decode {dec_tps:6.1f} tok/s | TTFT {ttft_s * 1000:6.1f} ms | wall {wall_s:5.2f}s"
+                )
+        else:
+            t_b0 = time.perf_counter()
+            with ThreadPoolExecutor(max_workers=conc) as ex:
+                futs = [
+                    ex.submit(
+                        _run_one_bench_req,
+                        url,
+                        args.model,
+                        prompts[i % len(prompts)],
+                        int(args.max_tokens),
+                        float(args.temperature),
+                    )
+                    for i in range(n_req)
+                ]
+                outs = [f.result() for f in futs]
+            b_wall = max(1e-4, time.perf_counter() - t_b0)
+            tot_toks = sum(o[0] for o in outs)
+            results = [o[1] for o in outs]
+            agg_tps = tot_toks / b_wall
+            mean_ttft_ms = 1000.0 * sum(o[2] for o in outs) / max(1, len(outs))
+            print(
+                f"  B={conc:2d} aggregate: {agg_tps:7.1f} tok/s ({tot_toks} toks in {b_wall:.2f}s) | "
+                f"per-req decode {sum(results) / len(results):6.1f} tok/s | mean TTFT {mean_ttft_ms:6.1f} ms"
+            )
+        all_decode_tps.extend(results)
+    spark = render_sparkline(all_decode_tps, width=28, lo=0.0)
+    print("\n" + format_bench_scorecard(args.model, all_decode_tps, spark))
     return 0
 
 
@@ -356,6 +437,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_bench.add_argument("base_url", nargs="?", default="http://127.0.0.1:8000")
     p_bench.add_argument("--model", required=True)
     p_bench.add_argument("--num-prompts", type=int, default=8)
+    p_bench.add_argument("--concurrency", type=str, default="1", help="Comma-separated concurrency levels, e.g. 1,8")
     p_bench.add_argument("--max-tokens", type=int, default=128)
     p_bench.add_argument("--temperature", type=float, default=0.0)
 

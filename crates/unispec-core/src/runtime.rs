@@ -3,10 +3,11 @@
 //! background `std::thread` self-learning, and cross-engine `.safetensors` adapter persistence).
 //! Dynamically supports `25M` (`6L × 512d`) and `50M` (`8L × 640d + 384d ByteHead + every_step_z`).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Mutex, OnceLock,
 };
 use std::time::Instant;
 
@@ -15,16 +16,59 @@ use crate::core_1d_s2::{
     CTX_BRIDGE_WINDOW, K_HORIZONS, MAX_D_U,
 };
 #[cfg(feature = "cuda")]
-use crate::cuda_backend::{CudaCore1DS2, CudaOnlineTrainer};
+use crate::cuda_backend::{CudaCore1DS2, CudaOnlineTrainer, MAX_CUDA_SLOTS};
 #[cfg(feature = "metal")]
 use crate::metal_backend::MetalCore1DS2;
 use crate::online_trainer::{AsyncRustTrainer, ReplaySample};
 use crate::vocab_trie::{compute_adapter_cache_path, JsonSchemaByteMask, VocabByteTrie};
 #[cfg(feature = "vulkan")]
-use crate::vulkan_backend::VulkanCore1DS2;
+use crate::vulkan_backend::{VulkanCore1DS2, MAX_VULKAN_SLOTS};
 
 pub const DEFAULT_MAX_SLOTS: usize = 64;
 pub const TIER1_WINDOW: usize = 4096;
+
+static ACTIVE_ADAPTER_PATHS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+static HANDLE_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+fn claim_adapter_cache_path(base: PathBuf) -> PathBuf {
+    let reg = ACTIVE_ADAPTER_PATHS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = reg.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.insert(base.clone()) {
+        return base;
+    }
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("adapter");
+    let ext = base
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("safetensors");
+    let parent = base.parent().unwrap_or_else(|| Path::new("."));
+    let unique = loop {
+        let seq = HANDLE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cand = parent.join(format!("{}_h{}.{}", stem, seq, ext));
+        if guard.insert(cand.clone()) {
+            break cand;
+        }
+    };
+    eprintln!(
+        "[unispec] WARNING: adapter cache path '{}' is already claimed by another active handle in this process; \
+         using isolated save path '{}' to prevent silent overwrite. \
+         Tip: share one UniSpecRuntime handle with slot_id=0..{} instead of creating one handle per slot.",
+        base.display(),
+        unique.display(),
+        DEFAULT_MAX_SLOTS - 1
+    );
+    unique
+}
+
+fn release_adapter_cache_path(path: &Path) {
+    if let Some(reg) = ACTIVE_ADAPTER_PATHS.get() {
+        let mut guard = reg.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(path);
+    }
+}
 
 struct SlotState {
     committed_state: Vec<f32>, // [n_layers * d_u]
@@ -37,6 +81,10 @@ struct SlotState {
     hist: Vec<i32>,
     byte_tail: Vec<u8>,
     json_mask: JsonSchemaByteMask,
+    last_draft_logit_p: [f32; K_HORIZONS],
+    last_draft_z_eff: Vec<f32>, // [K_HORIZONS * d_u]
+    last_drafts: [i32; K_HORIZONS],
+    last_draft_k: usize,
 }
 
 impl SlotState {
@@ -52,6 +100,10 @@ impl SlotState {
             hist: Vec::with_capacity(TIER1_WINDOW),
             byte_tail: Vec::with_capacity(128),
             json_mask: JsonSchemaByteMask::new(),
+            last_draft_logit_p: [0.0f32; K_HORIZONS],
+            last_draft_z_eff: vec![0.0f32; K_HORIZONS * dims.d_u],
+            last_drafts: [-1i32; K_HORIZONS],
+            last_draft_k: 0,
         }
     }
 
@@ -66,6 +118,10 @@ impl SlotState {
         self.hist.clear();
         self.byte_tail.clear();
         self.json_mask.keys.clear();
+        self.last_draft_logit_p = [0.0f32; K_HORIZONS];
+        self.last_draft_z_eff.fill(0.0);
+        self.last_drafts = [-1i32; K_HORIZONS];
+        self.last_draft_k = 0;
     }
 
     fn append_bytes_from_tokens(&mut self, trie: &VocabByteTrie, toks: &[i32]) {
@@ -359,10 +415,6 @@ pub struct NativeUniSpecRuntime {
     slots: Vec<SlotState>,
     pub alpha_ema: f32,
     pub conf_head: OnlineConfidenceHead,
-    last_draft_logit_p: [f32; K_HORIZONS],
-    last_draft_z_eff: Vec<f32>, // [K_HORIZONS * d_u]
-    last_drafts: [i32; K_HORIZONS],
-    last_draft_k: usize,
     last_observe_time: Option<Instant>,
     round_ms_ema: f32,
     tok_per_round_ema: f32,
@@ -412,10 +464,10 @@ impl NativeUniSpecRuntime {
         let (e_full_q8, e_full_scale) = core_raw.e_phi.materialize_vocab_q8(vocab_bytes);
 
         let mut adapter = OnlineAdapter::new_zero_for(dims, hidden_dim);
-        let auto_adapter_path = adapter_cache_dir
+        let base_adapter_path = adapter_cache_dir
             .map(|d| compute_adapter_cache_path(d, vocab_bytes, hidden_dim, model_id));
         let mut has_warm_adapter = false;
-        if let Some(ref p) = auto_adapter_path {
+        if let Some(ref p) = base_adapter_path {
             if p.exists() && adapter.load_safetensors(p).is_ok() {
                 has_warm_adapter = adapter.bridge_ema_count >= 256;
                 if adapter.has_gear2_w2_lora() {
@@ -423,6 +475,7 @@ impl NativeUniSpecRuntime {
                 }
             }
         }
+        let auto_adapter_path = base_adapter_path.map(claim_adapter_cache_path);
         let core = Arc::new(core_raw);
 
         #[cfg(feature = "cuda")]
@@ -486,10 +539,6 @@ impl NativeUniSpecRuntime {
             slots,
             alpha_ema: 0.5,
             conf_head,
-            last_draft_logit_p: [0.0f32; K_HORIZONS],
-            last_draft_z_eff: vec![0.0f32; K_HORIZONS * dims.d_u],
-            last_drafts: [-1i32; K_HORIZONS],
-            last_draft_k: 0,
             last_observe_time: None,
             round_ms_ema: 5.0,
             tok_per_round_ema: 1.5,
@@ -696,16 +745,18 @@ impl NativeUniSpecRuntime {
         let s2_start = prompt_ids.len().saturating_sub(128);
         #[cfg(feature = "cuda")]
         if let Some(ref mut c) = self.cuda {
-            if sid == 0 {
-                c.reset_state();
+            if sid < MAX_CUDA_SLOTS {
+                c.select_slot(sid);
+                c.reset_slot(sid);
                 c.observe_tokens(&prompt_ids[s2_start..], false);
                 return;
             }
         }
         #[cfg(feature = "vulkan")]
         if let Some(ref mut v) = self.vulkan {
-            if sid == 0 {
-                v.reset_state();
+            if sid < MAX_VULKAN_SLOTS {
+                v.select_slot(sid);
+                v.reset_slot(sid);
                 v.observe_tokens(&prompt_ids[s2_start..], false);
                 return;
             }
@@ -766,25 +817,26 @@ impl NativeUniSpecRuntime {
             let rate = ((num_accepted.max(0) as f32) / (num_proposed as f32)).clamp(0.0, 1.0);
             self.alpha_ema = self.alpha_ema * 0.95 + rate * 0.05;
 
-            let k_eval = (num_proposed as usize).min(self.last_draft_k).min(K_HORIZONS);
+            let k_eval = (num_proposed as usize).min(self.slots[sid].last_draft_k).min(K_HORIZONS);
             let acc = num_accepted.max(0) as usize;
             if self.enable_episodic_cache && acc < k_eval && acc < token_ids.len() {
-                let rej = self.last_drafts[acc];
+                let rej = self.slots[sid].last_drafts[acc];
                 let bonus = token_ids[acc];
                 if let Some(ctx3) = Self::trailing_3gram(&self.slots[sid].hist, &token_ids[..acc]) {
                     self.episodic_cache.record(ctx3, rej, bonus);
                 }
             }
             for k in 0..k_eval {
-                let z_slice = &self.last_draft_z_eff[k * d_u..(k + 1) * d_u];
+                let z_slice = &self.slots[sid].last_draft_z_eff[k * d_u..(k + 1) * d_u];
+                let lp = self.slots[sid].last_draft_logit_p[k];
                 if k < acc {
-                    self.conf_head.update_bce(k, self.last_draft_logit_p[k], z_slice, 1.0);
+                    self.conf_head.update_bce(k, lp, z_slice, 1.0);
                 } else if k == acc {
-                    self.conf_head.update_bce(k, self.last_draft_logit_p[k], z_slice, 0.0);
+                    self.conf_head.update_bce(k, lp, z_slice, 0.0);
                     break;
                 }
             }
-            self.last_draft_k = 0;
+            self.slots[sid].last_draft_k = 0;
 
             // Adaptive plateau pacing (16 -> 128 ingests once warm & stable; snap to 16 on domain shift)
             let (_, _, ema_c, _) = self.trainer.stats();
@@ -816,7 +868,8 @@ impl NativeUniSpecRuntime {
         let mut used_cuda = false;
         #[cfg(feature = "cuda")]
         if let Some(ref mut c) = self.cuda {
-            if sid == 0 {
+            if sid < MAX_CUDA_SLOTS {
+                c.select_slot(sid);
                 let zs = c.observe_tokens(token_ids, true);
                 for (idx, &tid) in token_ids.iter().enumerate() {
                     if tid >= 0 && valid_toks.len() < K_HORIZONS && idx < zs.len() {
@@ -830,7 +883,8 @@ impl NativeUniSpecRuntime {
         #[cfg(feature = "vulkan")]
         if !used_cuda {
             if let Some(ref mut v) = self.vulkan {
-                if sid == 0 {
+                if sid < MAX_VULKAN_SLOTS {
+                    v.select_slot(sid);
                     let zs = v.observe_tokens(token_ids, true);
                     for (idx, &tid) in token_ids.iter().enumerate() {
                         if tid >= 0 && valid_toks.len() < K_HORIZONS && idx < zs.len() {
@@ -1083,8 +1137,8 @@ impl NativeUniSpecRuntime {
                     }
                 }
             }
-            self.last_drafts[..k_eff].copy_from_slice(&out_drafts[..k_eff]);
-            self.last_draft_k = k_eff;
+            self.slots[sid].last_drafts[..k_eff].copy_from_slice(&out_drafts[..k_eff]);
+            self.slots[sid].last_draft_k = k_eff;
             return k_eff;
         }
 
@@ -1096,8 +1150,8 @@ impl NativeUniSpecRuntime {
             {
                 let n_forced = self.trie.encode_greedy_prefix(&forced_bytes, k, out_drafts);
                 if n_forced > t1_len {
-                    self.last_drafts[..n_forced].copy_from_slice(&out_drafts[..n_forced]);
-                    self.last_draft_k = n_forced;
+                    self.slots[sid].last_drafts[..n_forced].copy_from_slice(&out_drafts[..n_forced]);
+                    self.slots[sid].last_draft_k = n_forced;
                     return n_forced;
                 }
             }
@@ -1113,7 +1167,7 @@ impl NativeUniSpecRuntime {
         // with no Tier-1 match, return K_eff = 0 immediately (0.00 ms propose, T=1 pure AR speed)
         // while observe() keeps running in shadow mode so AsyncRustTrainer learns at full speed.
         if is_cold && t1_len == 0 && cur_ema_c < 256 {
-            self.last_draft_k = 0;
+            self.slots[sid].last_draft_k = 0;
             return 0;
         }
 
@@ -1127,7 +1181,8 @@ impl NativeUniSpecRuntime {
         // 2a. Fast L2-resident W8A16 CUDA-Graph path (~0.42 ms on GPU!) with dynamic marginal roofline gate
         #[cfg(feature = "cuda")]
         if let Some(ref mut c) = self.cuda {
-            if sid == 0 {
+            if sid < MAX_CUDA_SLOTS {
+                c.select_slot(sid);
                 if let Some(ref mut ct) = self.cuda_trainer {
                     if ct.maybe_swap_d2d(c) {
                         self.trainer.record_external_cuda_stats(ct.swaps_applied, ct.steps_done);
@@ -1183,12 +1238,12 @@ impl NativeUniSpecRuntime {
                 for j in 0..k_limit {
                     let z_j = &z_effs[j * d_u..(j + 1) * d_u];
                     let (s_j, logit_p) = self.conf_head.score(j, logps[j], z_j);
-                    self.last_draft_logit_p[j] = logit_p;
-                    self.last_draft_z_eff[j * d_u..(j + 1) * d_u].copy_from_slice(z_j);
+                    self.slots[sid].last_draft_logit_p[j] = logit_p;
+                    self.slots[sid].last_draft_z_eff[j * d_u..(j + 1) * d_u].copy_from_slice(z_j);
                     let is_t1 = j < t1_pass_len && t1_buf[j] >= 0;
                     if j == 0 && is_cold && !is_t1 && !soft_t1_overrode_0 && s_j < 0.60 {
                         // Shadow-learn K_eff = 0 (skip low-confidence cold draft)
-                        self.last_draft_k = 0;
+                        self.slots[sid].last_draft_k = 0;
                         return 0;
                     }
                     if j >= 1 && !is_t1 && (cum_s * s_j < tail_thresh) {
@@ -1215,15 +1270,15 @@ impl NativeUniSpecRuntime {
                         }
                     }
                 }
-                self.last_drafts[..k_eff].copy_from_slice(&out_drafts[..k_eff]);
-                self.last_draft_k = k_eff;
+                self.slots[sid].last_drafts[..k_eff].copy_from_slice(&out_drafts[..k_eff]);
+                self.slots[sid].last_draft_k = k_eff;
                 return k_eff;
             }
         }
 
         // 2b. Vulkan / Metal single-submit W8A32 GPU path (mirrors CUDA path)
         #[cfg(any(feature = "vulkan", feature = "metal"))]
-        if sid == 0 {
+        {
             let mut ran_gpu = false;
             let mut logps = [0.0f32; K_HORIZONS];
             let mut z_effs = vec![0.0f32; K_HORIZONS * d_u];
@@ -1236,13 +1291,16 @@ impl NativeUniSpecRuntime {
             let (swaps, _, _, _) = self.trainer.stats();
 
             #[cfg(feature = "vulkan")]
-            if let Some(ref mut v) = self.vulkan {
-                v.sync_adapter_if_needed(&adapter, swaps);
-                v.propose_with_conf(k, h_opt, &t1_buf, t1_pass_len, out_drafts, &mut logps, &mut z_effs);
-                ran_gpu = true;
+            if sid < MAX_VULKAN_SLOTS {
+                if let Some(ref mut v) = self.vulkan {
+                    v.select_slot(sid);
+                    v.sync_adapter_if_needed(&adapter, swaps);
+                    v.propose_with_conf(k, h_opt, &t1_buf, t1_pass_len, out_drafts, &mut logps, &mut z_effs);
+                    ran_gpu = true;
+                }
             }
             #[cfg(feature = "metal")]
-            if !ran_gpu {
+            if !ran_gpu && sid == 0 {
                 if let Some(ref mut m) = self.metal {
                     m.sync_adapter_if_needed(&adapter, swaps);
                     m.propose_with_conf(k, h_opt, &t1_buf, t1_pass_len, out_drafts, &mut logps, &mut z_effs);
@@ -1280,11 +1338,11 @@ impl NativeUniSpecRuntime {
                 for j in 0..k_limit {
                     let z_j = &z_effs[j * d_u..(j + 1) * d_u];
                     let (s_j, logit_p) = self.conf_head.score(j, logps[j], z_j);
-                    self.last_draft_logit_p[j] = logit_p;
-                    self.last_draft_z_eff[j * d_u..(j + 1) * d_u].copy_from_slice(z_j);
+                    self.slots[sid].last_draft_logit_p[j] = logit_p;
+                    self.slots[sid].last_draft_z_eff[j * d_u..(j + 1) * d_u].copy_from_slice(z_j);
                     let is_t1 = j < t1_pass_len && t1_buf[j] >= 0;
                     if j == 0 && is_cold && !is_t1 && !soft_t1_overrode_0 && s_j < 0.60 {
-                        self.last_draft_k = 0;
+                        self.slots[sid].last_draft_k = 0;
                         return 0;
                     }
                     if j >= 1 && !is_t1 && (cum_s * s_j < tail_thresh) {
@@ -1311,8 +1369,8 @@ impl NativeUniSpecRuntime {
                         }
                     }
                 }
-                self.last_drafts[..k_eff].copy_from_slice(&out_drafts[..k_eff]);
-                self.last_draft_k = k_eff;
+                self.slots[sid].last_drafts[..k_eff].copy_from_slice(&out_drafts[..k_eff]);
+                self.slots[sid].last_draft_k = k_eff;
                 return k_eff;
             }
         }
@@ -1375,8 +1433,8 @@ impl NativeUniSpecRuntime {
                 }
             }
         }
-        self.last_drafts[..k_eff].copy_from_slice(&out_drafts[..k_eff]);
-        self.last_draft_k = k_eff;
+        self.slots[sid].last_drafts[..k_eff].copy_from_slice(&out_drafts[..k_eff]);
+        self.slots[sid].last_draft_k = k_eff;
         k_eff
     }
 
@@ -1396,9 +1454,10 @@ impl NativeUniSpecRuntime {
         }
         td.k_primary = k_eff;
         if k_eff >= 2 && slot_id >= 0 && (slot_id as usize) < self.slots.len() {
+            let sid = slot_id as usize;
             let d_u = self.core.dims.d_u;
             let adapter = self.trainer.snapshot_live();
-            let z0 = &self.last_draft_z_eff[..d_u];
+            let z0 = &self.slots[sid].last_draft_z_eff[..d_u];
             let (tok1, tok2, ratio) = self.core.decode_trie_top2(z0, &self.trie, &adapter);
             td.alt_ratio = ratio;
             if tok2 >= 0 && tok2 != buf[0] && ratio > 0.50 && (tok1 == buf[0] || ratio > 0.65) {
@@ -1451,21 +1510,22 @@ impl NativeUniSpecRuntime {
     pub fn on_finish(&mut self, slot_id: i32) {
         self.last_observe_time = None;
         if slot_id >= 0 && (slot_id as usize) < self.slots.len() {
-            self.slots[slot_id as usize].reset();
+            let sid = slot_id as usize;
+            self.slots[sid].reset();
             #[cfg(feature = "cuda")]
-            if slot_id == 0 {
+            if sid < MAX_CUDA_SLOTS {
                 if let Some(ref mut c) = self.cuda {
-                    c.reset_state();
+                    c.reset_slot(sid);
                 }
             }
             #[cfg(feature = "vulkan")]
-            if slot_id == 0 {
+            if sid < MAX_VULKAN_SLOTS {
                 if let Some(ref mut v) = self.vulkan {
-                    v.reset_state();
+                    v.reset_slot(sid);
                 }
             }
             #[cfg(feature = "metal")]
-            if slot_id == 0 {
+            if sid == 0 {
                 if let Some(ref mut m) = self.metal {
                     m.reset_state();
                 }
@@ -1486,5 +1546,41 @@ impl Drop for NativeUniSpecRuntime {
         if swaps > self.last_saved_swaps {
             self.save_adapter_if_configured();
         }
+        if let Some(ref p) = self.auto_adapter_path {
+            release_adapter_cache_path(p);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_adapter_cache_path_hashes_full_long_model_id() {
+        let dir = Path::new("/tmp/unispec_test_cache");
+        let vocab = vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()];
+        let id_a = "/mnt/models/huggingface/very-long-shared-organization-prefix/Qwen3.5-35B-A3B-Q4_K_M.gguf";
+        let id_b = "/mnt/models/huggingface/very-long-shared-organization-prefix/Qwen3.5-35B-A3B-Q8_0.gguf";
+        let pa = compute_adapter_cache_path(dir, &vocab, 2048, Some(id_a));
+        let pb = compute_adapter_cache_path(dir, &vocab, 2048, Some(id_b));
+        assert_ne!(pa, pb, "Long shared-prefix model IDs must not collide");
+        assert!(pa.to_string_lossy().ends_with("_d2048.safetensors"));
+        assert!(pb.to_string_lossy().ends_with("_d2048.safetensors"));
+    }
+
+    #[test]
+    fn test_multi_handle_cache_collision_guard() {
+        let base = PathBuf::from("/tmp/unispec_collision_guard_test_unique.safetensors");
+        let p1 = claim_adapter_cache_path(base.clone());
+        assert_eq!(p1, base);
+        let p2 = claim_adapter_cache_path(base.clone());
+        assert_ne!(p2, base, "Second concurrent handle must get an isolated save path");
+        assert!(p2.to_string_lossy().contains("_h"));
+        release_adapter_cache_path(&p1);
+        release_adapter_cache_path(&p2);
+        let p3 = claim_adapter_cache_path(base.clone());
+        assert_eq!(p3, base, "Base path must be reclaimable after release");
+        release_adapter_cache_path(&p3);
     }
 }

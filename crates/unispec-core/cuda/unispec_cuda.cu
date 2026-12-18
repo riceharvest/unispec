@@ -20,6 +20,7 @@ static constexpr int K_HORIZONS = 5;
 static constexpr int BRIDGE_BOTTLENECK = 256;
 static constexpr float BRIDGE_SCALE = 16.0f / 256.0f;
 static constexpr int64_t BRIDGE_EMA_WARMUP = 256;
+static constexpr int MAX_CUDA_SLOTS = 64;
 
 #define CUDA_CHECK(call)                                                       \
     do {                                                                       \
@@ -673,6 +674,9 @@ struct UniSpecCudaCtx {
     __half *d_state = nullptr;
     __half *d_obs_state = nullptr;
     __half *d_obs_z = nullptr;
+    __half *d_slot_states = nullptr; // [MAX_CUDA_SLOTS * n_layers * d_u]
+    __half *d_slot_z = nullptr;      // [MAX_CUDA_SLOTS * d_u]
+    int active_slot = 0;
     __half *d_z = nullptr;
     __half *d_x = nullptr;
     __half *d_nx = nullptr;
@@ -953,6 +957,9 @@ UniSpecCudaCtx* unispec_cuda_create(
     c->d_state = upload_raw<__half>(nullptr, (size_t)n_layers * d_u);
     c->d_obs_state = upload_raw<__half>(nullptr, (size_t)n_layers * d_u);
     c->d_obs_z = upload_raw<__half>(nullptr, d_u);
+    c->d_slot_states = upload_raw<__half>(nullptr, (size_t)MAX_CUDA_SLOTS * n_layers * d_u);
+    c->d_slot_z = upload_raw<__half>(nullptr, (size_t)MAX_CUDA_SLOTS * d_u);
+    c->active_slot = 0;
     c->d_z = upload_raw<__half>(nullptr, d_u);
     c->d_x = upload_raw<__half>(nullptr, d_u);
     c->d_nx = upload_raw<__half>(nullptr, d_u);
@@ -1057,10 +1064,36 @@ void unispec_cuda_sync_adapter(
     CUDA_CHECK(cudaStreamSynchronize(c->stream));
 }
 
+void unispec_cuda_select_slot(UniSpecCudaCtx* c, int slot_id) {
+    if (!c || slot_id < 0 || slot_id >= MAX_CUDA_SLOTS || slot_id == c->active_slot) return;
+    size_t st_elems = (size_t)c->n_layers * c->d_u;
+    size_t z_elems = (size_t)c->d_u;
+    size_t st_bytes = st_elems * sizeof(__half);
+    size_t z_bytes = z_elems * sizeof(__half);
+    CUDA_CHECK(cudaMemcpyAsync(c->d_slot_states + (size_t)c->active_slot * st_elems, c->d_obs_state, st_bytes, cudaMemcpyDeviceToDevice, c->stream));
+    CUDA_CHECK(cudaMemcpyAsync(c->d_slot_z + (size_t)c->active_slot * z_elems, c->d_obs_z, z_bytes, cudaMemcpyDeviceToDevice, c->stream));
+    CUDA_CHECK(cudaMemcpyAsync(c->d_obs_state, c->d_slot_states + (size_t)slot_id * st_elems, st_bytes, cudaMemcpyDeviceToDevice, c->stream));
+    CUDA_CHECK(cudaMemcpyAsync(c->d_obs_z, c->d_slot_z + (size_t)slot_id * z_elems, z_bytes, cudaMemcpyDeviceToDevice, c->stream));
+    c->active_slot = slot_id;
+}
+
+void unispec_cuda_reset_slot(UniSpecCudaCtx* c, int slot_id) {
+    if (!c || slot_id < 0 || slot_id >= MAX_CUDA_SLOTS) return;
+    size_t st_elems = (size_t)c->n_layers * c->d_u;
+    size_t z_elems = (size_t)c->d_u;
+    size_t st_bytes = st_elems * sizeof(__half);
+    size_t z_bytes = z_elems * sizeof(__half);
+    CUDA_CHECK(cudaMemsetAsync(c->d_slot_states + (size_t)slot_id * st_elems, 0, st_bytes, c->stream));
+    CUDA_CHECK(cudaMemsetAsync(c->d_slot_z + (size_t)slot_id * z_elems, 0, z_bytes, c->stream));
+    if (slot_id == c->active_slot) {
+        CUDA_CHECK(cudaMemsetAsync(c->d_obs_state, 0, st_bytes, c->stream));
+        CUDA_CHECK(cudaMemsetAsync(c->d_obs_z, 0, z_bytes, c->stream));
+    }
+}
+
 void unispec_cuda_reset_state(UniSpecCudaCtx* c) {
     if (!c) return;
-    CUDA_CHECK(cudaMemsetAsync(c->d_obs_state, 0, (size_t)c->n_layers * c->d_u * sizeof(__half), c->stream));
-    CUDA_CHECK(cudaMemsetAsync(c->d_obs_z, 0, (size_t)c->d_u * sizeof(__half), c->stream));
+    unispec_cuda_reset_slot(c, c->active_slot);
 }
 
 void unispec_cuda_observe_tokens(
@@ -1204,6 +1237,7 @@ void unispec_cuda_destroy(UniSpecCudaCtx* c) {
     }
     cudaFree(c->bridge_ema_count);
     cudaFree(c->d_state); cudaFree(c->d_obs_state); cudaFree(c->d_obs_z);
+    cudaFree(c->d_slot_states); cudaFree(c->d_slot_z);
     cudaFree(c->d_z); cudaFree(c->d_x); cudaFree(c->d_nx);
     cudaFree(c->d_gi); cudaFree(c->d_gh); cudaFree(c->d_gu); cudaFree(c->d_act);
     cudaFree(c->d_z_step); cudaFree(c->d_z_eff); cudaFree(c->d_z_proj);

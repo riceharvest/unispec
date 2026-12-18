@@ -5,6 +5,8 @@
 use crate::core_1d_s2::{Core1DS2Weights, OnlineAdapter};
 use crate::vocab_trie::VocabByteTrie;
 
+pub const MAX_VULKAN_SLOTS: usize = 64;
+
 #[repr(C)]
 struct UniSpecVulkanCtx {
     _private: [u8; 0],
@@ -62,6 +64,8 @@ extern "C" {
         bridge_ema_count: i64,
     );
 
+    fn unispec_vulkan_select_slot(c: *mut UniSpecVulkanCtx, slot_id: i32);
+    fn unispec_vulkan_reset_slot(c: *mut UniSpecVulkanCtx, slot_id: i32);
     fn unispec_vulkan_reset_state(c: *mut UniSpecVulkanCtx);
 
     fn unispec_vulkan_observe_tokens(
@@ -192,6 +196,18 @@ impl VulkanCore1DS2 {
         }
         self.last_synced_swaps = swaps;
         self.ever_synced = true;
+    }
+
+    pub fn select_slot(&mut self, slot_id: usize) {
+        if slot_id < MAX_VULKAN_SLOTS {
+            unsafe { unispec_vulkan_select_slot(self.ptr, slot_id as i32) };
+        }
+    }
+
+    pub fn reset_slot(&mut self, slot_id: usize) {
+        if slot_id < MAX_VULKAN_SLOTS {
+            unsafe { unispec_vulkan_reset_slot(self.ptr, slot_id as i32) };
+        }
     }
 
     pub fn reset_state(&mut self) {

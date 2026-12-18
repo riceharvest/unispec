@@ -266,9 +266,10 @@ def compute_adapter_cache_path(
         h.update(b"\x00")
     vhash = h.hexdigest()[:8]
     raw_id = str(model_id or "model")
-    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_id).strip("_")[:48] or "model"
+    mhash = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:8]
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_id).strip("_")[:32] or "model"
     d_tag = int(hidden_dim) if (hidden_dim is not None and int(hidden_dim) > 0) else 0
-    return Path(cache_dir) / f"{safe_id}_{vhash}_d{d_tag}.safetensors"
+    return Path(cache_dir) / f"{safe_id}_{mhash}_{vhash}_d{d_tag}.safetensors"
 
 
 class UniSpecRuntime:

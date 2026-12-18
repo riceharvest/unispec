@@ -57,8 +57,8 @@ unispec serve /path/to/model.gguf --engine llamacpp --model-path /path/to/unispe
 unispec serve Qwen/Qwen3-8B --engine vllm --no-hud
 unispec serve Qwen/Qwen3-8B --engine vllm --dry-run
 
-# Watch live throughput climb against a running server
-unispec bench http://127.0.0.1:8000 --model Qwen/Qwen3-8B --num-prompts 16
+# Watch live throughput climb against a running server (supports SSE decode tok/s + concurrency sweep)
+unispec bench http://127.0.0.1:8000 --model Qwen/Qwen3-8B --num-prompts 16 --concurrency 1,8
 ```
 
 *(The HUD auto-disables when stdout is not a TTY, e.g. in CI or piped logs. Pass `--model-path /path/to/unispec-v1` for air-gapped deploys.)*
@@ -219,36 +219,42 @@ cmake --build build/llama_unispec -j
   /path/to/unispec-v1/model.safetensors
 ```
 
-> **Cross-engine adapters:** Adapters saved in `.safetensors` format by `vLLM` or `SGLang` warm-load directly into `llama.cpp` and `Strata` (and vice versa), keyed automatically by `(model_id, sha256(vocab_bytes)[:8], hidden_dim)`.
+> **Cross-engine adapters:** Adapters saved in `.safetensors` format by `vLLM` or `SGLang` warm-load directly into `llama.cpp` and `Strata` (and vice versa), keyed automatically by `(safe_prefix(model_id), sha256(model_id)[:8], sha256(vocab_bytes)[:8], hidden_dim)` — full `model_id` strings are always hashed so long shared-prefix model paths never collide.
 
 ---
 
 ## 5. `Strata` & Custom C / C++ / Rust Engines (`unispec.h`)
 
-Link `libunispec_core` and include [`crates/unispec-core/include/unispec.h`](../crates/unispec-core/include/unispec.h). The entire integration is 5 C-ABI calls:
+Link `libunispec_core` and include [`crates/unispec-core/include/unispec.h`](../crates/unispec-core/include/unispec.h). Share **one `UniSpecHandle*`** across all concurrent requests using `slot_id = 0..63` (all 64 slots run on GPU on CUDA and Vulkan and share one `AsyncRustTrainer` + adapter cache file). The entire integration is 5 C-ABI calls:
 
 ```c
 #include "unispec.h"
 
-// 1. Mount once at model load (CSR flat UTF-8 vocab bytes + optional hidden_dim)
+// 1. Mount ONCE at model load (CSR flat UTF-8 vocab bytes + optional hidden_dim)
 UniSpecHandle* h = unispec_mount(
     "/path/to/unispec-v1/model.safetensors",
     flat_vocab_bytes, vocab_offsets, vocab_size,
     eos_ids, n_eos,
-    hidden_dim,                 // 0 for token-only mode
+    hidden_dim,                  // 0 for token-only mode
     "/var/lib/unispec/adapters", // NULL to disable disk persistence
     "my-model-id"
 );
 
-// 2. Warm up a new request's prompt (bounded to last 36 tokens for S2, 4096 for Tier-1)
+// 2. Call ONCE per request after prompt prefill (RESETS slot_id before ingesting prompt;
+//    NEVER call inside the decode loop!)
 unispec_warmup_prompt(h, slot_id, prompt_ids, prompt_len);
 
-// 3. On every verify step: feed newly committed tokens + optional frontier hidden state
-unispec_observe(h, slot_id, committed_ids, n_committed, frontier_h_fp32, alpha_step);
+// 3. On every verify step: feed newly committed tokens + optional frontier hidden & top-16 logprobs
+unispec_observe(
+    h, slot_id, committed_ids, n_committed,
+    num_accepted, num_proposed,
+    frontier_h_fp32_or_null,
+    top16_ids_or_null, top16_logprobs_or_null
+);
 
-// 4. Draft next K tokens (~0.42 ms on CUDA)
+// 4. Draft next K tokens (~0.42 ms on CUDA / Vulkan across slots 0..63)
 int32_t drafts[5];
-int k_eff = unispec_propose(h, slot_id, 5, drafts);
+size_t k_eff = unispec_propose(h, slot_id, 5, drafts);
 
 // 5. On request finish / eviction, and shutdown
 unispec_on_finish(h, slot_id);

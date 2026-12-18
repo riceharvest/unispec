@@ -402,6 +402,13 @@ pub fn compute_adapter_cache_path(
         digest[0], digest[1], digest[2], digest[3]
     );
     let raw_id = model_id.unwrap_or("model");
+    let mut mh = Sha256::new();
+    mh.update(raw_id.as_bytes());
+    let m_digest = mh.finalize();
+    let mhash = format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        m_digest[0], m_digest[1], m_digest[2], m_digest[3]
+    );
     let mut safe = String::with_capacity(raw_id.len());
     let mut prev_us = false;
     for ch in raw_id.chars() {
@@ -417,7 +424,7 @@ pub fn compute_adapter_cache_path(
     let safe_id = if safe_trimmed.is_empty() {
         "model"
     } else {
-        &safe_trimmed[..safe_trimmed.len().min(48)]
+        &safe_trimmed[..safe_trimmed.len().min(32)]
     };
-    cache_dir.join(format!("{}_{}_d{}.safetensors", safe_id, vhash, hidden_dim))
+    cache_dir.join(format!("{}_{}_{}_d{}.safetensors", safe_id, mhash, vhash, hidden_dim))
 }

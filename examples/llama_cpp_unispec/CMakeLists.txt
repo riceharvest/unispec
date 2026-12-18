@@ -23,8 +23,16 @@ target_link_directories(unispec_llama_runner PRIVATE
 target_link_libraries(unispec_llama_runner PRIVATE
     llama
     ggml
+    ggml-base
     unispec_core
 )
+foreach(_ggml_opt ggml-cpu ggml-vulkan ggml-cuda)
+    find_library(_found_${_ggml_opt} NAMES ${_ggml_opt}
+        PATHS "${LLAMA_BUILD_DIR}/bin" "${LLAMA_BUILD_DIR}/ggml/src" NO_DEFAULT_PATH)
+    if(_found_${_ggml_opt})
+        target_link_libraries(unispec_llama_runner PRIVATE "${_found_${_ggml_opt}}")
+    endif()
+endforeach()
 if(UNIX AND NOT APPLE)
     target_link_libraries(unispec_llama_runner PRIVATE pthread dl m)
 endif()
