@@ -956,7 +956,9 @@ class UniSpecRuntime:
                 self.slot_has_h[s_idx] = torch.where(valid_slot, torch.ones_like(valid_slot), self.slot_has_h[s_idx])
                 if self.core.bridge is not None:
                     self.core.bridge.update_ema(h_f, valid_mask=valid_slot)
-                    self._native_ema_dirty = True
+                    self._native_ema_sync_ctr = int(getattr(self, "_native_ema_sync_ctr", 0)) + 1
+                    if (self._native_ema_sync_ctr & 15) == 0:
+                        self._native_ema_dirty = True
                     if self.slot_ctx_ring is not None and self.slot_ctx_ptr is not None and self.slot_ctx_len is not None:
                         u_ctx = self.core.bridge.project_ctx(h_f).to(dtype=self.dtype)
                         ptrs = self.slot_ctx_ptr[s_idx].long()

@@ -281,18 +281,22 @@ class AsyncAdapterTrainer:
             ks = min(int(topk_ids.shape[-1]), self.k_soft)
             self.buf_topk_ids[fifo_idx, :K_in, :ks] = topk_ids[:, :K_in, :ks].to(device=dev, dtype=torch.int32)
             self.buf_topk_lp[fifo_idx, :K_in, :ks] = topk_lp[:, :K_in, :ks].to(device=dev, dtype=torch.bfloat16)
-            self.buf_has_topk[fifo_idx] = topk_ids[:, 0, 0].to(device=dev) >= 0
+            self.buf_has_topk.index_copy_(0, fifo_idx, topk_ids[:, 0, 0].to(device=dev) >= 0)
             self._any_topk_cpu = True
         else:
-            self.buf_has_topk[fifo_idx] = False
+            self.buf_has_topk.index_fill_(0, fifo_idx, False)
 
         if ctx_toks is not None and ctx_toks.numel() > 0:
             lc = min(int(ctx_toks.shape[1]), self.gear2_ctx_len)
-            self.buf_ctx_toks[fifo_idx, :] = -1
-            self.buf_ctx_toks[fifo_idx, -lc:] = ctx_toks[:, -lc:].to(device=dev, dtype=torch.int32)
+            if lc == self.gear2_ctx_len:
+                self.buf_ctx_toks.index_copy_(0, fifo_idx, ctx_toks[:, -lc:].to(device=dev, dtype=torch.int32))
+            else:
+                new_ctx = torch.full((B, self.gear2_ctx_len), -1, device=dev, dtype=torch.int32)
+                new_ctx[:, -lc:] = ctx_toks[:, -lc:].to(device=dev, dtype=torch.int32)
+                self.buf_ctx_toks.index_copy_(0, fifo_idx, new_ctx)
             self._any_ctx_cpu = True
         else:
-            self.buf_ctx_toks[fifo_idx, :] = -1
+            self.buf_ctx_toks.index_fill_(0, fifo_idx, -1)
 
         if (
             self.buf_ctx_ring is not None
