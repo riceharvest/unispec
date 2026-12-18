@@ -67,7 +67,7 @@ class RuntimeConfig:
     knapsack_min_marginal_gain: float = 0.15
     moe_spare_ratio: float = 0.55
     use_native_cuda_batch: bool = True
-    enable_roofline_guard: bool = True
+    enable_roofline_guard: bool = False
     roofline_margin: float = 1.03
     dtype: torch.dtype = torch.bfloat16
     device: str = "cuda"
