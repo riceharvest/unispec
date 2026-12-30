@@ -44,6 +44,8 @@ class SglangUniSpecShim:
         tokenizer: Any,
         *,
         hidden_dim: int | None = None,
+        num_taps: int | None = None,
+        ctx_window: int | None = None,
         tp_group: Any | None = None,
         pretrained_ckpt: str | Path | None = None,
         adapter_path: str | Path | None = None,
@@ -54,6 +56,8 @@ class SglangUniSpecShim:
             vocab_bytes,
             eos_ids,
             hidden_dim=hidden_dim,
+            num_taps=num_taps,
+            ctx_window=ctx_window,
             tp_group=tp_group,
             pretrained_ckpt=pretrained_ckpt,
             adapter_path=adapter_path,
@@ -190,6 +194,57 @@ class SglangUniSpecShim:
         return self.runtime.propose_micro_tree(
             slot_t, chain_len=chain_len, fork_len=fork_len, fork_ratio=fork_ratio
         )
+
+    @torch.no_grad()
+    def draft_best_first_tree_batch(
+        self,
+        reqs: Sequence[Any],
+        *,
+        budget: int = 15,
+        beam_width: int = 2,
+        max_depth: int = 8,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Loopy-style `budget`-node best-first draft tree for SGLang FlashInfer tree verification."""
+        rid_key = tuple(getattr(r, "rid", r) for r in reqs)
+        if self._cached_rids == rid_key and self._cached_slot_t is not None:
+            slot_t = self._cached_slot_t
+        else:
+            if any(_is_dummy_req(r) for r in reqs):
+                M = max(1, int(budget))
+                B = len(reqs)
+                return (
+                    torch.full((B, M), -1, dtype=torch.int32, device=self.runtime.device),
+                    torch.full((B, M), -1, dtype=torch.int32, device=self.runtime.device),
+                    torch.zeros((B, M, M), dtype=torch.bool, device=self.runtime.device),
+                    torch.full((B, M), -1.0e9, dtype=torch.float32, device=self.runtime.device),
+                    torch.zeros((B,), dtype=torch.bool, device=self.runtime.device),
+                )
+            sids = [self.slots.get_or_alloc(rid)[0] for rid in rid_key]
+            slot_t = self.slots.stage_slots(sids)
+        return self.runtime.propose_best_first_tree(
+            slot_t, budget=budget, beam_width=beam_width, max_depth=max_depth
+        )
+
+    @torch.no_grad()
+    def draft_dynamic_burst_batch(
+        self,
+        reqs: Sequence[Any],
+        *,
+        k_neural: int = 5,
+        max_burst: int = 128,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Loopy-style dynamic copy-lookup burst (`[neural] + [0..112 copy]`) for SGLang."""
+        rid_key = tuple(getattr(r, "rid", r) for r in reqs)
+        if self._cached_rids == rid_key and self._cached_slot_t is not None:
+            slot_t = self._cached_slot_t
+        else:
+            if any(_is_dummy_req(r) for r in reqs):
+                B = len(reqs)
+                z = torch.zeros((B,), dtype=torch.int32, device=self.runtime.device)
+                return torch.full((B, int(max_burst)), -1, dtype=torch.int32, device=self.runtime.device), z, z
+            sids = [self.slots.get_or_alloc(rid)[0] for rid in rid_key]
+            slot_t = self.slots.stage_slots(sids)
+        return self.runtime.propose_dynamic_burst(slot_t, k_neural=k_neural, max_burst=max_burst)
 
     @torch.no_grad()
     def finish_or_retract(self, reqs: Sequence[Any]) -> None:

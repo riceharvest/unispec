@@ -707,36 +707,420 @@ def allocate_knapsack_k(
     return k_per_req
 
 
-class TenantIsolatedSuffixCache:
-    """32-bit `tenant_id`-tagged suffix matcher eliminating cross-tenant speculative timing leaks."""
+def normalize_lora_id(lora_id: Any | None) -> str | None:
+    """Normalize a vLLM `lora_int_id` / `lora_name` / `LoRARequest` into a canonical string key (or `None` for base)."""
+    if lora_id is None:
+        return None
+    if hasattr(lora_id, "lora_int_id") or hasattr(lora_id, "lora_name") or hasattr(lora_id, "lora_id"):
+        raw_name = getattr(lora_id, "lora_name", None)
+        if raw_name is not None and str(raw_name).strip():
+            lora_id = raw_name
+        else:
+            raw_int = getattr(lora_id, "lora_int_id", None)
+            if raw_int is None:
+                raw_int = getattr(lora_id, "lora_id", None)
+            lora_id = raw_int
+    if lora_id is None or isinstance(lora_id, bool):
+        return None
+    if isinstance(lora_id, int):
+        return None if lora_id <= 0 else f"lora:{lora_id}"
+    s = str(lora_id).strip()
+    if not s or s.lower() in ("0", "none", "base", "null"):
+        return None
+    if s.isdigit():
+        iv = int(s)
+        return None if iv <= 0 else f"lora:{iv}"
+    return s
 
-    def __init__(self, max_ngram: int = 4) -> None:
+
+class TenantIsolatedSuffixCache:
+    """32-bit `tenant_id` / `(tenant_id, lora_id)`-tagged bounded-LRU suffix matcher."""
+
+    def __init__(
+        self,
+        max_ngram: int = 4,
+        *,
+        max_tenants: int = 256,
+        max_entries_per_tenant: int = 8192,
+    ) -> None:
         self.max_ngram = int(max_ngram)
-        # Map (tenant_hash, ngram_tuple) -> list of candidate next tokens (for Soft Pointer too!)
+        self.max_tenants = max(1, int(max_tenants))
+        self.max_entries_per_tenant = max(64, int(max_entries_per_tenant))
+        # Map (tenant_hash, ngram_tuple) -> list of candidate next tokens (backward compatible with `_table`)
         self._table: dict[tuple[int, tuple[int, ...]], list[int]] = {}
+        self._tenant_keys: dict[int, list[tuple[int, tuple[int, ...]]]] = {}
+        # Same-tenant shared-prefix suffix table keyed by (tenant_hash, prefix_hash_u32, ngram_tuple)
+        # Enables safe repo suffix sharing across parallel agents of the SAME tenant (0 cross-tenant leaks!)
+        self._shared_prefix_table: dict[tuple[int, int, tuple[int, ...]], list[int]] = {}
+        self._shared_tenant_keys: dict[int, list[tuple[int, int, tuple[int, ...]]]] = {}
+        self._tenant_lru: list[int] = []
+        # Reverse tracking so clear_tenant(tid) & clear_lora(lid) also purge scoped `(tenant_id, lora_id)` entries
+        self._scope_ids_by_hash: dict[int, str] = {}
+
+    @staticmethod
+    def make_scoped_key(
+        tenant_id: str | None,
+        lora_id: Any | None = None,
+        *,
+        trusted_team_mode: bool = False,
+    ) -> str:
+        """Build a suffix-cache scope key isolating LoRAs (and tenants unless `trusted_team_mode=True`)."""
+        lid = normalize_lora_id(lora_id)
+        if trusted_team_mode:
+            return f"team::lora={lid or 'base'}"
+        tid = str(tenant_id) if tenant_id is not None else "default"
+        if lid is None:
+            return tid
+        return f"{tid}::lora={lid}"
 
     @staticmethod
     def tenant_hash(tenant_id: str) -> int:
         return int.from_bytes(hashlib.blake2b(tenant_id.encode("utf-8"), digest_size=4).digest(), "little")
 
-    def ingest(self, tenant_id: str, tokens: Sequence[int]) -> None:
+    @staticmethod
+    def prefix_hash_for_tokens(prefix_tokens: Sequence[int], *, max_tokens: int = 128) -> int:
+        """Deterministic 32-bit hash of a shared repo/system prefix for `(tenant_id, prefix_hash)` scoping."""
+        h = hashlib.blake2b(digest_size=4)
+        lim = min(len(prefix_tokens), max(1, int(max_tokens)))
+        for i in range(lim):
+            v = int(prefix_tokens[i])
+            if v >= 0:
+                h.update(v.to_bytes(4, "little", signed=False))
+        return int.from_bytes(h.digest(), "little")
+
+    def _touch_tenant(self, th: int) -> None:
+        if th in self._tenant_lru:
+            self._tenant_lru.remove(th)
+        self._tenant_lru.append(th)
+        while len(self._tenant_lru) > self.max_tenants:
+            evict_th = self._tenant_lru.pop(0)
+            self._scope_ids_by_hash.pop(evict_th, None)
+            for k in self._tenant_keys.pop(evict_th, ()):
+                self._table.pop(k, None)
+            for sk in self._shared_tenant_keys.pop(evict_th, ()):
+                self._shared_prefix_table.pop(sk, None)
+
+    def _clear_hash(self, th: int) -> None:
+        self._scope_ids_by_hash.pop(th, None)
+        for k in self._tenant_keys.pop(th, ()):
+            self._table.pop(k, None)
+        for k in [k for k in self._table if k[0] == th]:
+            self._table.pop(k, None)
+        for sk in self._shared_tenant_keys.pop(th, ()):
+            self._shared_prefix_table.pop(sk, None)
+        for sk in [sk for sk in self._shared_prefix_table if sk[0] == th]:
+            self._shared_prefix_table.pop(sk, None)
+        if th in self._tenant_lru:
+            self._tenant_lru.remove(th)
+
+    def clear_tenant(self, tenant_id: str) -> None:
+        tid = str(tenant_id)
+        matching_hashes = {self.tenant_hash(tid)}
+        prefix_match = f"{tid}::lora="
+        for h_k, scope_s in list(self._scope_ids_by_hash.items()):
+            if scope_s == tid or scope_s.startswith(prefix_match):
+                matching_hashes.add(h_k)
+        for th in matching_hashes:
+            self._clear_hash(th)
+
+    def clear_lora(self, lora_id: Any) -> None:
+        """Purge all suffix entries belonging to `lora_id` across all tenants / trusted team."""
+        lid = normalize_lora_id(lora_id) or "base"
+        suffix_match = f"::lora={lid}"
+        matching_hashes = [
+            h_k for h_k, scope_s in list(self._scope_ids_by_hash.items()) if scope_s.endswith(suffix_match)
+        ]
+        for th in matching_hashes:
+            self._clear_hash(th)
+
+    def ingest_shared_prefix(
+        self,
+        tenant_id: str,
+        prefix_hash: int,
+        tokens: Sequence[int],
+    ) -> None:
+        """Ingest repo/schema suffix n-grams scoped strictly to `(tenant_id, prefix_hash)`."""
         th = self.tenant_hash(tenant_id)
+        self._scope_ids_by_hash[th] = str(tenant_id)
+        ph = int(prefix_hash) & 0xFFFFFFFF
+        self._touch_tenant(th)
+        s_keys = self._shared_tenant_keys.setdefault(th, [])
         n = len(tokens)
         for i in range(1, n):
             nxt = int(tokens[i])
+            if nxt < 0:
+                continue
             for g in range(2, min(self.max_ngram, i) + 1):
-                key = (th, tuple(int(x) for x in tokens[i - g : i]))
+                ctx_t = tuple(int(x) for x in tokens[i - g : i])
+                if any(x < 0 for x in ctx_t):
+                    continue
+                key = (th, ph, ctx_t)
+                cands = self._shared_prefix_table.get(key)
+                if cands is None:
+                    self._shared_prefix_table[key] = [nxt]
+                    s_keys.append(key)
+                    if len(s_keys) > self.max_entries_per_tenant:
+                        drop_n = max(1, self.max_entries_per_tenant // 4)
+                        for old_k in s_keys[:drop_n]:
+                            self._shared_prefix_table.pop(old_k, None)
+                        del s_keys[:drop_n]
+                elif nxt not in cands:
+                    if len(cands) < 4:
+                        cands.append(nxt)
+                    else:
+                        cands[0] = nxt
+
+    def ingest(self, tenant_id: str, tokens: Sequence[int], *, prefix_hash: int | None = None) -> None:
+        th = self.tenant_hash(tenant_id)
+        self._scope_ids_by_hash[th] = str(tenant_id)
+        self._touch_tenant(th)
+        t_keys = self._tenant_keys.setdefault(th, [])
+        n = len(tokens)
+        for i in range(1, n):
+            nxt = int(tokens[i])
+            if nxt < 0:
+                continue
+            for g in range(2, min(self.max_ngram, i) + 1):
+                ctx_t = tuple(int(x) for x in tokens[i - g : i])
+                if any(x < 0 for x in ctx_t):
+                    continue
+                key = (th, ctx_t)
                 cands = self._table.get(key)
                 if cands is None:
                     self._table[key] = [nxt]
-                elif nxt not in cands and len(cands) < 4:
-                    cands.append(nxt)
+                    t_keys.append(key)
+                    if len(t_keys) > self.max_entries_per_tenant:
+                        # Evict oldest quarter for amortized O(1) bounded memory over 100+ turns
+                        drop_n = max(1, self.max_entries_per_tenant // 4)
+                        for old_k in t_keys[:drop_n]:
+                            self._table.pop(old_k, None)
+                        del t_keys[:drop_n]
+                elif nxt not in cands:
+                    if len(cands) < 4:
+                        cands.append(nxt)
+                    else:
+                        cands[0] = nxt
+        if prefix_hash is not None:
+            self.ingest_shared_prefix(tenant_id, int(prefix_hash), tokens)
 
-    def query_candidates(self, tenant_id: str, ctx: Sequence[int]) -> list[int]:
+    def query_candidates(
+        self,
+        tenant_id: str,
+        ctx: Sequence[int],
+        *,
+        prefix_hash: int | None = None,
+    ) -> list[int]:
         th = self.tenant_hash(tenant_id)
+        ph = (int(prefix_hash) & 0xFFFFFFFF) if prefix_hash is not None else None
         for g in range(min(self.max_ngram, len(ctx)), 1, -1):
-            key = (th, tuple(int(x) for x in ctx[-g:]))
-            cands = self._table.get(key)
+            ctx_t = tuple(int(x) for x in ctx[-g:])
+            cands = self._table.get((th, ctx_t))
             if cands:
                 return cands
+            if ph is not None:
+                scands = self._shared_prefix_table.get((th, ph, ctx_t))
+                if scands:
+                    return scands
         return []
+
+    def has_strong_match(
+        self,
+        tenant_id: str,
+        ctx: Sequence[int],
+        *,
+        min_ngram: int = 3,
+        prefix_hash: int | None = None,
+    ) -> bool:
+        """O(1) single-probe check for a `>= min_ngram` same-tenant (or same-tenant shared-prefix) suffix hit."""
+        g = int(min_ngram)
+        if g < 2 or len(ctx) < g:
+            return False
+        th = self.tenant_hash(tenant_id)
+        ctx_t = tuple(int(x) for x in ctx[-g:])
+        if (th, ctx_t) in self._table:
+            return True
+        if prefix_hash is not None and (th, int(prefix_hash) & 0xFFFFFFFF, ctx_t) in self._shared_prefix_table:
+            return True
+        return False
+
+    def query_continuation(
+        self,
+        tenant_id: str,
+        ctx: Sequence[int],
+        k: int,
+        *,
+        prefix_hash: int | None = None,
+    ) -> tuple[list[int], int]:
+        """Greedily chain up to `k` same-tenant (or same-tenant shared-prefix) suffix tokens; returns `(tokens, first_match_len)`."""
+        if k <= 0 or len(ctx) < 2:
+            return [], 0
+        th = self.tenant_hash(tenant_id)
+        ph = (int(prefix_hash) & 0xFFFFFFFF) if prefix_hash is not None else None
+        buf = [int(x) for x in ctx[-self.max_ngram :]]
+        out: list[int] = []
+        first_mlen = 0
+        for step in range(int(k)):
+            hit_tok = -1
+            hit_g = 0
+            for g in range(min(self.max_ngram, len(buf)), 1, -1):
+                ctx_t = tuple(buf[-g:])
+                cands = self._table.get((th, ctx_t))
+                if not cands and ph is not None:
+                    cands = self._shared_prefix_table.get((th, ph, ctx_t))
+                if cands:
+                    hit_tok = int(cands[-1])
+                    hit_g = g
+                    break
+            if hit_tok < 0:
+                break
+            if step == 0:
+                first_mlen = hit_g
+            out.append(hit_tok)
+            buf.append(hit_tok)
+            if len(buf) > self.max_ngram:
+                buf.pop(0)
+        return out, first_mlen
+
+
+@dataclass
+class CompactGDNStepTuple:
+    """`CompactGDN` (`arXiv:2612.43779`) rank-1 post-projection update tuple (`d_k + d_v + 1 = 257` floats/head)."""
+
+    k_vec: torch.Tensor      # [H, d_k]
+    v_delta: torch.Tensor    # [H, d_v] (delta = beta * (v - S^T k))
+    alpha: torch.Tensor      # [H, 1] decay scalar in (0, 1]
+    fallback_state: torch.Tensor | None = None  # only populated when min(alpha) <= eps
+
+
+class CompactGDNTreeRollback:
+    """`TreeStack` (`arXiv:2612.44947`) Ershov-DFS + `CompactGDN` (`2612.43779`) rank-1 GDN state rollback.
+
+    Stores only `d_k + d_v + 1 = 257` floats/head per speculative step instead of full `d_k * d_v = 16,384`
+    matrix snapshots (`63.7x` smaller) and schedules tree-verify DFS in Ershov-number order (`O(log N)` peak stack).
+    """
+
+    @staticmethod
+    def floats_per_head(d_k: int = 128, d_v: int = 128) -> int:
+        return int(d_k) + int(d_v) + 1
+
+    @staticmethod
+    def ershov_dfs_order(parent_idx: Sequence[int]) -> tuple[list[int], int]:
+        """Compute `TreeStack` Ershov-heaviest-first DFS traversal order & peak stack depth (`<= ceil(log2(N+1))`)."""
+        n = len(parent_idx)
+        if n == 0:
+            return [], 0
+        children: list[list[int]] = [[] for _ in range(n)]
+        roots: list[int] = []
+        for i, p in enumerate(parent_idx):
+            pi = int(p)
+            if pi < 0 or pi >= n or pi == i:
+                roots.append(i)
+            else:
+                children[pi].append(i)
+
+        # Bottom-up Ershov number: leaf -> 1; internal -> max(c) if unique max else max(c) + 1
+        ershov = [1] * n
+        post_order: list[int] = []
+        stack: list[tuple[int, bool]] = [(r, False) for r in reversed(roots)]
+        while stack:
+            u, expanded = stack.pop()
+            if expanded:
+                post_order.append(u)
+            else:
+                stack.append((u, True))
+                for c in children[u]:
+                    stack.append((c, False))
+        for u in post_order:
+            cs = children[u]
+            if not cs:
+                ershov[u] = 1
+            else:
+                vals = sorted((ershov[c] for c in cs), reverse=True)
+                ershov[u] = vals[0] if (len(vals) == 1 or vals[0] > vals[1]) else (vals[0] + 1)
+
+        # Visit heaviest Ershov child first so saved checkpoint stack stays O(log N)
+        order: list[int] = []
+        peak_stack = 0
+        cur_stack = 0
+
+        def _visit(u: int) -> None:
+            nonlocal peak_stack, cur_stack
+            order.append(u)
+            cs = sorted(children[u], key=lambda c: (-ershov[c], c))
+            if len(cs) > 1:
+                cur_stack += 1
+                peak_stack = max(peak_stack, cur_stack)
+            for idx_c, c in enumerate(cs):
+                _visit(c)
+                if idx_c == len(cs) - 1 and len(cs) > 1:
+                    cur_stack -= 1
+
+        for r in sorted(roots, key=lambda c: (-ershov[c], c)):
+            _visit(r)
+        return order, max(1, peak_stack)
+
+    @staticmethod
+    @torch.no_grad()
+    def forward_step(
+        state: torch.Tensor,          # [H, d_k, d_v] fp32
+        k_vec: torch.Tensor,          # [H, d_k]
+        v_vec: torch.Tensor,          # [H, d_v]
+        alpha: torch.Tensor,          # [H] or [H, 1] decay in [0, 1]
+        beta: torch.Tensor | float = 1.0,
+        *,
+        alpha_eps: float = 1e-4,
+    ) -> tuple[torch.Tensor, CompactGDNStepTuple]:
+        """Apply exact Gated DeltaNet rank-1 recurrence and emit a compact `257`-float rollback tuple."""
+        st_f = state.float()
+        kf = k_vec.float()
+        vf = v_vec.float()
+        af = alpha.float().reshape(st_f.shape[0], 1).clamp(0.0, 1.0)
+        bf = (
+            beta.float().reshape(st_f.shape[0], 1)
+            if isinstance(beta, torch.Tensor)
+            else torch.full((st_f.shape[0], 1), float(beta), device=st_f.device, dtype=torch.float32)
+        )
+        # Delta rule: v_delta = beta * (v - alpha * (S^T k)), S_new = alpha * S + k @ v_delta^T
+        pred_v = torch.einsum("hkv,hk->hv", st_f, kf) * af
+        v_delta = bf * (vf - pred_v)
+        s_new = st_f * af.unsqueeze(-1) + kf.unsqueeze(-1) * v_delta.unsqueeze(-2)
+        fb = st_f.clone() if bool((af <= float(alpha_eps)).any().item()) else None
+        return s_new.to(dtype=state.dtype), CompactGDNStepTuple(
+            k_vec=kf, v_delta=v_delta, alpha=af, fallback_state=fb
+        )
+
+    @staticmethod
+    @torch.no_grad()
+    def rollback_step(
+        state: torch.Tensor,
+        step_tuple: CompactGDNStepTuple,
+        *,
+        alpha_eps: float = 1e-4,
+    ) -> torch.Tensor:
+        """Exact O(d_k * d_v) inverse of one `forward_step` from its `257`-float tuple."""
+        if step_tuple.fallback_state is not None:
+            return step_tuple.fallback_state.to(device=state.device, dtype=state.dtype).clone()
+        st_f = state.float()
+        af = step_tuple.alpha.to(device=st_f.device, dtype=torch.float32).clamp(min=float(alpha_eps))
+        kf = step_tuple.k_vec.to(device=st_f.device, dtype=torch.float32)
+        vd = step_tuple.v_delta.to(device=st_f.device, dtype=torch.float32)
+        s_prev = (st_f - kf.unsqueeze(-1) * vd.unsqueeze(-2)) / af.unsqueeze(-1)
+        return s_prev.to(dtype=state.dtype)
+
+    @classmethod
+    @torch.no_grad()
+    def rollback_to_accepted_prefix(
+        cls,
+        state: torch.Tensor,
+        tuples: Sequence[CompactGDNStepTuple],
+        accepted_len: int,
+        *,
+        alpha_eps: float = 1e-4,
+    ) -> torch.Tensor:
+        """Roll back `len(tuples) - accepted_len` rejected speculative steps in exact reverse order."""
+        n_tot = len(tuples)
+        acc = max(0, min(int(accepted_len), n_tot))
+        cur = state
+        for idx in range(n_tot - 1, acc - 1, -1):
+            cur = cls.rollback_step(cur, tuples[idx], alpha_eps=alpha_eps)
+        return cur

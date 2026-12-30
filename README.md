@@ -100,6 +100,33 @@ UNISPEC_AUTO_DOWNLOAD=1 vllm serve RadixArk/Qwen4-35B-A3B-NVFP4 \
 
 *(Zero compiler required — wheel bundles multi-arch `sm_80/86/89/90/100/120` CUDA 12/13 native kernels for Python 3.11+. Use `num_speculative_tokens: 3` for `B = 8..64`, `UNISPEC_MODEL_PATH=/path/to/unispec-v1` for air-gapped deploys, and `"adapter_cache_dir"` for warm restarts. See [`AGENTS.md`](AGENTS.md) for workload tuning.)*
 
+### Parallel Long-Context Agent Serving (`UNISPEC_PROFILE=agent-parallel`)
+
+For many parallel coding/tool-use agents over 100+ growing turns (`64K–900K` context), set `UNISPEC_PROFILE=agent-parallel` to activate `Core1DS2-Next`:
+- **Native CUDA batch + CUDA graph replay:** `libunispec_batch.so` (`propose_dev` + `moe_knapsack_dev`) with `48 MB` universal prior weights and `~203 MB` active CUDA runtime VRAM (including online replay buffers and native batch pools; `0 MB` leaked after `spec.close()`).
+- **Strict per-session isolation & concurrent LoRAs (`TenantIsolatedSuffixCache` + LRU adapter bank):** supports **per-`lora_id` / `(tenant_id, lora_id)` online adaptation** (`max_lora_adapters=16` via `UNISPEC_MAX_LORA_ADAPTERS`) instead of freezing multi-LoRA serving to one static state, while keeping strict cross-tenant isolation ON by default (`tenant_isolation_mode="request_local"`). For individuals or small trusted teams sharing a private server, set **`UNISPEC_TRUSTED_TEAM_MODE=1`** to share same-LoRA online adaptation and suffix hits across team sessions with zero cross-LoRA contamination.
+- **Quantized / CPU-offloaded target `embed_tokens` CUDA-graph safety:** `Core1DS2-Next` (`runtime_v2=True`) is 100% zero-weight and **never invokes target `embed_tokens` inside CUDA graphs**; `StaticMultiLayerTapBuffer` resolves its CUDA device from tapped decoder layers (never CPU-offloaded `embed_tokens`), and `inspect_target_embedding_safety(model)` reports full safety diagnostics across standard GPU, quantized, and CPU-offloaded embeddings.
+- **Exact lossless `T > 0` verification (`DSpruce`):** shortlist + tail-mass normalization preserves exact target distribution invariance at `T > 0` alongside `T = 0` greedy bit-exactness.
+- **Hard zero-regression guard (`ParallelAgentZeroRegressionGuard`):** O(1) `<50 µs` `K = 0` fast-path bypass under high-batch (`B >= 32`) / `128K+` / KV pressure saturation with periodic probe re-entry (plus `set_kv_pressure()` coordination with `ManifoldKV v5` burst demotion).
+
+```bash
+# Standalone UniSpec agent-parallel profile on stock vLLM V1
+UNISPEC_PROFILE=agent-parallel vllm serve Qwen/Qwen3-8B \
+  --speculative-config '{"method": "unispec", "num_speculative_tokens": 4}'
+
+# Full 3-plugin stack: Frank weights + ManifoldKV v5 KV cache + UniSpec drafting
+UNISPEC_PROFILE=agent-parallel MANIFOLD_KV_PROFILE=agent-parallel-longctx \
+  vllm serve /path/to/frank-model \
+  --quantization frank --load-format frank \
+  --kv-cache-dtype manifold_4b_s4d2b \
+  --speculative-config '{"method": "unispec", "num_speculative_tokens": 4}'
+
+# Small trusted team / local server with concurrent LoRAs sharing per-LoRA online adaptation
+UNISPEC_PROFILE=agent-parallel UNISPEC_TRUSTED_TEAM_MODE=1 \
+  vllm serve Qwen/Qwen3-8B --enable-lora --max-loras 8 \
+  --speculative-config '{"method": "unispec", "num_speculative_tokens": 4}'
+```
+
 ### `llama.cpp` (Local AI · CUDA / Vulkan 1.1 / Metal)
 
 ```bash
@@ -220,7 +247,7 @@ Compute and multi-architecture GPU benchmarking powered by **[CloudRift](https:/
 ## License
 
 - **Code** ([`LICENSE`](LICENSE)): **Apache-2.0** — free to use, modify, and integrate into upstream engines (`vLLM`, `SGLang`, `llama.cpp`, `Strata`).
-- **`unispec-v1` Weights** ([`LICENSE-WEIGHTS`](LICENSE-WEIGHTS)):
-  - **Free, no permission needed** for personal/local AI, hobbyists, academics, open-source projects, and small teams (`<$1M` annual revenue and `<$1M` funding, non-hosted).
-  - **30-day non-production Enterprise Evaluation / PoC** permitted without a commercial license.
-  - **Commercial / Enterprise license required** for production use by organizations `>=$1M` revenue/funding or any hosted inference API / multi-tenant commercial service — contact `dev@darioa.nl` or [@imdariotoo](https://x.com/imdariotoo) on X.
+- **`unispec-v1` Weights** ([`LICENSE-WEIGHTS`](LICENSE-WEIGHTS), **v1.1**):
+  - **Free, no permission needed** for personal/local AI, hobbyists, academics, open-source projects/plugins, self-hosted private/local small-team servers (including internal request routers, API-key management, and automatic draft-model selection), and internal business use under **`$50M`** annual revenue and **`$50M`** external funding.
+  - **30-day non-production Enterprise Evaluation / PoC** permitted for `$50M+` organizations without a commercial license.
+  - **Commercial / Enterprise license required** only for production use by organizations with `>=$50M` annual revenue/funding, or commercial cloud GPU serving platforms / external third-party SaaS/inference APIs — contact `dev@darioa.nl` or [@imdariotoo](https://x.com/imdariotoo) on X.

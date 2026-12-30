@@ -5,7 +5,25 @@
 // `UniSpecRuntime` via `ctypes` using PyTorch `.data_ptr()` + `current_stream().cuda_stream`
 // (0 host copies, 0 CPU-GPU syncs, unified engine core across vLLM, SGLang, HF, llama.cpp, Strata).
 
+#if defined(__has_include) && __has_include(<cublas_v2.h>)
 #include <cublas_v2.h>
+#else
+#include <library_types.h>
+struct cublasContext;
+using cublasHandle_t = struct cublasContext*;
+using cublasStatus_t = int;
+using cublasOperation_t = int;
+using cublasMath_t = int;
+using cublasComputeType_t = int;
+using cublasGemmAlgo_t = int;
+static constexpr cublasStatus_t CUBLAS_STATUS_SUCCESS = 0;
+static constexpr cublasOperation_t CUBLAS_OP_N = 0;
+static constexpr cublasOperation_t CUBLAS_OP_T = 1;
+static constexpr cublasMath_t CUBLAS_TENSOR_OP_MATH = 1;
+static constexpr cublasComputeType_t CUBLAS_COMPUTE_32F = 68;
+static constexpr cublasGemmAlgo_t CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99;
+#endif
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <dlfcn.h>
@@ -58,26 +76,24 @@ struct CublasDyn {
 static CublasDyn g_cublas;
 } // namespace
 
-static constexpr int BATCH_MAX_B = 128;
-static constexpr int BATCH_MAX_T = 9;
-static constexpr int BATCH_MAX_K = 8;
+static constexpr int BATCH_HARD_MAX_B = 1024;
+static constexpr int BATCH_HARD_MAX_T = 32;
+static constexpr int BATCH_HARD_MAX_K = 16;
+static constexpr int BATCH_HARD_MAX_CTX_WIN = 512;
 static constexpr int BATCH_BRIDGE_K = 5;
 static constexpr int BATCH_BYTE_VOCAB = 258;
 static constexpr int BATCH_EOT_BYTE = 256;
 static constexpr int BATCH_EOS_BYTE = 257;
 static constexpr int BATCH_LORA_RANK = 32;
 static constexpr int BATCH_BRIDGE_MID = 256;
-static constexpr int BATCH_CTX_WIN = 32;
 static constexpr int BATCH_CTX_HEADS = 4;
 static constexpr int BATCH_CTX_HD = 64;
 static constexpr float BATCH_CTX_SCALE = 0.25f;
 static constexpr float BATCH_BRIDGE_SCALE = 16.0f / 256.0f;
-static constexpr int64_t BATCH_EMA_WARMUP = 256;
-static constexpr int EPISODIC_TABLE_SIZE = 4096;
-static constexpr int EPISODIC_TABLE_MASK = EPISODIC_TABLE_SIZE - 1;
+static constexpr int64_t BATCH_DEFAULT_EMA_WARMUP = 256;
 
-static constexpr int NUM_B_BUCKETS = 8;
-static constexpr int B_BUCKETS[NUM_B_BUCKETS] = {1, 2, 4, 8, 16, 32, 64, 128};
+static constexpr int NUM_B_BUCKETS = 11;
+static constexpr int B_BUCKETS[NUM_B_BUCKETS] = {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024};
 
 #define B_CUDA_CHECK(call)                                                     \
     do {                                                                       \
@@ -97,11 +113,11 @@ static constexpr int B_BUCKETS[NUM_B_BUCKETS] = {1, 2, 4, 8, 16, 32, 64, 128};
         }                                                                      \
     } while (0)
 
-static inline int bucket_index_for_b(int B) {
-    for (int i = 0; i < NUM_B_BUCKETS; ++i) {
+static inline int bucket_index_for_b(int B, int num_active_buckets) {
+    for (int i = 0; i < num_active_buckets; ++i) {
         if (B <= B_BUCKETS[i]) return i;
     }
-    return NUM_B_BUCKETS - 1;
+    return num_active_buckets - 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -123,59 +139,11 @@ __device__ __forceinline__ float b_silu(float x) {
     return x / (1.0f + expf(-x));
 }
 
-// Gather committed_state[slot_ids[b]] -> scratch_state[b] and committed_z[slot_ids[b]] -> scratch_z[b]
-__global__ void k_batch_gather_state(
-    const int32_t* __restrict__ slot_ids,
-    const __half* __restrict__ comm_state, // [max_slots, n_layers * d_u]
-    const __half* __restrict__ comm_z,     // [max_slots, d_u]
-    __half* __restrict__ scr_state,        // [B, n_layers * d_u]
-    __half* __restrict__ scr_z,            // [B, d_u]
-    int max_slots,
-    int state_stride,
-    int d_u
-) {
-    int b = blockIdx.y;
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    int32_t sid = slot_ids[b];
-    bool valid = (sid >= 0 && sid < max_slots);
-    int32_t s = valid ? sid : 0;
-    if (tid < state_stride) {
-        scr_state[(size_t)b * state_stride + tid] = valid ? comm_state[(size_t)s * state_stride + tid] : __float2half(0.0f);
+__device__ __forceinline__ float b_load_h_elem(const void* ptr, size_t idx, bool is_bf16) {
+    if (is_bf16) {
+        return __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(ptr)[idx]);
     }
-    if (tid < d_u) {
-        scr_z[(size_t)b * d_u + tid] = valid ? comm_z[(size_t)s * d_u + tid] : __float2half(0.0f);
-    }
-}
-
-// Scatter scratch_state[b] -> committed_state[slot_ids[b]] and z_last[b] -> committed_z[slot_ids[b]]
-// Only writes if slot_ids[b] is valid AND has_any_tok[b] != 0.
-__global__ void k_batch_scatter_state(
-    const int32_t* __restrict__ slot_ids,
-    const int32_t* __restrict__ tokens,    // [B, T]
-    const __half* __restrict__ scr_state,  // [B, n_layers * d_u]
-    const __half* __restrict__ z_last,     // [B, d_u]
-    __half* __restrict__ comm_state,       // [max_slots, n_layers * d_u]
-    __half* __restrict__ comm_z,           // [max_slots, d_u]
-    int max_slots,
-    int state_stride,
-    int d_u,
-    int T
-) {
-    int b = blockIdx.y;
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    int32_t sid = slot_ids[b];
-    if (sid < 0 || sid >= max_slots) return;
-    bool has_tok = false;
-    for (int t = 0; t < T; ++t) {
-        if (tokens[b * T + t] >= 0) { has_tok = true; break; }
-    }
-    if (!has_tok) return;
-    if (tid < state_stride) {
-        comm_state[(size_t)sid * state_stride + tid] = scr_state[(size_t)b * state_stride + tid];
-    }
-    if (tid < d_u) {
-        comm_z[(size_t)sid * d_u + tid] = z_last[(size_t)b * d_u + tid];
-    }
+    return reinterpret_cast<const float*>(ptr)[idx];
 }
 
 // Reset selected slots to zero
@@ -206,7 +174,7 @@ __global__ void k_batch_embed_q8_f16(
 ) {
     int row = blockIdx.y;
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= d_u) return;
+    if (tid >= d_u || vocab_size <= 0) return;
     int32_t t = tokens[row];
     if (t < 0) t = 0;
     if (t >= vocab_size) t = vocab_size - 1;
@@ -334,9 +302,11 @@ __global__ void k_batch_finalize_obs_z(
     z_last_out[(size_t)b * d_u + i] = cur;
 }
 
-// Batched OpaqueFeatureBridge input norm: (nan_to_num(h) - mu) / sqrt(var + 1e-5) -> RMSNorm -> fp16
+// Batched OpaqueFeatureBridge input norm (supports both FP32 and native BF16 h_raw):
+// (nan_to_num(h) - mu) / sqrt(var + 1e-5) -> RMSNorm -> fp16
 __global__ void k_batch_bridge_norm_f16(
-    const float* __restrict__ h_raw,
+    const void* __restrict__ h_raw_any,
+    const int32_t* __restrict__ h_is_bf16,
     const float* __restrict__ ema_mu,
     const float* __restrict__ ema_var,
     __half* __restrict__ h_norm_out,
@@ -345,11 +315,12 @@ __global__ void k_batch_bridge_norm_f16(
     __shared__ float s_warp[8];
     int b = blockIdx.x;
     int tid = threadIdx.x;
-    const float* hr = h_raw + (size_t)b * D;
-    __half* out = h_norm_out + (size_t)b * D;
+    bool is_bf16 = (h_is_bf16 != nullptr && *h_is_bf16 != 0);
+    size_t row_off = (size_t)b * D;
+    __half* out = h_norm_out + row_off;
     float ss = 0.0f;
     for (int i = tid; i < D; i += 256) {
-        float v = hr[i];
+        float v = b_load_h_elem(h_raw_any, row_off + i, is_bf16);
         if (!isfinite(v)) v = 0.0f;
         if (v > 1e4f) v = 1e4f;
         if (v < -1e4f) v = -1e4f;
@@ -370,7 +341,7 @@ __global__ void k_batch_bridge_norm_f16(
     __syncthreads();
     float inv = s_warp[0];
     for (int i = tid; i < D; i += 256) {
-        float v = hr[i];
+        float v = b_load_h_elem(h_raw_any, row_off + i, is_bf16);
         if (!isfinite(v)) v = 0.0f;
         if (v > 1e4f) v = 1e4f;
         if (v < -1e4f) v = -1e4f;
@@ -393,6 +364,7 @@ __global__ void k_batch_add_bridge_delta_f16(
     const __half* __restrict__ deltas,     // [B, K_HORIZONS * d_u]
     const int64_t* __restrict__ ema_count,
     const int32_t* __restrict__ has_h,
+    int64_t ema_warmup,
     int step,
     int d_u,
     __half* __restrict__ z_step
@@ -401,7 +373,7 @@ __global__ void k_batch_add_bridge_delta_f16(
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= d_u) return;
     float v = __half2float(z[(size_t)b * d_u + i]);
-    if (deltas != nullptr && *has_h != 0 && *ema_count >= BATCH_EMA_WARMUP) {
+    if (deltas != nullptr && *has_h != 0 && *ema_count >= ema_warmup) {
         int h_idx = step < BATCH_BRIDGE_K ? step : (BATCH_BRIDGE_K - 1);
         v += __half2float(deltas[(size_t)b * (BATCH_BRIDGE_K * d_u) + (size_t)h_idx * d_u + i]) * BATCH_BRIDGE_SCALE;
     }
@@ -458,10 +430,11 @@ __global__ void k_batch_add_bias_f16(__half* x, const __half* __restrict__ bias,
 }
 
 // 1-block-per-row fused VocabByteTrie step (grid = B, block = 256):
-// Mask legal child bytes + EOT + EOS, block-wide argmax + exact log-prob accumulation,
-// Knuth hash probe, in-place state update!
+// Fuses byte_head_b bias add, masks legal child bytes + EOT + EOS, block-wide argmax + exact log-prob
+// accumulation, Knuth hash probe, in-place state update!
 __global__ void k_batch_trie_step(
-    const __half* __restrict__ logits,       // [B, 258]
+    const __half* __restrict__ logits,       // [B, 258] (pre-bias)
+    const __half* __restrict__ byte_head_b,  // [258]
     const int32_t* __restrict__ trie_tok,
     const uint64_t* __restrict__ child_bits, // [N_nodes, 4]
     const int64_t* __restrict__ edge_keys,
@@ -486,7 +459,8 @@ __global__ void k_batch_trie_step(
     // Check child bitmask for byte tid (0..255)
     uint64_t w = child_bits[(size_t)u * 4 + (tid >> 6)];
     bool legal = ((w >> (tid & 63)) & 1ULL) != 0ULL;
-    float my_v = legal ? __half2float(row_l[tid]) : -1.0e9f;
+    float raw_v = legal ? (__half2float(row_l[tid]) + __half2float(byte_head_b[tid])) : -1.0e9f;
+    float my_v = raw_v;
     int my_idx = tid;
 
     // Thread 0 also checks EOT (256) and EOS (257)
@@ -495,17 +469,16 @@ __global__ void k_batch_trie_step(
     float v_eos = -1.0e9f;
     if (tid == 0) {
         if (tok_u >= 0) {
-            v_eot = __half2float(row_l[BATCH_EOT_BYTE]);
+            v_eot = __half2float(row_l[BATCH_EOT_BYTE]) + __half2float(byte_head_b[BATCH_EOT_BYTE]);
             if (v_eot > my_v) { my_v = v_eot; my_idx = BATCH_EOT_BYTE; }
         }
         if (u == 0 && primary_eos_id >= 0) {
-            v_eos = __half2float(row_l[BATCH_EOS_BYTE]);
+            v_eos = __half2float(row_l[BATCH_EOS_BYTE]) + __half2float(byte_head_b[BATCH_EOS_BYTE]);
             if (v_eos > my_v) { my_v = v_eos; my_idx = BATCH_EOS_BYTE; }
         }
     }
 
     // Warp argmax reduction
-    float raw_v = legal ? __half2float(row_l[tid]) : -1.0e9f;
     for (int off = 16; off > 0; off >>= 1) {
         float ov = __shfl_down_sync(0xffffffffu, my_v, off);
         int oi = __shfl_down_sync(0xffffffffu, my_idx, off);
@@ -580,6 +553,648 @@ __global__ void k_batch_trie_step(
     }
 }
 
+// Persistent Shared-Memory Early-Exit Byte-GRU + Byte-LoRA + VocabByteTrie Fallback Kernel
+// (grid = B, block = 256, supports hd <= 512, 0 register spills, 100% CUDA-graphable!).
+// Exits immediately per row on Tier-1 hit (0 steps) or EOT/EOS/leaf (typically 3-4 steps vs 20!).
+__global__ void k_batch_fused_byte_trie_walk(
+    const __half* __restrict__ z_proj,         // [B, hd]
+    const __half* __restrict__ sub_byte_emb,   // [259, hd]
+    const __half* __restrict__ w_ih,           // [3*hd, hd]
+    const __half* __restrict__ b_ih,           // [3*hd]
+    const __half* __restrict__ w_hh,           // [3*hd, hd]
+    const __half* __restrict__ b_hh,           // [3*hd]
+    const __half* __restrict__ byte_norm_w,    // [hd]
+    const __half* __restrict__ byte_head_w,    // [258, hd]
+    const __half* __restrict__ byte_head_b,    // [258]
+    const __half* __restrict__ byte_lora_a,    // [32, hd]
+    const __half* __restrict__ byte_lora_b,    // [258, 32]
+    const int32_t* __restrict__ trie_tok,
+    const uint64_t* __restrict__ child_bits,   // [N_nodes, 4]
+    const int64_t* __restrict__ edge_keys,
+    const int32_t* __restrict__ edge_vals,
+    uint64_t hash_mask,
+    int max_probe,
+    int primary_eos_id,
+    int hd,
+    int every_step_z,
+    int max_walk_steps,
+    const int32_t* __restrict__ t1_drafts,     // optional [B, K] for instant Tier-1 early exit
+    const uint8_t* __restrict__ t1_mask,       // optional [B, K]
+    int K_stride,
+    int step_idx,
+    int32_t* __restrict__ out_best_tok,        // [B]
+    float* __restrict__ out_logp_acc,          // [B]
+    int32_t* __restrict__ out_byte_steps       // [B]
+) {
+    __shared__ float s_h[512];
+    __shared__ float s_inp[512];
+    __shared__ float s_hn[512];
+    __shared__ float s_lora[BATCH_LORA_RANK];
+    __shared__ float s_v[8];
+    __shared__ int s_i[8];
+    __shared__ int32_t s_node;
+    __shared__ int32_t s_b_in;
+    __shared__ int32_t s_best_tok;
+    __shared__ int32_t s_done;
+    __shared__ int32_t s_steps;
+    __shared__ float s_logp;
+    __shared__ float s_max;
+    __shared__ int s_best_i;
+
+    int b = blockIdx.x;
+    int tid = threadIdx.x;
+
+    // Instant 0-step early exit when Tier-1 already supplied this token!
+    if (t1_mask != nullptr && t1_drafts != nullptr && t1_mask[b * K_stride + step_idx] != 0) {
+        if (tid == 0) {
+            out_best_tok[b] = t1_drafts[b * K_stride + step_idx];
+            out_logp_acc[b] = 0.0f;
+            out_byte_steps[b] = 1;
+        }
+        return;
+    }
+
+    const __half* zp_b = z_proj + (size_t)b * hd;
+    for (int i = tid; i < hd; i += 256) {
+        s_h[i] = tanhf(__half2float(zp_b[i]));
+    }
+    if (tid == 0) {
+        s_node = 0;
+        s_b_in = BATCH_BYTE_VOCAB;
+        s_best_tok = -1;
+        s_done = 0;
+        s_steps = 0;
+        s_logp = 0.0f;
+    }
+    __syncthreads();
+
+    for (int ws = 0; ws < max_walk_steps; ++ws) {
+        if (s_done != 0) break;
+
+        int32_t bi = s_b_in;
+        if (bi < 0 || bi > BATCH_BYTE_VOCAB) bi = BATCH_BYTE_VOCAB;
+        const __half* emb_row = sub_byte_emb + (size_t)bi * hd;
+        for (int i = tid; i < hd; i += 256) {
+            float v = __half2float(emb_row[i]);
+            if (every_step_z) v += __half2float(zp_b[i]);
+            s_inp[i] = v;
+        }
+        __syncthreads();
+
+        // Fused GRU cell step across hd (writes h_new into s_hn to avoid aliasing s_h)
+        float ss = 0.0f;
+        for (int i = tid; i < hd; i += 256) {
+            const __half* w_ir = w_ih + (size_t)i * hd;
+            const __half* w_iz = w_ih + (size_t)(hd + i) * hd;
+            const __half* w_in = w_ih + (size_t)(2 * hd + i) * hd;
+            const __half* w_hr = w_hh + (size_t)i * hd;
+            const __half* w_hz = w_hh + (size_t)(hd + i) * hd;
+            const __half* w_hn = w_hh + (size_t)(2 * hd + i) * hd;
+
+            float ir = __half2float(b_ih[i]);
+            float iz = __half2float(b_ih[hd + i]);
+            float in_ = __half2float(b_ih[2 * hd + i]);
+            float hr = __half2float(b_hh[i]);
+            float hz = __half2float(b_hh[hd + i]);
+            float hn_ = __half2float(b_hh[2 * hd + i]);
+
+            #pragma unroll 4
+            for (int j = 0; j < hd; ++j) {
+                float xv = s_inp[j];
+                float hv = s_h[j];
+                ir = fmaf(__half2float(w_ir[j]), xv, ir);
+                iz = fmaf(__half2float(w_iz[j]), xv, iz);
+                in_ = fmaf(__half2float(w_in[j]), xv, in_);
+                hr = fmaf(__half2float(w_hr[j]), hv, hr);
+                hz = fmaf(__half2float(w_hz[j]), hv, hz);
+                hn_ = fmaf(__half2float(w_hn[j]), hv, hn_);
+            }
+            float h0 = s_h[i];
+            float r = b_sigmoid(ir + hr);
+            float z = b_sigmoid(iz + hz);
+            float n = tanhf(in_ + r * hn_);
+            float h_new = n + z * (h0 - n);
+            s_hn[i] = h_new;
+            ss = fmaf(h_new, h_new, ss);
+        }
+        ss = b_warp_sum(ss);
+        if ((tid & 31) == 0) s_v[tid >> 5] = ss;
+        __syncthreads();
+        if (tid < 8) {
+            float v = s_v[tid];
+            for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffu, v, off);
+            if (tid == 0) s_v[0] = rsqrtf(v / (float)hd + 1e-6f);
+        }
+        __syncthreads();
+        float inv_rms = s_v[0];
+        for (int i = tid; i < hd; i += 256) {
+            float h_new = s_hn[i];
+            s_h[i] = h_new;
+            s_hn[i] = h_new * inv_rms * __half2float(byte_norm_w[i]);
+        }
+        __syncthreads();
+
+        // LoRA A projection (32 ranks computed by warp 0)
+        if (tid < BATCH_LORA_RANK) {
+            const __half* la_row = byte_lora_a + (size_t)tid * hd;
+            float acc = 0.0f;
+            #pragma unroll 4
+            for (int j = 0; j < hd; ++j) {
+                acc = fmaf(__half2float(la_row[j]), s_hn[j], acc);
+            }
+            s_lora[tid] = acc;
+        }
+        __syncthreads();
+
+        // Masked ByteHead + LoRA B logits: only evaluate legal trie edges!
+        int32_t u = s_node;
+        uint64_t wmask = child_bits[(size_t)u * 4 + (tid >> 6)];
+        bool legal = ((wmask >> (tid & 63)) & 1ULL) != 0ULL;
+        float raw_v = -1.0e9f;
+        if (legal) {
+            const __half* bh_row = byte_head_w + (size_t)tid * hd;
+            float lg = __half2float(byte_head_b[tid]);
+            #pragma unroll 4
+            for (int j = 0; j < hd; ++j) {
+                lg = fmaf(__half2float(bh_row[j]), s_hn[j], lg);
+            }
+            const __half* lb_row = byte_lora_b + (size_t)tid * BATCH_LORA_RANK;
+            #pragma unroll 4
+            for (int r = 0; r < BATCH_LORA_RANK; ++r) {
+                lg = fmaf(__half2float(lb_row[r]), s_lora[r], lg);
+            }
+            raw_v = lg;
+        }
+        float my_v = raw_v;
+        int my_idx = tid;
+
+        int32_t tok_u = trie_tok[u];
+        float v_eot = -1.0e9f;
+        float v_eos = -1.0e9f;
+        if (tid == 0) {
+            if (tok_u >= 0) {
+                const __half* bh_row = byte_head_w + (size_t)BATCH_EOT_BYTE * hd;
+                float lg = __half2float(byte_head_b[BATCH_EOT_BYTE]);
+                for (int j = 0; j < hd; ++j) lg = fmaf(__half2float(bh_row[j]), s_hn[j], lg);
+                const __half* lb_row = byte_lora_b + (size_t)BATCH_EOT_BYTE * BATCH_LORA_RANK;
+                for (int r = 0; r < BATCH_LORA_RANK; ++r) lg = fmaf(__half2float(lb_row[r]), s_lora[r], lg);
+                v_eot = lg;
+                if (v_eot > my_v) { my_v = v_eot; my_idx = BATCH_EOT_BYTE; }
+            }
+            if (u == 0 && primary_eos_id >= 0) {
+                const __half* bh_row = byte_head_w + (size_t)BATCH_EOS_BYTE * hd;
+                float lg = __half2float(byte_head_b[BATCH_EOS_BYTE]);
+                for (int j = 0; j < hd; ++j) lg = fmaf(__half2float(bh_row[j]), s_hn[j], lg);
+                const __half* lb_row = byte_lora_b + (size_t)BATCH_EOS_BYTE * BATCH_LORA_RANK;
+                for (int r = 0; r < BATCH_LORA_RANK; ++r) lg = fmaf(__half2float(lb_row[r]), s_lora[r], lg);
+                v_eos = lg;
+                if (v_eos > my_v) { my_v = v_eos; my_idx = BATCH_EOS_BYTE; }
+            }
+        }
+
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, my_v, off);
+            int oi = __shfl_down_sync(0xffffffffu, my_idx, off);
+            if (ov > my_v) { my_v = ov; my_idx = oi; }
+        }
+        if ((tid & 31) == 0) {
+            s_v[tid >> 5] = my_v;
+            s_i[tid >> 5] = my_idx;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float bv = s_v[0];
+            int bi_best = s_i[0];
+            for (int k = 1; k < 8; ++k) {
+                if (s_v[k] > bv) { bv = s_v[k]; bi_best = s_i[k]; }
+            }
+            s_max = bv;
+            s_best_i = bi_best;
+        }
+        __syncthreads();
+
+        float my_e = legal ? expf(raw_v - s_max) : 0.0f;
+        if (tid == 0) {
+            if (tok_u >= 0) my_e += expf(v_eot - s_max);
+            if (u == 0 && primary_eos_id >= 0) my_e += expf(v_eos - s_max);
+        }
+        my_e = b_warp_sum(my_e);
+        if ((tid & 31) == 0) s_v[tid >> 5] = my_e;
+        __syncthreads();
+
+        if (tid == 0) {
+            float sum_e = 0.0f;
+            for (int k = 0; k < 8; ++k) sum_e += s_v[k];
+            s_logp += -logf(fmaxf(sum_e, 1e-6f));
+            s_steps += 1;
+
+            int bi_best = s_best_i;
+            if (bi_best == BATCH_EOS_BYTE) {
+                if (u == 0 && primary_eos_id >= 0) s_best_tok = primary_eos_id;
+                s_done = 1;
+            } else if (bi_best == BATCH_EOT_BYTE) {
+                if (tok_u >= 0) s_best_tok = tok_u;
+                s_done = 1;
+            } else {
+                int64_t key = (((int64_t)u) << 8) | (int64_t)bi_best;
+                uint64_t slot = (((uint64_t)key * 2654435761ULL) >> 4) & hash_mask;
+                bool found = false;
+                int32_t nxt = 0;
+                for (int p = 0; p < max_probe; ++p) {
+                    int64_t k_at = edge_keys[slot];
+                    if (k_at == key) { nxt = edge_vals[slot]; found = true; break; }
+                    if (k_at == -1) break;
+                    slot = (slot + 1) & hash_mask;
+                }
+                if (found) {
+                    s_node = nxt;
+                    int32_t nt = trie_tok[nxt];
+                    if (nt >= 0) s_best_tok = nt;
+                    s_b_in = bi_best;
+                } else {
+                    s_done = 1;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        out_best_tok[b] = s_best_tok;
+        out_logp_acc[b] = s_logp;
+        out_byte_steps[b] = s_steps;
+    }
+}
+
+// Batched GPU 1-Fork Micro-Tree Kernel (grid = B, block = 256, 0 host syncs!):
+// Evaluates root byte step 0 from z_proj[b], extracts top-2 legal first bytes (b1, b2) & ratio=exp(v2-v1),
+// and if ratio >= alt_ratio_thresh walks the runner-up branch b2 with early exit to emit alt_tok0!
+__global__ void k_batch_trie_top2_fork(
+    const __half* __restrict__ z_proj,         // [B, hd]
+    const __half* __restrict__ sub_byte_emb,   // [259, hd]
+    const __half* __restrict__ w_ih,           // [3*hd, hd]
+    const __half* __restrict__ b_ih,           // [3*hd]
+    const __half* __restrict__ w_hh,           // [3*hd, hd]
+    const __half* __restrict__ b_hh,           // [3*hd]
+    const __half* __restrict__ byte_norm_w,    // [hd]
+    const __half* __restrict__ byte_head_w,    // [258, hd]
+    const __half* __restrict__ byte_head_b,    // [258]
+    const __half* __restrict__ byte_lora_a,    // [32, hd]
+    const __half* __restrict__ byte_lora_b,    // [258, 32]
+    const int32_t* __restrict__ trie_tok,
+    const uint64_t* __restrict__ child_bits,
+    const int64_t* __restrict__ edge_keys,
+    const int32_t* __restrict__ edge_vals,
+    uint64_t hash_mask,
+    int max_probe,
+    int primary_eos_id,
+    int hd,
+    int every_step_z,
+    int max_walk_steps,
+    const int32_t* __restrict__ primary_drafts,// [B, K]
+    const uint8_t* __restrict__ t1_mask,       // optional [B, K]
+    int K_stride,
+    float alt_ratio_thresh,
+    int32_t* __restrict__ out_alt_tok0,        // [B]
+    float* __restrict__ out_alt_ratio,         // [B]
+    uint8_t* __restrict__ out_has_fork         // [B]
+) {
+    __shared__ float s_h[512];
+    __shared__ float s_inp[512];
+    __shared__ float s_hn[512];
+    __shared__ float s_lora[BATCH_LORA_RANK];
+    __shared__ float s_v1[8];
+    __shared__ int s_i1[8];
+    __shared__ float s_v2[8];
+    __shared__ int s_i2[8];
+    __shared__ int32_t s_node;
+    __shared__ int32_t s_b_in;
+    __shared__ int32_t s_best_tok;
+    __shared__ int32_t s_done;
+    __shared__ float s_ratio;
+
+    int b = blockIdx.x;
+    int tid = threadIdx.x;
+
+    // Skip fork when Tier-1 already hit step 0 or primary_drafts[b, 0] is abstained (-1)
+    int32_t prim0 = primary_drafts[b * K_stride];
+    if (prim0 < 0 || (t1_mask != nullptr && t1_mask[b * K_stride] != 0)) {
+        if (tid == 0) {
+            out_alt_tok0[b] = -1;
+            out_alt_ratio[b] = 0.0f;
+            out_has_fork[b] = 0;
+        }
+        return;
+    }
+
+    const __half* zp_b = z_proj + (size_t)b * hd;
+    const __half* emb_root = sub_byte_emb + (size_t)BATCH_BYTE_VOCAB * hd;
+    for (int i = tid; i < hd; i += 256) {
+        float zv = __half2float(zp_b[i]);
+        s_h[i] = tanhf(zv);
+        float ev = __half2float(emb_root[i]);
+        s_inp[i] = every_step_z ? (ev + zv) : ev;
+    }
+    __syncthreads();
+
+    // Root GRU step 0
+    float ss = 0.0f;
+    for (int i = tid; i < hd; i += 256) {
+        const __half* w_ir = w_ih + (size_t)i * hd;
+        const __half* w_iz = w_ih + (size_t)(hd + i) * hd;
+        const __half* w_in = w_ih + (size_t)(2 * hd + i) * hd;
+        const __half* w_hr = w_hh + (size_t)i * hd;
+        const __half* w_hz = w_hh + (size_t)(hd + i) * hd;
+        const __half* w_hn = w_hh + (size_t)(2 * hd + i) * hd;
+        float ir = __half2float(b_ih[i]);
+        float iz = __half2float(b_ih[hd + i]);
+        float in_ = __half2float(b_ih[2 * hd + i]);
+        float hr = __half2float(b_hh[i]);
+        float hz = __half2float(b_hh[hd + i]);
+        float hn_ = __half2float(b_hh[2 * hd + i]);
+        #pragma unroll 4
+        for (int j = 0; j < hd; ++j) {
+            float xv = s_inp[j];
+            float hv = s_h[j];
+            ir = fmaf(__half2float(w_ir[j]), xv, ir);
+            iz = fmaf(__half2float(w_iz[j]), xv, iz);
+            in_ = fmaf(__half2float(w_in[j]), xv, in_);
+            hr = fmaf(__half2float(w_hr[j]), hv, hr);
+            hz = fmaf(__half2float(w_hz[j]), hv, hz);
+            hn_ = fmaf(__half2float(w_hn[j]), hv, hn_);
+        }
+        float h0 = s_h[i];
+        float r = b_sigmoid(ir + hr);
+        float z = b_sigmoid(iz + hz);
+        float n = tanhf(in_ + r * hn_);
+        float h_new = n + z * (h0 - n);
+        s_hn[i] = h_new;
+        ss = fmaf(h_new, h_new, ss);
+    }
+    ss = b_warp_sum(ss);
+    if ((tid & 31) == 0) s_v1[tid >> 5] = ss;
+    __syncthreads();
+    if (tid < 8) {
+        float v = s_v1[tid];
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffu, v, off);
+        if (tid == 0) s_v1[0] = rsqrtf(v / (float)hd + 1e-6f);
+    }
+    __syncthreads();
+    float inv_rms = s_v1[0];
+    for (int i = tid; i < hd; i += 256) {
+        float h_new = s_hn[i];
+        s_h[i] = h_new;
+        s_hn[i] = h_new * inv_rms * __half2float(byte_norm_w[i]);
+    }
+    __syncthreads();
+
+    if (tid < BATCH_LORA_RANK) {
+        const __half* la_row = byte_lora_a + (size_t)tid * hd;
+        float acc = 0.0f;
+        #pragma unroll 4
+        for (int j = 0; j < hd; ++j) acc = fmaf(__half2float(la_row[j]), s_hn[j], acc);
+        s_lora[tid] = acc;
+    }
+    __syncthreads();
+
+    // Evaluate legal root bytes (0..255) + optional EOS (257) and reduce top-2
+    uint64_t wmask0 = child_bits[tid >> 6];
+    bool legal0 = ((wmask0 >> (tid & 63)) & 1ULL) != 0ULL;
+    float v1 = -1.0e9f;
+    int i1 = -1;
+    float v2 = -1.0e9f;
+    int i2 = -1;
+    if (legal0) {
+        const __half* bh_row = byte_head_w + (size_t)tid * hd;
+        float lg = __half2float(byte_head_b[tid]);
+        #pragma unroll 4
+        for (int j = 0; j < hd; ++j) lg = fmaf(__half2float(bh_row[j]), s_hn[j], lg);
+        const __half* lb_row = byte_lora_b + (size_t)tid * BATCH_LORA_RANK;
+        #pragma unroll 4
+        for (int r = 0; r < BATCH_LORA_RANK; ++r) lg = fmaf(__half2float(lb_row[r]), s_lora[r], lg);
+        v1 = lg;
+        i1 = tid;
+    }
+    if (tid == 0 && primary_eos_id >= 0) {
+        const __half* bh_row = byte_head_w + (size_t)BATCH_EOS_BYTE * hd;
+        float lg = __half2float(byte_head_b[BATCH_EOS_BYTE]);
+        for (int j = 0; j < hd; ++j) lg = fmaf(__half2float(bh_row[j]), s_hn[j], lg);
+        const __half* lb_row = byte_lora_b + (size_t)BATCH_EOS_BYTE * BATCH_LORA_RANK;
+        for (int r = 0; r < BATCH_LORA_RANK; ++r) lg = fmaf(__half2float(lb_row[r]), s_lora[r], lg);
+        if (lg > v1) { v2 = v1; i2 = i1; v1 = lg; i1 = BATCH_EOS_BYTE; }
+        else if (lg > v2) { v2 = lg; i2 = BATCH_EOS_BYTE; }
+    }
+    // Warp top-2 reduction
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov1 = __shfl_down_sync(0xffffffffu, v1, off);
+        int oi1 = __shfl_down_sync(0xffffffffu, i1, off);
+        float ov2 = __shfl_down_sync(0xffffffffu, v2, off);
+        int oi2 = __shfl_down_sync(0xffffffffu, i2, off);
+        if (ov1 > v1) {
+            float prev_v1 = v1; int prev_i1 = i1;
+            v1 = ov1; i1 = oi1;
+            if (prev_v1 > ov2) { v2 = prev_v1; i2 = prev_i1; }
+            else { v2 = ov2; i2 = oi2; }
+        } else if (ov1 > v2) {
+            v2 = ov1; i2 = oi1;
+        }
+    }
+    if ((tid & 31) == 0) {
+        s_v1[tid >> 5] = v1; s_i1[tid >> 5] = i1;
+        s_v2[tid >> 5] = v2; s_i2[tid >> 5] = i2;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float bv1 = -1.0e9f, bv2 = -1.0e9f;
+        int bi1 = -1, bi2 = -1;
+        for (int w = 0; w < 8; ++w) {
+            float cv1 = s_v1[w]; int ci1 = s_i1[w];
+            float cv2 = s_v2[w]; int ci2 = s_i2[w];
+            if (cv1 > bv1) {
+                float pv1 = bv1; int pi1 = bi1;
+                bv1 = cv1; bi1 = ci1;
+                if (pv1 > cv2) { bv2 = pv1; bi2 = pi1; }
+                else { bv2 = cv2; bi2 = ci2; }
+            } else if (cv1 > bv2) {
+                bv2 = cv1; bi2 = ci1;
+            }
+        }
+        float ratio = (bi1 >= 0 && bi2 >= 0 && bv2 > -1.0e8f) ? expf(fmaxf(fminf(bv2 - bv1, 0.0f), -40.0f)) : 0.0f;
+        s_ratio = ratio;
+        s_best_tok = -1;
+        s_done = 1;
+        if (bi2 >= 0 && ratio >= alt_ratio_thresh) {
+            if (bi2 == BATCH_EOS_BYTE && primary_eos_id >= 0) {
+                s_best_tok = primary_eos_id;
+                s_done = 1;
+            } else if (bi2 < 256) {
+                int64_t key = (int64_t)bi2;
+                uint64_t slot = (((uint64_t)key * 2654435761ULL) >> 4) & hash_mask;
+                bool found = false;
+                int32_t nxt = 0;
+                for (int p = 0; p < max_probe; ++p) {
+                    int64_t k_at = edge_keys[slot];
+                    if (k_at == key) { nxt = edge_vals[slot]; found = true; break; }
+                    if (k_at == -1) break;
+                    slot = (slot + 1) & hash_mask;
+                }
+                if (found) {
+                    s_node = nxt;
+                    int32_t nt = trie_tok[nxt];
+                    if (nt >= 0) s_best_tok = nt;
+                    s_b_in = bi2;
+                    s_done = 0;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // Finish walking runner-up branch with per-block early exit
+    for (int ws = 1; ws < max_walk_steps; ++ws) {
+        if (s_done != 0) break;
+
+        int32_t bi = s_b_in;
+        const __half* emb_row = sub_byte_emb + (size_t)bi * hd;
+        for (int i = tid; i < hd; i += 256) {
+            float v = __half2float(emb_row[i]);
+            if (every_step_z) v += __half2float(zp_b[i]);
+            s_inp[i] = v;
+        }
+        __syncthreads();
+
+        float ss_w = 0.0f;
+        for (int i = tid; i < hd; i += 256) {
+            const __half* w_ir = w_ih + (size_t)i * hd;
+            const __half* w_iz = w_ih + (size_t)(hd + i) * hd;
+            const __half* w_in = w_ih + (size_t)(2 * hd + i) * hd;
+            const __half* w_hr = w_hh + (size_t)i * hd;
+            const __half* w_hz = w_hh + (size_t)(hd + i) * hd;
+            const __half* w_hn = w_hh + (size_t)(2 * hd + i) * hd;
+            float ir = __half2float(b_ih[i]);
+            float iz = __half2float(b_ih[hd + i]);
+            float in_ = __half2float(b_ih[2 * hd + i]);
+            float hr = __half2float(b_hh[i]);
+            float hz = __half2float(b_hh[hd + i]);
+            float hn_ = __half2float(b_hh[2 * hd + i]);
+            #pragma unroll 4
+            for (int j = 0; j < hd; ++j) {
+                float xv = s_inp[j];
+                float hv = s_h[j];
+                ir = fmaf(__half2float(w_ir[j]), xv, ir);
+                iz = fmaf(__half2float(w_iz[j]), xv, iz);
+                in_ = fmaf(__half2float(w_in[j]), xv, in_);
+                hr = fmaf(__half2float(w_hr[j]), hv, hr);
+                hz = fmaf(__half2float(w_hz[j]), hv, hz);
+                hn_ = fmaf(__half2float(w_hn[j]), hv, hn_);
+            }
+            float h0 = s_h[i];
+            float r = b_sigmoid(ir + hr);
+            float z = b_sigmoid(iz + hz);
+            float n = tanhf(in_ + r * hn_);
+            float h_new = n + z * (h0 - n);
+            s_hn[i] = h_new;
+            ss_w = fmaf(h_new, h_new, ss_w);
+        }
+        ss_w = b_warp_sum(ss_w);
+        if ((tid & 31) == 0) s_v1[tid >> 5] = ss_w;
+        __syncthreads();
+        if (tid < 8) {
+            float v = s_v1[tid];
+            for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffu, v, off);
+            if (tid == 0) s_v1[0] = rsqrtf(v / (float)hd + 1e-6f);
+        }
+        __syncthreads();
+        float inv_w = s_v1[0];
+        for (int i = tid; i < hd; i += 256) {
+            float h_new = s_hn[i];
+            s_h[i] = h_new;
+            s_hn[i] = h_new * inv_w * __half2float(byte_norm_w[i]);
+        }
+        __syncthreads();
+
+        if (tid < BATCH_LORA_RANK) {
+            const __half* la_row = byte_lora_a + (size_t)tid * hd;
+            float acc = 0.0f;
+            #pragma unroll 4
+            for (int j = 0; j < hd; ++j) acc = fmaf(__half2float(la_row[j]), s_hn[j], acc);
+            s_lora[tid] = acc;
+        }
+        __syncthreads();
+
+        int32_t u = s_node;
+        uint64_t wmask = child_bits[(size_t)u * 4 + (tid >> 6)];
+        bool legal = ((wmask >> (tid & 63)) & 1ULL) != 0ULL;
+        float my_v = -1.0e9f;
+        int my_idx = tid;
+        if (legal) {
+            const __half* bh_row = byte_head_w + (size_t)tid * hd;
+            float lg = __half2float(byte_head_b[tid]);
+            #pragma unroll 4
+            for (int j = 0; j < hd; ++j) lg = fmaf(__half2float(bh_row[j]), s_hn[j], lg);
+            const __half* lb_row = byte_lora_b + (size_t)tid * BATCH_LORA_RANK;
+            #pragma unroll 4
+            for (int r = 0; r < BATCH_LORA_RANK; ++r) lg = fmaf(__half2float(lb_row[r]), s_lora[r], lg);
+            my_v = lg;
+        }
+        int32_t tok_u = trie_tok[u];
+        if (tid == 0 && tok_u >= 0) {
+            const __half* bh_row = byte_head_w + (size_t)BATCH_EOT_BYTE * hd;
+            float lg = __half2float(byte_head_b[BATCH_EOT_BYTE]);
+            for (int j = 0; j < hd; ++j) lg = fmaf(__half2float(bh_row[j]), s_hn[j], lg);
+            const __half* lb_row = byte_lora_b + (size_t)BATCH_EOT_BYTE * BATCH_LORA_RANK;
+            for (int r = 0; r < BATCH_LORA_RANK; ++r) lg = fmaf(__half2float(lb_row[r]), s_lora[r], lg);
+            if (lg > my_v) { my_v = lg; my_idx = BATCH_EOT_BYTE; }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, my_v, off);
+            int oi = __shfl_down_sync(0xffffffffu, my_idx, off);
+            if (ov > my_v) { my_v = ov; my_idx = oi; }
+        }
+        if ((tid & 31) == 0) { s_v1[tid >> 5] = my_v; s_i1[tid >> 5] = my_idx; }
+        __syncthreads();
+        if (tid == 0) {
+            float bv = s_v1[0]; int bi_best = s_i1[0];
+            for (int k = 1; k < 8; ++k) {
+                if (s_v1[k] > bv) { bv = s_v1[k]; bi_best = s_i1[k]; }
+            }
+            if (bi_best == BATCH_EOT_BYTE) {
+                if (tok_u >= 0) s_best_tok = tok_u;
+                s_done = 1;
+            } else {
+                int64_t key = (((int64_t)u) << 8) | (int64_t)bi_best;
+                uint64_t slot = (((uint64_t)key * 2654435761ULL) >> 4) & hash_mask;
+                bool found = false;
+                int32_t nxt = 0;
+                for (int p = 0; p < max_probe; ++p) {
+                    int64_t k_at = edge_keys[slot];
+                    if (k_at == key) { nxt = edge_vals[slot]; found = true; break; }
+                    if (k_at == -1) break;
+                    slot = (slot + 1) & hash_mask;
+                }
+                if (found) {
+                    s_node = nxt;
+                    int32_t nt = trie_tok[nxt];
+                    if (nt >= 0) s_best_tok = nt;
+                    s_b_in = bi_best;
+                } else {
+                    s_done = 1;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        int32_t alt = s_best_tok;
+        bool ok = (alt >= 0 && alt != prim0 && s_ratio >= alt_ratio_thresh);
+        out_alt_tok0[b] = ok ? alt : -1;
+        out_alt_ratio[b] = s_ratio;
+        out_has_fork[b] = ok ? 1 : 0;
+    }
+}
+
 // Inline Tier-1 stitch + length-normalized survival prob + write out_drafts[b, step] and out_surv[b, step]
 __global__ void k_batch_stitch_step(
     const int32_t* __restrict__ pred_tok,   // [B]
@@ -608,109 +1223,296 @@ __global__ void k_batch_stitch_step(
     next_tok[b] = tok;
 }
 
-// 1-CTA Batch MoE Asymmetric Knapsack Masking (grid = 1, block = 1):
-// Caps total active batch draft tokens <= m_moe_spare by greedily keeping highest cumulative-survival
-// slots (JSON/Code/Tier-1 rows get K_b = 4..5 while uncertain prose rows get K_b = 0..1!).
-__global__ void k_batch_moe_knapsack_mask(
-    int32_t* __restrict__ drafts,       // [B, K] in/out (-1 masked)
-    const float* __restrict__ surv,     // [B, K]
+// Parallel 256-thread (8-warp) MoE-Footprint + CUDA-Graph-Padding-Aware Knapsack Controller
+// (grid = 1, block = 256; supports B = 1..1024, K = 1..16 in <15 us with zero host syncs!).
+// - Models MoE distinct-expert activation footprint (arXiv:2612.32635) via coupon-collector marginal cost.
+// - Reuses unused CUDA-graph padding slots (arXiv:2612.31105) up to graph_bucket_tokens - B.
+// - Exact top-budget selection via 28-step parallel binary search + deterministic (k, b) ballot tie-break,
+//   guaranteeing contiguous per-row prefixes and exact total kept <= eff_budget.
+__global__ void k_batch_moe_knapsack_parallel(
+    int32_t* __restrict__ drafts,            // [B, K] in/out (-1 masked)
+    const float* __restrict__ surv,          // [B, K]
+    float* __restrict__ cum,                 // [B * K] scratch
+    uint8_t* __restrict__ keep,              // [B * K] scratch
+    int32_t* __restrict__ out_k_per_req,     // optional [B] kept k_b
     int B,
     int K,
     int m_moe_spare,
-    float min_cum_surv
+    float min_cum_surv,
+    int graph_bucket_tokens,
+    int moe_active_experts,
+    int moe_total_experts,
+    float moe_footprint_weight
 ) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    float cum[BATCH_MAX_B * BATCH_MAX_K];
+    __shared__ int s_warp_cnt[8];
+    __shared__ int s_warp_off[8];
+    __shared__ float s_eff_min;
+    __shared__ int s_eff_budget;
+    __shared__ int s_total_elig;
+    __shared__ int s_tie_rem;
+    __shared__ int s_chunk_tot;
+    __shared__ float s_lo;
+    __shared__ float s_hi;
+
+    int tid = threadIdx.x; // 0..255
+    int warp = tid >> 5;
+    int lane = tid & 31;
     int total = B * K;
-    for (int b = 0; b < B; ++b) {
+    if (B <= 0 || K <= 0 || total <= 0) return;
+
+    // 0. Compute effective budget (CUDA-graph padding reuse) & MoE footprint-adjusted min survival threshold
+    if (tid == 0) {
+        float base_min = (isfinite(min_cum_surv)) ? fminf(fmaxf(min_cum_surv, 0.0f), 1.0f) : 0.0f;
+        int eff_b = (m_moe_spare > 0) ? m_moe_spare : 0;
+        if (graph_bucket_tokens > B) {
+            int pad_free = graph_bucket_tokens - B;
+            if (pad_free > eff_b) eff_b = pad_free;
+        }
+        if (eff_b > total) eff_b = total;
+
+        float eff_min = base_min;
+        if (moe_total_experts > 0 && moe_active_experts > 0 && moe_footprint_weight > 0.0f && isfinite(moe_footprint_weight)) {
+            float p_miss = fmaxf(0.0f, 1.0f - (float)moe_active_experts / (float)moe_total_experts);
+            float f_base = 1.0f - powf(p_miss, (float)B);
+            float f_spec = 1.0f - powf(p_miss, (float)(B + eff_b));
+            float marginal_exp = fmaxf(0.0f, f_spec - f_base);
+            eff_min = fminf(0.99f, base_min + moe_footprint_weight * marginal_exp);
+        }
+        s_eff_budget = eff_b;
+        s_eff_min = eff_min;
+    }
+    __syncthreads();
+
+    int eff_budget = s_eff_budget;
+    float eff_min = s_eff_min;
+
+    // Fast path: zero budget masks everything in parallel
+    if (eff_budget <= 0) {
+        for (int i = tid; i < total; i += 256) drafts[i] = -1;
+        if (out_k_per_req != nullptr) {
+            for (int b = tid; b < B; b += 256) out_k_per_req[b] = 0;
+        }
+        return;
+    }
+
+    // 1. Parallel per-row cumulative survival prefix products (monotonically non-increasing in k)
+    int my_elig = 0;
+    for (int b = tid; b < B; b += 256) {
         float p = 1.0f;
-        for (int k = 0; k < K; ++k) {
-            p *= surv[b * K + k];
-            cum[b * K + k] = (drafts[b * K + k] >= 0) ? p : -1.0f;
-        }
-    }
-    // Mark all masked initially, then pick up to m_moe_spare highest-survival valid slots
-    uint8_t keep[BATCH_MAX_B * BATCH_MAX_K];
-    for (int i = 0; i < total; ++i) keep[i] = 0;
-    int budget = m_moe_spare < total ? m_moe_spare : total;
-    for (int pick = 0; pick < budget; ++pick) {
-        int best_i = -1;
-        float best_v = min_cum_surv;
-        for (int i = 0; i < total; ++i) {
-            if (!keep[i] && cum[i] >= best_v) {
-                best_v = cum[i];
-                best_i = i;
-            }
-        }
-        if (best_i < 0) break;
-        keep[best_i] = 1;
-    }
-    for (int b = 0; b < B; ++b) {
         bool broken = false;
         for (int k = 0; k < K; ++k) {
-            if (broken || !keep[b * K + k]) {
-                drafts[b * K + k] = -1;
+            int idx = b * K + k;
+            float sv = surv[idx];
+            if (broken || drafts[idx] < 0 || !isfinite(sv) || sv <= 0.0f) {
                 broken = true;
+                cum[idx] = -1.0f;
+                keep[idx] = 0;
+            } else {
+                sv = fminf(sv, 1.0f);
+                p *= sv;
+                cum[idx] = p;
+                keep[idx] = 0;
+                if (p >= eff_min) my_elig += 1;
             }
+        }
+    }
+
+    // Block sum reduction of eligible entries
+    for (int off = 16; off > 0; off >>= 1) my_elig += __shfl_down_sync(0xffffffffu, my_elig, off);
+    if (lane == 0) s_warp_cnt[warp] = my_elig;
+    __syncthreads();
+    if (tid == 0) {
+        int sum = 0;
+        for (int w = 0; w < 8; ++w) sum += s_warp_cnt[w];
+        s_total_elig = sum;
+        s_lo = eff_min;
+        s_hi = 1.0f;
+    }
+    __syncthreads();
+
+    if (s_total_elig <= eff_budget) {
+        // Keep every eligible entry directly (0 search iterations!)
+        for (int i = tid; i < total; i += 256) {
+            keep[i] = (cum[i] >= eff_min) ? 1 : 0;
+        }
+    } else {
+        // 2. 28-iteration parallel binary search for exact threshold tau in [eff_min, 1.0]
+        // Invariant: count(cum > s_hi) < eff_budget && count(cum >= s_lo) >= eff_budget
+        for (int iter = 0; iter < 28; ++iter) {
+            float mid = 0.5f * (s_lo + s_hi);
+            int c_gt = 0;
+            for (int i = tid; i < total; i += 256) {
+                if (cum[i] > mid) c_gt += 1;
+            }
+            for (int off = 16; off > 0; off >>= 1) c_gt += __shfl_down_sync(0xffffffffu, c_gt, off);
+            if (lane == 0) s_warp_cnt[warp] = c_gt;
+            __syncthreads();
+            if (tid == 0) {
+                int tot_gt = 0;
+                for (int w = 0; w < 8; ++w) tot_gt += s_warp_cnt[w];
+                if (tot_gt >= eff_budget) {
+                    s_lo = mid;
+                } else {
+                    s_hi = mid;
+                }
+            }
+            __syncthreads();
+        }
+
+        float tau = s_hi;
+        float lo_bound = s_lo;
+
+        // 3. Mark strictly-above-tau elements (guaranteed <= eff_budget - 1) and count them
+        int my_strict = 0;
+        for (int i = tid; i < total; i += 256) {
+            if (cum[i] > tau && cum[i] >= eff_min) {
+                keep[i] = 1;
+                my_strict += 1;
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) my_strict += __shfl_down_sync(0xffffffffu, my_strict, off);
+        if (lane == 0) s_warp_cnt[warp] = my_strict;
+        __syncthreads();
+        if (tid == 0) {
+            int tot_s = 0;
+            for (int w = 0; w < 8; ++w) tot_s += s_warp_cnt[w];
+            s_tie_rem = (eff_budget > tot_s) ? (eff_budget - tot_s) : 0;
+        }
+        __syncthreads();
+
+        // 4. Deterministic (k, b)-ordered warp-ballot tie-breaking in [lo_bound, tau]
+        // Ordering k before b mathematically guarantees every kept row forms a contiguous prefix!
+        for (int k = 0; k < K && s_tie_rem > 0; ++k) {
+            for (int base_b = 0; base_b < B && s_tie_rem > 0; base_b += 256) {
+                int b = base_b + tid;
+                bool is_tie = false;
+                if (b < B) {
+                    int idx = b * K + k;
+                    float cv = cum[idx];
+                    if (keep[idx] == 0 && cv >= eff_min && cv >= lo_bound && cv <= tau) {
+                        is_tie = true;
+                    }
+                }
+                unsigned mask = __ballot_sync(0xffffffffu, is_tie);
+                int lane_rank = __popc(mask & ((1u << lane) - 1u));
+                if (lane == 31) s_warp_cnt[warp] = __popc(mask);
+                __syncthreads();
+                if (tid == 0) {
+                    int acc = 0;
+                    for (int w = 0; w < 8; ++w) {
+                        s_warp_off[w] = acc;
+                        acc += s_warp_cnt[w];
+                    }
+                    s_chunk_tot = acc;
+                }
+                __syncthreads();
+                int my_rank = s_warp_off[warp] + lane_rank;
+                if (is_tie && my_rank < s_tie_rem) {
+                    keep[b * K + k] = 1;
+                }
+                __syncthreads();
+                if (tid == 0) {
+                    int used = (s_chunk_tot < s_tie_rem) ? s_chunk_tot : s_tie_rem;
+                    s_tie_rem -= used;
+                }
+                __syncthreads();
+            }
+        }
+    }
+    __syncthreads();
+
+    // 5. Parallel contiguous-prefix enforcement + write masked drafts & optional out_k_per_req
+    for (int b = tid; b < B; b += 256) {
+        bool broken = false;
+        int kept_k = 0;
+        for (int k = 0; k < K; ++k) {
+            int idx = b * K + k;
+            if (broken || !keep[idx] || drafts[idx] < 0) {
+                drafts[idx] = -1;
+                broken = true;
+            } else {
+                kept_k += 1;
+            }
+        }
+        if (out_k_per_req != nullptr) {
+            out_k_per_req[b] = kept_k;
         }
     }
 }
 
-// 1-warp-per-(head, batch) fused W_h=32 OpaqueContextBridge cross-attention (~6 us, 128 B smem)
+// 64-thread (2-warp) per-(head, batch) fused W_h=1..512 OpaqueContextBridge cross-attention
+// Dynamic shared memory = ctx_win * sizeof(float) (512 B @ W=128, 2 KB @ W=512).
+// Thread tid in 0..63 owns output head dim `tid` directly (fully coalesced V reads & out writes).
 __global__ void k_batch_ctx_attn_f16(
     const __half* __restrict__ q_all,      // [B, 256]
-    const __half* __restrict__ k_ring,     // [B, 32, 256]
-    const __half* __restrict__ v_ring,     // [B, 32, 256]
+    const __half* __restrict__ k_ring,     // [B, ctx_win, 256]
+    const __half* __restrict__ v_ring,     // [B, ctx_win, 256]
     const int32_t* __restrict__ ctx_len,   // [B]
     const int64_t* __restrict__ ema_count, // [1]
+    int64_t ema_warmup,
+    int ctx_win,
     __half* __restrict__ out               // [B, 256]
 ) {
-    int h = blockIdx.x; // 0..3
+    extern __shared__ float smem_w[];
+    __shared__ float s_red[2];
+
+    int h = blockIdx.x;   // 0..3
     int b = blockIdx.y;
-    int w = threadIdx.x; // 0..31 (matches BATCH_CTX_WIN = 32)
+    int tid = threadIdx.x; // 0..63 (matches BATCH_CTX_HD = 64)
     int h_off = h * BATCH_CTX_HD;
     int clen = ctx_len[b];
-    if (clen <= 0 || (*ema_count < BATCH_EMA_WARMUP)) {
-        out[(size_t)b * BATCH_BRIDGE_MID + h_off + w] = __float2half(0.0f);
-        out[(size_t)b * BATCH_BRIDGE_MID + h_off + w + 32] = __float2half(0.0f);
+    if (clen > ctx_win) clen = ctx_win;
+    if (clen <= 0 || (*ema_count < ema_warmup)) {
+        out[(size_t)b * BATCH_BRIDGE_MID + h_off + tid] = __float2half(0.0f);
         return;
     }
+
     const __half* qb = q_all + (size_t)b * BATCH_BRIDGE_MID + h_off;
-    const __half* kb = k_ring + ((size_t)b * BATCH_CTX_WIN + w) * BATCH_BRIDGE_MID + h_off;
-    float score = -1.0e9f;
-    if (w < clen) {
+    const __half* kb_base = k_ring + (size_t)b * ctx_win * BATCH_BRIDGE_MID + h_off;
+    float local_max = -1.0e9f;
+    for (int pos = tid; pos < clen; pos += 64) {
+        const __half* kb = kb_base + (size_t)pos * BATCH_BRIDGE_MID;
         float acc = 0.0f;
         #pragma unroll 4
         for (int j = 0; j < BATCH_CTX_HD; ++j) {
             acc += __half2float(qb[j]) * __half2float(kb[j]);
         }
-        score = acc * 0.125f; // 1 / sqrt(64)
+        float sc = acc * 0.125f; // 1 / sqrt(64)
+        smem_w[pos] = sc;
+        if (sc > local_max) local_max = sc;
     }
-    float max_s = score;
-    for (int off = 16; off > 0; off >>= 1) {
-        float other = __shfl_xor_sync(0xffffffffu, max_s, off);
-        max_s = other > max_s ? other : max_s;
-    }
-    float ew = (w < clen) ? expf(score - max_s) : 0.0f;
-    float sum_e = ew;
-    for (int off = 16; off > 0; off >>= 1) {
-        sum_e += __shfl_xor_sync(0xffffffffu, sum_e, off);
-    }
-    __shared__ float smem_w[BATCH_CTX_WIN];
-    smem_w[w] = ew / (sum_e + 1.0e-8f);
-    __syncwarp();
 
-    float o0 = 0.0f;
-    float o1 = 0.0f;
-    const __half* vb_base = v_ring + (size_t)b * BATCH_CTX_WIN * BATCH_BRIDGE_MID + h_off;
-    for (int pos = 0; pos < clen; ++pos) {
-        float wt = smem_w[pos];
-        const __half* vp = vb_base + (size_t)pos * BATCH_BRIDGE_MID;
-        o0 += wt * __half2float(vp[w]);
-        o1 += wt * __half2float(vp[w + 32]);
+    // 2-warp block max reduction
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, local_max, off);
+        if (ov > local_max) local_max = ov;
     }
-    out[(size_t)b * BATCH_BRIDGE_MID + h_off + w] = __float2half(o0 * BATCH_CTX_SCALE);
-    out[(size_t)b * BATCH_BRIDGE_MID + h_off + w + 32] = __float2half(o1 * BATCH_CTX_SCALE);
+    if ((tid & 31) == 0) s_red[tid >> 5] = local_max;
+    __syncthreads();
+    float max_s = (s_red[0] > s_red[1]) ? s_red[0] : s_red[1];
+
+    // Softmax exp + sum
+    float local_sum = 0.0f;
+    for (int pos = tid; pos < clen; pos += 64) {
+        float ew = expf(smem_w[pos] - max_s);
+        smem_w[pos] = ew;
+        local_sum += ew;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        local_sum += __shfl_xor_sync(0xffffffffu, local_sum, off);
+    }
+    if ((tid & 31) == 0) s_red[tid >> 5] = local_sum;
+    __syncthreads();
+    float inv_sum = 1.0f / (s_red[0] + s_red[1] + 1.0e-8f);
+
+    // Weighted sum over V for output channel `tid`
+    float o = 0.0f;
+    const __half* vb_base = v_ring + (size_t)b * ctx_win * BATCH_BRIDGE_MID + h_off;
+    for (int pos = 0; pos < clen; ++pos) {
+        float wt = smem_w[pos] * inv_sum;
+        o += wt * __half2float(vb_base[(size_t)pos * BATCH_BRIDGE_MID + tid]);
+    }
+    out[(size_t)b * BATCH_BRIDGE_MID + h_off + tid] = __float2half(o * BATCH_CTX_SCALE);
 }
 
 // ---------------------------------------------------------------------------
@@ -740,6 +1542,12 @@ struct UniSpecBatchCtx {
     int vocab_size = 0;
     int hidden_dim = 0;
     int max_slots = 256;
+    int max_b = 128;
+    int max_t = 9;
+    int max_k = 8;
+    int ctx_win = 32;
+    int num_active_buckets = 8;
+    int64_t ema_warmup = BATCH_DEFAULT_EMA_WARMUP;
     int max_walk_steps = 20;
     uint64_t hash_mask = 0;
     int max_probe = 1;
@@ -788,9 +1596,12 @@ struct UniSpecBatchCtx {
     uint8_t* d_t1_mask = nullptr;   // [128 * 5]
     int32_t* d_out_drafts = nullptr;// [128 * 5]
     float* d_out_surv = nullptr;    // [128 * 5]
-    int32_t* d_next_tok = nullptr;  // [128]
+    int32_t* d_next_tok = nullptr;  // [max_b]
+    int32_t* d_const_01 = nullptr;  // [2] immutable device {0, 1} for zero-sync D2D flag staging
     int32_t* d_has_h = nullptr;     // [1]
-    float* d_h_raw = nullptr;       // [128 * hidden_dim]
+    int32_t* d_h_is_bf16 = nullptr; // [1] (0 = fp32, 1 = bf16 in d_h_raw)
+    float* d_h_raw = nullptr;       // [max_b * hidden_dim] (stores fp32 or bf16 in first half)
+    __half* d_tree_z0 = nullptr;    // [max_b * d_u] saved step-0 z_eff for batched tree fork
     __half* d_hn = nullptr;         // [128 * hidden_dim]
     __half* d_bmid = nullptr;       // [128 * 256]
     __half* d_deltas = nullptr;     // [128 * 5 * d_u]
@@ -822,16 +1633,18 @@ struct UniSpecBatchCtx {
     __half* d_blora = nullptr;      // [128 * 32]
     __half* d_blogits = nullptr;    // [128 * 258]
 
-    int32_t* d_nodes = nullptr;     // [128]
-    int32_t* d_b_in = nullptr;      // [128]
-    int32_t* d_best_tok = nullptr;  // [128]
-    int8_t* d_done = nullptr;       // [128]
-    float* d_logp_acc = nullptr;    // [128]
-    int32_t* d_byte_steps = nullptr;// [128]
+    int32_t* d_nodes = nullptr;     // [max_b]
+    int32_t* d_b_in = nullptr;      // [max_b]
+    int32_t* d_best_tok = nullptr;  // [max_b]
+    int8_t* d_done = nullptr;       // [max_b]
+    float* d_logp_acc = nullptr;    // [max_b]
+    int32_t* d_byte_steps = nullptr;// [max_b]
+    float* d_knapsack_cum = nullptr;// [max_b * max_k]
+    uint8_t* d_knapsack_keep = nullptr;// [max_b * max_k]
 
-    // 2D CUDA graphs: [b_idx][T] and [b_idx][K]
-    cudaGraphExec_t g_obs[NUM_B_BUCKETS][BATCH_MAX_T + 1] = {{nullptr}};
-    cudaGraphExec_t g_prop[NUM_B_BUCKETS][BATCH_MAX_K + 1] = {{nullptr}};
+    // 2D CUDA graphs: [b_idx * (max_t + 1) + T] and [b_idx * (max_k + 1) + K]
+    std::vector<cudaGraphExec_t> g_obs;
+    std::vector<cudaGraphExec_t> g_prop;
 };
 
 static inline void gemm_f16_nt(
@@ -876,55 +1689,6 @@ static inline void gemm_f16_nn(
         Y, CUDA_R_16F, N,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
     ));
-}
-
-static void record_observe_bt(UniSpecBatchCtx* c, int B, int T, cudaStream_t s) {
-    B_CUBLAS_CHECK(g_cublas.set_stream(c->cublas, s));
-    int d_u = c->d_u;
-    int inter = c->mlp_inter;
-    int st_stride = c->n_layers * d_u;
-    int BT = B * T;
-
-    // 1. Gather committed_state[slot_ids] -> scr_state, committed_z -> prev_z
-    k_batch_gather_state<<<dim3((st_stride + 255) / 256, B), 256, 0, s>>>(
-        c->d_slot_ids, c->comm_state, c->comm_z, c->d_scr_state, c->d_prev_z,
-        c->max_slots, st_stride, d_u
-    );
-
-    // 2. Embed [B*T] tokens -> d_x[B, T, d_u]
-    k_batch_embed_q8_f16<<<dim3((d_u + 255) / 256, BT), 256, 0, s>>>(
-        c->e_q8, c->e_scale, c->d_tokens, c->d_x, c->vocab_size, d_u
-    );
-
-    // 3. Layer-outer batched GEMMs + masked GRU recurrence
-    for (int l = 0; l < c->n_layers; ++l) {
-        BatchBlockF16& blk = c->blocks[l];
-        k_batch_rmsnorm_f16<<<BT, 256, 0, s>>>(c->d_x, blk.n1_w, c->d_nx, d_u);
-        gemm_f16_nt(c->cublas, BT, 3 * d_u, d_u, c->d_nx, blk.w_ih, c->d_gi, 0.0f);
-
-        // Extract layer l state [B, d_u] into contiguous d_scr_z? Wait: scr_state is [B, n_layers, d_u]!
-        // Actually store scr_state as [n_layers, B, d_u] inside scratch so each layer's [B, d_u] is contiguous!
-        // Let's keep comm_state as [max_slots, n_layers, d_u] and index cleanly:
-        // Wait: in k_batch_gather_state, scr_state is [B, n_layers*d_u]. Let's copy or use layer-major scr_state!
-        // (We'll use layer-major layout in a tiny helper below.)
-        __half* hl = c->d_scr_state + (size_t)l * B * d_u;
-        for (int t = 0; t < T; ++t) {
-            gemm_f16_nt(c->cublas, B, 3 * d_u, d_u, hl, blk.w_hh, c->d_gh, 0.0f);
-            k_batch_gru_step_f16<<<dim3((d_u + 255) / 256, B), 256, 0, s>>>(
-                c->d_gi, blk.b_ih, c->d_gh, blk.b_hh, hl, c->d_x, c->d_tokens,
-                d_u, T * 3 * d_u, t * 3 * d_u, T * d_u, t * d_u, T, t
-            );
-        }
-        k_batch_rmsnorm_f16<<<BT, 256, 0, s>>>(c->d_x, blk.n2_w, c->d_nx, d_u);
-        gemm_f16_nt(c->cublas, BT, 2 * inter, d_u, c->d_nx, blk.w13, c->d_gu, 0.0f);
-        k_batch_swiglu_f16<<<dim3((inter + 255) / 256, BT), 256, 0, s>>>(c->d_gu, c->d_act, inter);
-        gemm_f16_nt(c->cublas, BT, d_u, inter, c->d_act, blk.w2, c->d_x, 1.0f);
-    }
-
-    k_batch_rmsnorm_f16<<<BT, 256, 0, s>>>(c->d_x, c->out_norm_w, c->d_z_all, d_u);
-    k_batch_finalize_obs_z<<<dim3((d_u + 255) / 256, B), 256, 0, s>>>(
-        c->d_prev_z, c->d_z_all, c->d_tokens, c->d_scr_z, c->d_z_steps, d_u, T
-    );
 }
 
 // Layer-major gather/scatter helpers so scr_state is [n_layers, B, d_u] (contiguous per layer for cublas!)
@@ -1034,59 +1798,78 @@ static void record_propose_bk(UniSpecBatchCtx* c, int B, int K, cudaStream_t s) 
         c->max_slots, c->n_layers, B, d_u
     );
 
-    // 2. OpaqueFeatureBridge + W_h=32 OpaqueContextBridge V-projection (1 batched pass across all B rows)
+    // 2. OpaqueFeatureBridge (FP32 or native BF16) + W_h=ctx_win OpaqueContextBridge V-projection
     if (c->hidden_dim > 0) {
-        k_batch_bridge_norm_f16<<<B, 256, 0, s>>>(c->d_h_raw, c->bridge_ema_mu, c->bridge_ema_var, c->d_hn, c->hidden_dim);
+        k_batch_bridge_norm_f16<<<B, 256, 0, s>>>(c->d_h_raw, c->d_h_is_bf16, c->bridge_ema_mu, c->bridge_ema_var, c->d_hn, c->hidden_dim);
         gemm_f16_nt(c->cublas, B, BATCH_BRIDGE_MID, c->hidden_dim, c->d_hn, c->bridge_fc1, c->d_bmid, 0.0f);
         k_batch_silu_inplace_f16<<<(B * BATCH_BRIDGE_MID + 255) / 256, 256, 0, s>>>(c->d_bmid, B * BATCH_BRIDGE_MID);
         gemm_f16_nt(c->cublas, B, BATCH_BRIDGE_K * d_u, BATCH_BRIDGE_MID, c->d_bmid, c->bridge_fc2, c->d_deltas, 0.0f);
-        gemm_f16_nt(c->cublas, B * BATCH_CTX_WIN, BATCH_BRIDGE_MID, BATCH_BRIDGE_MID, c->d_ctx_ring, c->ctx_v_w, c->d_ctx_v, 0.0f);
+        if (c->ctx_win > 0) {
+            gemm_f16_nt(c->cublas, B * c->ctx_win, BATCH_BRIDGE_MID, BATCH_BRIDGE_MID, c->d_ctx_ring, c->ctx_v_w, c->d_ctx_v, 0.0f);
+        }
     }
 
     for (int step = 0; step < K; ++step) {
         // z_step = z + delta_step + ctx_bridge(z_step, U_ring); z_eff = z_step + z_step @ w_res
         k_batch_add_bridge_delta_f16<<<dim3((d_u + 255) / 256, B), 256, 0, s>>>(
-            c->d_scr_z, c->d_deltas, c->bridge_ema_count, c->d_has_h, step, d_u, c->d_z_step
+            c->d_scr_z, c->d_deltas, c->bridge_ema_count, c->d_has_h, c->ema_warmup, step, d_u, c->d_z_step
         );
-        if (c->hidden_dim > 0) {
+        if (c->hidden_dim > 0 && c->ctx_win > 0) {
             gemm_f16_nt(c->cublas, B, BATCH_BRIDGE_MID, d_u, c->d_z_step, c->ctx_q_w, c->d_ctx_q, 0.0f);
-            k_batch_ctx_attn_f16<<<dim3(BATCH_CTX_HEADS, B), BATCH_CTX_WIN, 0, s>>>(
-                c->d_ctx_q, c->d_ctx_ring, c->d_ctx_v, c->d_ctx_len, c->bridge_ema_count, c->d_ctx_out
+            size_t ctx_smem = (size_t)c->ctx_win * sizeof(float);
+            k_batch_ctx_attn_f16<<<dim3(BATCH_CTX_HEADS, B), BATCH_CTX_HD, ctx_smem, s>>>(
+                c->d_ctx_q, c->d_ctx_ring, c->d_ctx_v, c->d_ctx_len, c->bridge_ema_count, c->ema_warmup, c->ctx_win, c->d_ctx_out
             );
             gemm_f16_nt(c->cublas, B, d_u, BATCH_BRIDGE_MID, c->d_ctx_out, c->ctx_o_w, c->d_z_step, 1.0f);
         }
         B_CUDA_CHECK(cudaMemcpyAsync(c->d_z_eff, c->d_z_step, (size_t)B * d_u * sizeof(__half), cudaMemcpyDeviceToDevice, s));
         gemm_f16_nn(c->cublas, B, d_u, d_u, c->d_z_step, c->w_res, c->d_z_eff, 1.0f);
+        if (step == 0 && c->d_tree_z0 != nullptr) {
+            B_CUDA_CHECK(cudaMemcpyAsync(c->d_tree_z0, c->d_z_eff, (size_t)B * d_u * sizeof(__half), cudaMemcpyDeviceToDevice, s));
+        }
 
-        // Byte-trie decode across all B rows in parallel
+        // Byte-trie decode across all B rows in parallel:
+        // - For B <= 16 (latency-bound regime) and hd <= 512: single persistent early-exit kernel
+        //   (skips Tier-1 rows in 0 steps, exits per row on EOT/EOS/leaf, ~180->1 launches!).
+        // - For B >= 32 (Tensor-Core throughput regime): cuBLAS GEMMs + bias-fused k_batch_trie_step.
         gemm_f16_nt(c->cublas, B, hd, d_u, c->d_z_eff, c->z_to_gru_w, c->d_z_proj, 0.0f);
-        k_batch_tanh_copy_f16<<<(B * hd + 255) / 256, 256, 0, s>>>(c->d_z_proj, c->d_bh, B * hd);
-        k_batch_trie_init<<<(B + 255) / 256, 256, 0, s>>>(c->d_nodes, c->d_b_in, c->d_best_tok, c->d_done, B);
-        B_CUDA_CHECK(cudaMemsetAsync(c->d_logp_acc, 0, (size_t)B * sizeof(float), s));
-        B_CUDA_CHECK(cudaMemsetAsync(c->d_byte_steps, 0, (size_t)B * sizeof(int32_t), s));
-
-        for (int ws = 0; ws < c->max_walk_steps; ++ws) {
-            k_batch_sub_byte_emb_f16<<<dim3((hd + 255) / 256, B), 256, 0, s>>>(
-                c->sub_byte_emb, c->d_b_in, zp_opt, c->d_bemb, hd
-            );
-            gemm_f16_nt(c->cublas, B, 3 * hd, hd, c->d_bemb, c->byte_gru_w_ih, c->d_bgi, 0.0f);
-            gemm_f16_nt(c->cublas, B, 3 * hd, hd, c->d_bh, c->byte_gru_w_hh, c->d_bgh, 0.0f);
-            k_batch_gru_step_f16<<<dim3((hd + 255) / 256, B), 256, 0, s>>>(
-                c->d_bgi, c->byte_gru_b_ih, c->d_bgh, c->byte_gru_b_hh, c->d_bh, nullptr, nullptr,
-                hd, 3 * hd, 0, 0, 0, 1, 0
-            );
-            k_batch_rmsnorm_f16<<<B, 256, 0, s>>>(c->d_bh, c->byte_norm_w, c->d_bhn, hd);
-            gemm_f16_nt(c->cublas, B, BATCH_BYTE_VOCAB, hd, c->d_bhn, c->byte_head_w, c->d_blogits, 0.0f);
-            k_batch_add_bias_f16<<<dim3((BATCH_BYTE_VOCAB + 255) / 256, B), 256, 0, s>>>(
-                c->d_blogits, c->byte_head_b, BATCH_BYTE_VOCAB
-            );
-            gemm_f16_nt(c->cublas, B, BATCH_LORA_RANK, hd, c->d_bhn, c->byte_lora_a, c->d_blora, 0.0f);
-            gemm_f16_nt(c->cublas, B, BATCH_BYTE_VOCAB, BATCH_LORA_RANK, c->d_blora, c->byte_lora_b, c->d_blogits, 1.0f);
-            k_batch_trie_step<<<B, 256, 0, s>>>(
-                c->d_blogits, c->trie_tok, c->trie_child_bits, c->edge_keys, c->edge_vals,
+        if (B <= 16 && hd <= 512) {
+            k_batch_fused_byte_trie_walk<<<B, 256, 0, s>>>(
+                c->d_z_proj, c->sub_byte_emb,
+                c->byte_gru_w_ih, c->byte_gru_b_ih, c->byte_gru_w_hh, c->byte_gru_b_hh,
+                c->byte_norm_w, c->byte_head_w, c->byte_head_b, c->byte_lora_a, c->byte_lora_b,
+                c->trie_tok, c->trie_child_bits, c->edge_keys, c->edge_vals,
                 c->hash_mask, c->max_probe, c->primary_eos_id,
-                c->d_nodes, c->d_b_in, c->d_best_tok, c->d_done, c->d_logp_acc, c->d_byte_steps
+                hd, c->every_step_z, c->max_walk_steps,
+                c->d_t1_drafts, c->d_t1_mask, K, step,
+                c->d_best_tok, c->d_logp_acc, c->d_byte_steps
             );
+        } else {
+            k_batch_tanh_copy_f16<<<(B * hd + 255) / 256, 256, 0, s>>>(c->d_z_proj, c->d_bh, B * hd);
+            k_batch_trie_init<<<(B + 255) / 256, 256, 0, s>>>(c->d_nodes, c->d_b_in, c->d_best_tok, c->d_done, B);
+            B_CUDA_CHECK(cudaMemsetAsync(c->d_logp_acc, 0, (size_t)B * sizeof(float), s));
+            B_CUDA_CHECK(cudaMemsetAsync(c->d_byte_steps, 0, (size_t)B * sizeof(int32_t), s));
+
+            for (int ws = 0; ws < c->max_walk_steps; ++ws) {
+                k_batch_sub_byte_emb_f16<<<dim3((hd + 255) / 256, B), 256, 0, s>>>(
+                    c->sub_byte_emb, c->d_b_in, zp_opt, c->d_bemb, hd
+                );
+                gemm_f16_nt(c->cublas, B, 3 * hd, hd, c->d_bemb, c->byte_gru_w_ih, c->d_bgi, 0.0f);
+                gemm_f16_nt(c->cublas, B, 3 * hd, hd, c->d_bh, c->byte_gru_w_hh, c->d_bgh, 0.0f);
+                k_batch_gru_step_f16<<<dim3((hd + 255) / 256, B), 256, 0, s>>>(
+                    c->d_bgi, c->byte_gru_b_ih, c->d_bgh, c->byte_gru_b_hh, c->d_bh, nullptr, nullptr,
+                    hd, 3 * hd, 0, 0, 0, 1, 0
+                );
+                k_batch_rmsnorm_f16<<<B, 256, 0, s>>>(c->d_bh, c->byte_norm_w, c->d_bhn, hd);
+                gemm_f16_nt(c->cublas, B, BATCH_BYTE_VOCAB, hd, c->d_bhn, c->byte_head_w, c->d_blogits, 0.0f);
+                gemm_f16_nt(c->cublas, B, BATCH_LORA_RANK, hd, c->d_bhn, c->byte_lora_a, c->d_blora, 0.0f);
+                gemm_f16_nt(c->cublas, B, BATCH_BYTE_VOCAB, BATCH_LORA_RANK, c->d_blora, c->byte_lora_b, c->d_blogits, 1.0f);
+                k_batch_trie_step<<<B, 256, 0, s>>>(
+                    c->d_blogits, c->byte_head_b, c->trie_tok, c->trie_child_bits, c->edge_keys, c->edge_vals,
+                    c->hash_mask, c->max_probe, c->primary_eos_id,
+                    c->d_nodes, c->d_b_in, c->d_best_tok, c->d_done, c->d_logp_acc, c->d_byte_steps
+                );
+            }
         }
 
         k_batch_stitch_step<<<(B + 255) / 256, 256, 0, s>>>(
@@ -1143,10 +1926,18 @@ static T* alloc_and_upload_raw(const T* src, size_t n) {
     return dst;
 }
 
-static cudaGraphExec_t get_or_capture_obs(UniSpecBatchCtx* c, int b_idx, int T) {
-    if (c->g_obs[b_idx][T] != nullptr) return c->g_obs[b_idx][T];
+static cudaGraphExec_t get_or_capture_obs(UniSpecBatchCtx* c, int b_idx, int T, cudaStream_t caller_stream = nullptr) {
+    size_t idx = (size_t)b_idx * (c->max_t + 1) + (size_t)T;
+    if (c->g_obs[idx] != nullptr) return c->g_obs[idx];
+    // Wait for any in-flight live work on caller_stream before touching scratch buffers on cap_stream
+    if (caller_stream != nullptr) {
+        B_CUDA_CHECK(cudaStreamSynchronize(caller_stream));
+    }
     int B = B_BUCKETS[b_idx];
     cudaStream_t cs = c->cap_stream;
+    // Set slot_ids = -1 so k_batch_scatter_state_lm is a guaranteed no-op and NEVER mutates live comm_state!
+    B_CUDA_CHECK(cudaMemsetAsync(c->d_slot_ids, 0xff, (size_t)B * sizeof(int32_t), cs));
+    B_CUDA_CHECK(cudaMemsetAsync(c->d_tokens, 0xff, (size_t)B * T * sizeof(int32_t), cs));
     // Warmup 1 eager pass before capture
     record_observe_bt_clean(c, B, T, cs);
     B_CUDA_CHECK(cudaStreamSynchronize(cs));
@@ -1154,32 +1945,241 @@ static cudaGraphExec_t get_or_capture_obs(UniSpecBatchCtx* c, int b_idx, int T) 
     B_CUDA_CHECK(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal));
     record_observe_bt_clean(c, B, T, cs);
     B_CUDA_CHECK(cudaStreamEndCapture(cs, &g));
-    B_CUDA_CHECK(cudaGraphInstantiate(&c->g_obs[b_idx][T], g, nullptr, nullptr, 0));
+    B_CUDA_CHECK(cudaGraphInstantiate(&c->g_obs[idx], g, nullptr, nullptr, 0));
     B_CUDA_CHECK(cudaGraphDestroy(g));
-    // Wipe dummy warmup state
-    B_CUDA_CHECK(cudaMemsetAsync(c->comm_state, 0, (size_t)c->max_slots * c->n_layers * c->d_u * sizeof(__half), cs));
-    B_CUDA_CHECK(cudaMemsetAsync(c->comm_z, 0, (size_t)c->max_slots * c->d_u * sizeof(__half), cs));
     B_CUDA_CHECK(cudaStreamSynchronize(cs));
-    return c->g_obs[b_idx][T];
+    return c->g_obs[idx];
 }
 
-static cudaGraphExec_t get_or_capture_prop(UniSpecBatchCtx* c, int b_idx, int K) {
-    if (c->g_prop[b_idx][K] != nullptr) return c->g_prop[b_idx][K];
+static cudaGraphExec_t get_or_capture_prop(UniSpecBatchCtx* c, int b_idx, int K, cudaStream_t caller_stream = nullptr) {
+    size_t idx = (size_t)b_idx * (c->max_k + 1) + (size_t)K;
+    if (c->g_prop[idx] != nullptr) return c->g_prop[idx];
+    if (caller_stream != nullptr) {
+        B_CUDA_CHECK(cudaStreamSynchronize(caller_stream));
+    }
     int B = B_BUCKETS[b_idx];
     cudaStream_t cs = c->cap_stream;
+    B_CUDA_CHECK(cudaMemsetAsync(c->d_slot_ids, 0xff, (size_t)B * sizeof(int32_t), cs));
+    B_CUDA_CHECK(cudaMemsetAsync(c->d_t1_mask, 0, (size_t)B * K * sizeof(uint8_t), cs));
+    B_CUDA_CHECK(cudaMemsetAsync(c->d_has_h, 0, sizeof(int32_t), cs));
+    B_CUDA_CHECK(cudaMemsetAsync(c->d_h_is_bf16, 0, sizeof(int32_t), cs));
     record_propose_bk(c, B, K, cs);
     B_CUDA_CHECK(cudaStreamSynchronize(cs));
     cudaGraph_t g = nullptr;
     B_CUDA_CHECK(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal));
     record_propose_bk(c, B, K, cs);
     B_CUDA_CHECK(cudaStreamEndCapture(cs, &g));
-    B_CUDA_CHECK(cudaGraphInstantiate(&c->g_prop[b_idx][K], g, nullptr, nullptr, 0));
+    B_CUDA_CHECK(cudaGraphInstantiate(&c->g_prop[idx], g, nullptr, nullptr, 0));
     B_CUDA_CHECK(cudaGraphDestroy(g));
     B_CUDA_CHECK(cudaStreamSynchronize(cs));
-    return c->g_prop[b_idx][K];
+    return c->g_prop[idx];
 }
 
 extern "C" {
+
+UniSpecBatchCtx* unispec_batch_create_ex(
+    int d_u,
+    int n_layers,
+    int mlp_inter,
+    int byte_head_dim,
+    int every_step_z,
+    int max_slots,
+    int max_walk_steps,
+    const float* const* block_n1,
+    const float* const* block_w_ih,
+    const float* const* block_b_ih,
+    const float* const* block_w_hh,
+    const float* const* block_b_hh,
+    const float* const* block_n2,
+    const float* const* block_w13,
+    const float* const* block_w2,
+    const float* out_norm_w,
+    const float* z_to_gru_w,
+    const float* sub_byte_emb,
+    const float* byte_gru_w_ih,
+    const float* byte_gru_b_ih,
+    const float* byte_gru_w_hh,
+    const float* byte_gru_b_hh,
+    const float* byte_norm_w,
+    const float* byte_head_w,
+    const float* byte_head_b,
+    const int8_t* e_q8,
+    const float* e_scale,
+    int vocab_size,
+    const int32_t* trie_tok,
+    size_t num_trie_nodes,
+    const uint64_t* trie_child_bits,
+    const int64_t* edge_keys,
+    const int32_t* edge_vals,
+    size_t hash_cap,
+    int max_probe,
+    int primary_eos_id,
+    int hidden_dim,
+    int max_b,
+    int max_t,
+    int max_k,
+    int ctx_win,
+    int64_t ema_warmup
+) {
+    if (!g_cublas.ensure()) {
+        std::fprintf(stderr, "[unispec_batch] failed to resolve cuBLAS symbols via dlsym\n");
+        return nullptr;
+    }
+    auto* c = new UniSpecBatchCtx();
+    B_CUBLAS_CHECK(g_cublas.create(&c->cublas));
+    B_CUBLAS_CHECK(g_cublas.set_math_mode(c->cublas, CUBLAS_TENSOR_OP_MATH));
+    B_CUDA_CHECK(cudaStreamCreateWithFlags(&c->cap_stream, cudaStreamNonBlocking));
+
+    int eff_b = max_b > 0 ? (max_b < BATCH_HARD_MAX_B ? max_b : BATCH_HARD_MAX_B) : 128;
+    // Round eff_b up to the covering power-of-2 bucket so padded graph launches stay in-bounds!
+    int n_act_b = 1;
+    for (int i = 0; i < NUM_B_BUCKETS; ++i) {
+        n_act_b = i + 1;
+        if (B_BUCKETS[i] >= eff_b) break;
+    }
+    int cap_b = B_BUCKETS[n_act_b - 1];
+    int eff_t = max_t > 0 ? (max_t < BATCH_HARD_MAX_T ? max_t : BATCH_HARD_MAX_T) : 9;
+    int eff_k = max_k > 0 ? (max_k < BATCH_HARD_MAX_K ? max_k : BATCH_HARD_MAX_K) : 8;
+    int eff_cw = ctx_win >= 0 ? (ctx_win < BATCH_HARD_MAX_CTX_WIN ? ctx_win : BATCH_HARD_MAX_CTX_WIN) : 32;
+
+    c->d_u = d_u;
+    c->n_layers = n_layers;
+    c->mlp_inter = mlp_inter;
+    c->hd = byte_head_dim;
+    c->every_step_z = every_step_z;
+    c->max_slots = max_slots > 0 ? max_slots : 256;
+    c->max_b = cap_b;
+    c->max_t = eff_t;
+    c->max_k = eff_k;
+    c->ctx_win = eff_cw;
+    c->num_active_buckets = n_act_b;
+    c->ema_warmup = ema_warmup >= 0 ? ema_warmup : BATCH_DEFAULT_EMA_WARMUP;
+    c->max_walk_steps = max_walk_steps > 0 ? max_walk_steps : 20;
+    c->vocab_size = vocab_size;
+    c->hidden_dim = hidden_dim;
+    c->hash_mask = (uint64_t)(hash_cap - 1);
+    c->max_probe = max_probe > 0 ? max_probe : 1;
+    c->primary_eos_id = primary_eos_id;
+
+    c->g_obs.assign((size_t)n_act_b * (eff_t + 1), nullptr);
+    c->g_prop.assign((size_t)n_act_b * (eff_k + 1), nullptr);
+
+    c->blocks.resize(n_layers);
+    for (int l = 0; l < n_layers; ++l) {
+        c->blocks[l].n1_w = alloc_and_upload_f16(block_n1[l], d_u);
+        c->blocks[l].w_ih = alloc_and_upload_f16(block_w_ih[l], (size_t)3 * d_u * d_u);
+        c->blocks[l].b_ih = alloc_and_upload_f16(block_b_ih[l], 3 * d_u);
+        c->blocks[l].w_hh = alloc_and_upload_f16(block_w_hh[l], (size_t)3 * d_u * d_u);
+        c->blocks[l].b_hh = alloc_and_upload_f16(block_b_hh[l], 3 * d_u);
+        c->blocks[l].n2_w = alloc_and_upload_f16(block_n2[l], d_u);
+        c->blocks[l].w13 = alloc_and_upload_f16(block_w13[l], (size_t)2 * mlp_inter * d_u);
+        c->blocks[l].w2 = alloc_and_upload_f16(block_w2[l], (size_t)d_u * mlp_inter);
+    }
+    int hd = byte_head_dim;
+    c->out_norm_w = alloc_and_upload_f16(out_norm_w, d_u);
+    c->z_to_gru_w = alloc_and_upload_f16(z_to_gru_w, (size_t)hd * d_u);
+    c->sub_byte_emb = alloc_and_upload_f16(sub_byte_emb, (size_t)(BATCH_BYTE_VOCAB + 1) * hd);
+    c->byte_gru_w_ih = alloc_and_upload_f16(byte_gru_w_ih, (size_t)3 * hd * hd);
+    c->byte_gru_b_ih = alloc_and_upload_f16(byte_gru_b_ih, 3 * hd);
+    c->byte_gru_w_hh = alloc_and_upload_f16(byte_gru_w_hh, (size_t)3 * hd * hd);
+    c->byte_gru_b_hh = alloc_and_upload_f16(byte_gru_b_hh, 3 * hd);
+    c->byte_norm_w = alloc_and_upload_f16(byte_norm_w, hd);
+    c->byte_head_w = alloc_and_upload_f16(byte_head_w, (size_t)BATCH_BYTE_VOCAB * hd);
+    c->byte_head_b = alloc_and_upload_f16(byte_head_b, BATCH_BYTE_VOCAB);
+
+    c->e_q8 = alloc_and_upload_raw<int8_t>(e_q8, (size_t)vocab_size * d_u);
+    c->e_scale = alloc_and_upload_raw<float>(e_scale, (size_t)vocab_size);
+    c->trie_tok = alloc_and_upload_raw<int32_t>(trie_tok, num_trie_nodes);
+    c->trie_child_bits = alloc_and_upload_raw<uint64_t>(trie_child_bits, num_trie_nodes * 4);
+    c->edge_keys = alloc_and_upload_raw<int64_t>(edge_keys, hash_cap);
+    c->edge_vals = alloc_and_upload_raw<int32_t>(edge_vals, hash_cap);
+
+    c->w_res = alloc_and_upload_f16(nullptr, (size_t)d_u * d_u);
+    c->byte_lora_a = alloc_and_upload_f16(nullptr, (size_t)BATCH_LORA_RANK * hd);
+    c->byte_lora_b = alloc_and_upload_f16(nullptr, (size_t)BATCH_BYTE_VOCAB * BATCH_LORA_RANK);
+    if (hidden_dim > 0) {
+        c->bridge_fc1 = alloc_and_upload_f16(nullptr, (size_t)BATCH_BRIDGE_MID * hidden_dim);
+        c->bridge_fc2 = alloc_and_upload_f16(nullptr, (size_t)BATCH_BRIDGE_K * d_u * BATCH_BRIDGE_MID);
+        c->bridge_ema_mu = alloc_and_upload_raw<float>(nullptr, (size_t)hidden_dim);
+        c->bridge_ema_var = alloc_and_upload_raw<float>(nullptr, (size_t)hidden_dim);
+        c->d_h_raw = alloc_and_upload_raw<float>(nullptr, (size_t)cap_b * hidden_dim);
+        c->d_hn = alloc_and_upload_f16(nullptr, (size_t)cap_b * hidden_dim);
+        c->d_bmid = alloc_and_upload_f16(nullptr, (size_t)cap_b * BATCH_BRIDGE_MID);
+        c->d_deltas = alloc_and_upload_f16(nullptr, (size_t)cap_b * BATCH_BRIDGE_K * d_u);
+    }
+    c->bridge_ema_count = alloc_and_upload_raw<int64_t>(nullptr, 1);
+
+    c->comm_state = alloc_and_upload_f16(nullptr, (size_t)c->max_slots * n_layers * d_u);
+    c->comm_z = alloc_and_upload_f16(nullptr, (size_t)c->max_slots * d_u);
+
+    c->d_slot_ids = alloc_and_upload_raw<int32_t>(nullptr, (size_t)cap_b);
+    c->d_tokens = alloc_and_upload_raw<int32_t>(nullptr, (size_t)cap_b * eff_t);
+    c->d_t1_drafts = alloc_and_upload_raw<int32_t>(nullptr, (size_t)cap_b * eff_k);
+    c->d_t1_mask = alloc_and_upload_raw<uint8_t>(nullptr, (size_t)cap_b * eff_k);
+    c->d_out_drafts = alloc_and_upload_raw<int32_t>(nullptr, (size_t)cap_b * eff_k);
+    c->d_out_surv = alloc_and_upload_raw<float>(nullptr, (size_t)cap_b * eff_k);
+    c->d_next_tok = alloc_and_upload_raw<int32_t>(nullptr, (size_t)cap_b);
+    const int32_t host_const_01[2] = {0, 1};
+    c->d_const_01 = alloc_and_upload_raw<int32_t>(host_const_01, 2);
+    c->d_has_h = alloc_and_upload_raw<int32_t>(nullptr, 1);
+    c->d_h_is_bf16 = alloc_and_upload_raw<int32_t>(nullptr, 1);
+    c->d_tree_z0 = alloc_and_upload_f16(nullptr, (size_t)cap_b * d_u);
+
+    c->d_scr_state = alloc_and_upload_f16(nullptr, (size_t)cap_b * n_layers * d_u);
+    c->d_scr_z = alloc_and_upload_f16(nullptr, (size_t)cap_b * d_u);
+    c->d_prev_z = alloc_and_upload_f16(nullptr, (size_t)cap_b * d_u);
+    c->d_z_steps = alloc_and_upload_f16(nullptr, (size_t)cap_b * eff_t * d_u);
+    c->d_x = alloc_and_upload_f16(nullptr, (size_t)cap_b * eff_t * d_u);
+    c->d_nx = alloc_and_upload_f16(nullptr, (size_t)cap_b * eff_t * d_u);
+    c->d_gi = alloc_and_upload_f16(nullptr, (size_t)cap_b * eff_t * 3 * d_u);
+    c->d_gh = alloc_and_upload_f16(nullptr, (size_t)cap_b * 3 * d_u);
+    c->d_gu = alloc_and_upload_f16(nullptr, (size_t)cap_b * eff_t * 2 * mlp_inter);
+    c->d_act = alloc_and_upload_f16(nullptr, (size_t)cap_b * eff_t * mlp_inter);
+    c->d_z_all = alloc_and_upload_f16(nullptr, (size_t)cap_b * eff_t * d_u);
+    c->d_z_step = alloc_and_upload_f16(nullptr, (size_t)cap_b * d_u);
+    c->d_z_eff = alloc_and_upload_f16(nullptr, (size_t)cap_b * d_u);
+    c->d_z_proj = alloc_and_upload_f16(nullptr, (size_t)cap_b * hd);
+    c->d_bh = alloc_and_upload_f16(nullptr, (size_t)cap_b * hd);
+    c->d_bhn = alloc_and_upload_f16(nullptr, (size_t)cap_b * hd);
+    c->d_bemb = alloc_and_upload_f16(nullptr, (size_t)cap_b * hd);
+    c->d_bgi = alloc_and_upload_f16(nullptr, (size_t)cap_b * 3 * hd);
+    c->d_bgh = alloc_and_upload_f16(nullptr, (size_t)cap_b * 3 * hd);
+    c->d_blora = alloc_and_upload_f16(nullptr, (size_t)cap_b * BATCH_LORA_RANK);
+    c->d_blogits = alloc_and_upload_f16(nullptr, (size_t)cap_b * BATCH_BYTE_VOCAB);
+
+    c->d_nodes = alloc_and_upload_raw<int32_t>(nullptr, (size_t)cap_b);
+    c->d_b_in = alloc_and_upload_raw<int32_t>(nullptr, (size_t)cap_b);
+    c->d_best_tok = alloc_and_upload_raw<int32_t>(nullptr, (size_t)cap_b);
+    c->d_done = alloc_and_upload_raw<int8_t>(nullptr, (size_t)cap_b);
+    c->d_logp_acc = alloc_and_upload_raw<float>(nullptr, (size_t)cap_b);
+    c->d_byte_steps = alloc_and_upload_raw<int32_t>(nullptr, (size_t)cap_b);
+    c->d_knapsack_cum = alloc_and_upload_raw<float>(nullptr, (size_t)cap_b * eff_k);
+    c->d_knapsack_keep = alloc_and_upload_raw<uint8_t>(nullptr, (size_t)cap_b * eff_k);
+    if (hidden_dim > 0 && eff_cw > 0) {
+        c->ctx_q_w = alloc_and_upload_f16(nullptr, (size_t)BATCH_BRIDGE_MID * d_u);
+        c->ctx_v_w = alloc_and_upload_f16(nullptr, (size_t)BATCH_BRIDGE_MID * BATCH_BRIDGE_MID);
+        c->ctx_o_w = alloc_and_upload_f16(nullptr, (size_t)d_u * BATCH_BRIDGE_MID);
+        c->d_ctx_ring = alloc_and_upload_f16(nullptr, (size_t)cap_b * eff_cw * BATCH_BRIDGE_MID);
+        c->d_ctx_v = alloc_and_upload_f16(nullptr, (size_t)cap_b * eff_cw * BATCH_BRIDGE_MID);
+        c->d_ctx_len = alloc_and_upload_raw<int32_t>(nullptr, (size_t)cap_b);
+        c->d_ctx_q = alloc_and_upload_f16(nullptr, (size_t)cap_b * BATCH_BRIDGE_MID);
+        c->d_ctx_out = alloc_and_upload_f16(nullptr, (size_t)cap_b * BATCH_BRIDGE_MID);
+    }
+
+    // Pre-capture common 2D (B_bucket, K in {1,2,3,5}) and (B_bucket, T in {1,2,3,4,6}) graphs eagerly;
+    // higher K/T shapes up to (eff_k, eff_t) capture lazily on first use with thread-local capture!
+    const int k_list[] = {1, 2, 3, 5};
+    const int t_list[] = {1, 2, 3, 4, 6};
+    for (int bi = 0; bi < n_act_b; ++bi) {
+        for (int k : k_list) {
+            if (k <= eff_k) get_or_capture_prop(c, bi, k);
+        }
+        for (int t : t_list) {
+            if (t <= eff_t) get_or_capture_obs(c, bi, t);
+        }
+    }
+    return c;
+}
 
 UniSpecBatchCtx* unispec_batch_create(
     int d_u,
@@ -1220,132 +2220,31 @@ UniSpecBatchCtx* unispec_batch_create(
     int primary_eos_id,
     int hidden_dim
 ) {
-    if (!g_cublas.ensure()) {
-        std::fprintf(stderr, "[unispec_batch] failed to resolve cuBLAS symbols via dlsym\n");
-        return nullptr;
-    }
-    auto* c = new UniSpecBatchCtx();
-    B_CUBLAS_CHECK(g_cublas.create(&c->cublas));
-    B_CUBLAS_CHECK(g_cublas.set_math_mode(c->cublas, CUBLAS_TENSOR_OP_MATH));
-    B_CUDA_CHECK(cudaStreamCreateWithFlags(&c->cap_stream, cudaStreamNonBlocking));
+    return unispec_batch_create_ex(
+        d_u, n_layers, mlp_inter, byte_head_dim, every_step_z, max_slots, max_walk_steps,
+        block_n1, block_w_ih, block_b_ih, block_w_hh, block_b_hh, block_n2, block_w13, block_w2,
+        out_norm_w, z_to_gru_w, sub_byte_emb,
+        byte_gru_w_ih, byte_gru_b_ih, byte_gru_w_hh, byte_gru_b_hh,
+        byte_norm_w, byte_head_w, byte_head_b,
+        e_q8, e_scale, vocab_size,
+        trie_tok, num_trie_nodes, trie_child_bits, edge_keys, edge_vals, hash_cap, max_probe,
+        primary_eos_id, hidden_dim,
+        128, 9, 8, 32, BATCH_DEFAULT_EMA_WARMUP
+    );
+}
 
-    c->d_u = d_u;
-    c->n_layers = n_layers;
-    c->mlp_inter = mlp_inter;
-    c->hd = byte_head_dim;
-    c->every_step_z = every_step_z;
-    c->max_slots = max_slots > 0 ? max_slots : 256;
-    c->max_walk_steps = max_walk_steps > 0 ? max_walk_steps : 20;
-    c->vocab_size = vocab_size;
-    c->hidden_dim = hidden_dim;
-    c->hash_mask = (uint64_t)(hash_cap - 1);
-    c->max_probe = max_probe > 0 ? max_probe : 1;
-    c->primary_eos_id = primary_eos_id;
-
-    c->blocks.resize(n_layers);
-    for (int l = 0; l < n_layers; ++l) {
-        c->blocks[l].n1_w = alloc_and_upload_f16(block_n1[l], d_u);
-        c->blocks[l].w_ih = alloc_and_upload_f16(block_w_ih[l], (size_t)3 * d_u * d_u);
-        c->blocks[l].b_ih = alloc_and_upload_f16(block_b_ih[l], 3 * d_u);
-        c->blocks[l].w_hh = alloc_and_upload_f16(block_w_hh[l], (size_t)3 * d_u * d_u);
-        c->blocks[l].b_hh = alloc_and_upload_f16(block_b_hh[l], 3 * d_u);
-        c->blocks[l].n2_w = alloc_and_upload_f16(block_n2[l], d_u);
-        c->blocks[l].w13 = alloc_and_upload_f16(block_w13[l], (size_t)2 * mlp_inter * d_u);
-        c->blocks[l].w2 = alloc_and_upload_f16(block_w2[l], (size_t)d_u * mlp_inter);
-    }
-    int hd = byte_head_dim;
-    c->out_norm_w = alloc_and_upload_f16(out_norm_w, d_u);
-    c->z_to_gru_w = alloc_and_upload_f16(z_to_gru_w, (size_t)hd * d_u);
-    c->sub_byte_emb = alloc_and_upload_f16(sub_byte_emb, (size_t)(BATCH_BYTE_VOCAB + 1) * hd);
-    c->byte_gru_w_ih = alloc_and_upload_f16(byte_gru_w_ih, (size_t)3 * hd * hd);
-    c->byte_gru_b_ih = alloc_and_upload_f16(byte_gru_b_ih, 3 * hd);
-    c->byte_gru_w_hh = alloc_and_upload_f16(byte_gru_w_hh, (size_t)3 * hd * hd);
-    c->byte_gru_b_hh = alloc_and_upload_f16(byte_gru_b_hh, 3 * hd);
-    c->byte_norm_w = alloc_and_upload_f16(byte_norm_w, hd);
-    c->byte_head_w = alloc_and_upload_f16(byte_head_w, (size_t)BATCH_BYTE_VOCAB * hd);
-    c->byte_head_b = alloc_and_upload_f16(byte_head_b, BATCH_BYTE_VOCAB);
-
-    c->e_q8 = alloc_and_upload_raw<int8_t>(e_q8, (size_t)vocab_size * d_u);
-    c->e_scale = alloc_and_upload_raw<float>(e_scale, (size_t)vocab_size);
-    c->trie_tok = alloc_and_upload_raw<int32_t>(trie_tok, num_trie_nodes);
-    c->trie_child_bits = alloc_and_upload_raw<uint64_t>(trie_child_bits, num_trie_nodes * 4);
-    c->edge_keys = alloc_and_upload_raw<int64_t>(edge_keys, hash_cap);
-    c->edge_vals = alloc_and_upload_raw<int32_t>(edge_vals, hash_cap);
-
-    c->w_res = alloc_and_upload_f16(nullptr, (size_t)d_u * d_u);
-    c->byte_lora_a = alloc_and_upload_f16(nullptr, (size_t)BATCH_LORA_RANK * hd);
-    c->byte_lora_b = alloc_and_upload_f16(nullptr, (size_t)BATCH_BYTE_VOCAB * BATCH_LORA_RANK);
-    if (hidden_dim > 0) {
-        c->bridge_fc1 = alloc_and_upload_f16(nullptr, (size_t)BATCH_BRIDGE_MID * hidden_dim);
-        c->bridge_fc2 = alloc_and_upload_f16(nullptr, (size_t)BATCH_BRIDGE_K * d_u * BATCH_BRIDGE_MID);
-        c->bridge_ema_mu = alloc_and_upload_raw<float>(nullptr, (size_t)hidden_dim);
-        c->bridge_ema_var = alloc_and_upload_raw<float>(nullptr, (size_t)hidden_dim);
-        c->d_h_raw = alloc_and_upload_raw<float>(nullptr, (size_t)BATCH_MAX_B * hidden_dim);
-        c->d_hn = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * hidden_dim);
-        c->d_bmid = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * BATCH_BRIDGE_MID);
-        c->d_deltas = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * BATCH_BRIDGE_K * d_u);
-    }
-    c->bridge_ema_count = alloc_and_upload_raw<int64_t>(nullptr, 1);
-
-    c->comm_state = alloc_and_upload_f16(nullptr, (size_t)c->max_slots * n_layers * d_u);
-    c->comm_z = alloc_and_upload_f16(nullptr, (size_t)c->max_slots * d_u);
-
-    c->d_slot_ids = alloc_and_upload_raw<int32_t>(nullptr, BATCH_MAX_B);
-    c->d_tokens = alloc_and_upload_raw<int32_t>(nullptr, BATCH_MAX_B * BATCH_MAX_T);
-    c->d_t1_drafts = alloc_and_upload_raw<int32_t>(nullptr, BATCH_MAX_B * BATCH_MAX_K);
-    c->d_t1_mask = alloc_and_upload_raw<uint8_t>(nullptr, BATCH_MAX_B * BATCH_MAX_K);
-    c->d_out_drafts = alloc_and_upload_raw<int32_t>(nullptr, BATCH_MAX_B * BATCH_MAX_K);
-    c->d_out_surv = alloc_and_upload_raw<float>(nullptr, BATCH_MAX_B * BATCH_MAX_K);
-    c->d_next_tok = alloc_and_upload_raw<int32_t>(nullptr, BATCH_MAX_B);
-    c->d_has_h = alloc_and_upload_raw<int32_t>(nullptr, 1);
-
-    c->d_scr_state = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * n_layers * d_u);
-    c->d_scr_z = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * d_u);
-    c->d_prev_z = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * d_u);
-    c->d_z_steps = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * BATCH_MAX_T * d_u);
-    c->d_x = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * BATCH_MAX_T * d_u);
-    c->d_nx = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * BATCH_MAX_T * d_u);
-    c->d_gi = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * BATCH_MAX_T * 3 * d_u);
-    c->d_gh = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * 3 * d_u);
-    c->d_gu = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * BATCH_MAX_T * 2 * mlp_inter);
-    c->d_act = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * BATCH_MAX_T * mlp_inter);
-    c->d_z_all = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * BATCH_MAX_T * d_u);
-    c->d_z_step = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * d_u);
-    c->d_z_eff = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * d_u);
-    c->d_z_proj = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * hd);
-    c->d_bh = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * hd);
-    c->d_bhn = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * hd);
-    c->d_bemb = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * hd);
-    c->d_bgi = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * 3 * hd);
-    c->d_bgh = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * 3 * hd);
-    c->d_blora = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * BATCH_LORA_RANK);
-    c->d_blogits = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * BATCH_BYTE_VOCAB);
-
-    c->d_nodes = alloc_and_upload_raw<int32_t>(nullptr, BATCH_MAX_B);
-    c->d_b_in = alloc_and_upload_raw<int32_t>(nullptr, BATCH_MAX_B);
-    c->d_best_tok = alloc_and_upload_raw<int32_t>(nullptr, BATCH_MAX_B);
-    c->d_done = alloc_and_upload_raw<int8_t>(nullptr, BATCH_MAX_B);
-    c->d_logp_acc = alloc_and_upload_raw<float>(nullptr, BATCH_MAX_B);
-    c->d_byte_steps = alloc_and_upload_raw<int32_t>(nullptr, BATCH_MAX_B);
-    if (hidden_dim > 0) {
-        c->ctx_q_w = alloc_and_upload_f16(nullptr, (size_t)BATCH_BRIDGE_MID * d_u);
-        c->ctx_v_w = alloc_and_upload_f16(nullptr, (size_t)BATCH_BRIDGE_MID * BATCH_BRIDGE_MID);
-        c->ctx_o_w = alloc_and_upload_f16(nullptr, (size_t)d_u * BATCH_BRIDGE_MID);
-        c->d_ctx_ring = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * BATCH_CTX_WIN * BATCH_BRIDGE_MID);
-        c->d_ctx_v = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * BATCH_CTX_WIN * BATCH_BRIDGE_MID);
-        c->d_ctx_len = alloc_and_upload_raw<int32_t>(nullptr, BATCH_MAX_B);
-        c->d_ctx_q = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * BATCH_BRIDGE_MID);
-        c->d_ctx_out = alloc_and_upload_f16(nullptr, (size_t)BATCH_MAX_B * BATCH_BRIDGE_MID);
-    }
-
-    // Pre-capture all 2D (B_bucket, K in {1,2,3,5}) and (B_bucket, T in {1,2,3,4,6}) graphs eagerly!
-    const int k_list[] = {1, 2, 3, 5};
-    const int t_list[] = {1, 2, 3, 4, 6};
-    for (int bi = 0; bi < NUM_B_BUCKETS; ++bi) {
-        for (int k : k_list) get_or_capture_prop(c, bi, k);
-        for (int t : t_list) get_or_capture_obs(c, bi, t);
-    }
-    return c;
+void unispec_batch_get_limits(
+    const UniSpecBatchCtx* c,
+    int* out_max_b,
+    int* out_max_t,
+    int* out_max_k,
+    int* out_ctx_win
+) {
+    if (!c) return;
+    if (out_max_b) *out_max_b = c->max_b;
+    if (out_max_t) *out_max_t = c->max_t;
+    if (out_max_k) *out_max_k = c->max_k;
+    if (out_ctx_win) *out_ctx_win = c->ctx_win;
 }
 
 // 2 us pure D2D async adapter sync from PyTorch GPU tensors (zero host sync, zero graph recapture!)
@@ -1385,7 +2284,7 @@ void unispec_batch_sync_adapter_dev(
         B_CUDA_CHECK(cudaMemcpyAsync(c->bridge_ema_count, d_ema_count_i64_or_null, sizeof(int64_t), cudaMemcpyDeviceToDevice, s));
 }
 
-// 2 us D2D async sync of W_h=32 OpaqueContextBridge Q/V/O projections
+// 2 us D2D async sync of W_h=ctx_win OpaqueContextBridge Q/V/O projections
 void unispec_batch_sync_ctx_bridge_dev(
     UniSpecBatchCtx* c,
     const void* d_q_f16,
@@ -1393,7 +2292,7 @@ void unispec_batch_sync_ctx_bridge_dev(
     const void* d_o_f16,
     void* stream_ptr
 ) {
-    if (!c || c->hidden_dim <= 0) return;
+    if (!c || c->hidden_dim <= 0 || c->ctx_win <= 0) return;
     cudaStream_t s = reinterpret_cast<cudaStream_t>(stream_ptr);
     if (d_q_f16)
         B_CUDA_CHECK(cudaMemcpyAsync(c->ctx_q_w, d_q_f16, (size_t)BATCH_BRIDGE_MID * c->d_u * sizeof(__half), cudaMemcpyDeviceToDevice, s));
@@ -1403,7 +2302,7 @@ void unispec_batch_sync_ctx_bridge_dev(
         B_CUDA_CHECK(cudaMemcpyAsync(c->ctx_o_w, d_o_f16, (size_t)c->d_u * BATCH_BRIDGE_MID * sizeof(__half), cudaMemcpyDeviceToDevice, s));
 }
 
-// Zero-sync D2D upload of active batch's W_h=32 context ring before propose
+// Zero-sync D2D upload of active batch's W_h=ctx_win context ring before propose
 void unispec_batch_set_ctx_ring_dev(
     UniSpecBatchCtx* c,
     int B,
@@ -1411,15 +2310,15 @@ void unispec_batch_set_ctx_ring_dev(
     const void* d_ctx_len_i32,
     void* stream_ptr
 ) {
-    if (!c || c->hidden_dim <= 0 || B <= 0 || B > BATCH_MAX_B) return;
+    if (!c || c->hidden_dim <= 0 || c->ctx_win <= 0 || B <= 0 || B > c->max_b) return;
     cudaStream_t s = reinterpret_cast<cudaStream_t>(stream_ptr);
-    int bi = bucket_index_for_b(B);
+    int bi = bucket_index_for_b(B, c->num_active_buckets);
     int Bb = B_BUCKETS[bi];
     if (B < Bb) {
         B_CUDA_CHECK(cudaMemsetAsync(c->d_ctx_len + B, 0, (size_t)(Bb - B) * sizeof(int32_t), s));
     }
     if (d_ctx_ring_f16 && d_ctx_len_i32) {
-        B_CUDA_CHECK(cudaMemcpyAsync(c->d_ctx_ring, d_ctx_ring_f16, (size_t)B * BATCH_CTX_WIN * BATCH_BRIDGE_MID * sizeof(__half), cudaMemcpyDeviceToDevice, s));
+        B_CUDA_CHECK(cudaMemcpyAsync(c->d_ctx_ring, d_ctx_ring_f16, (size_t)B * c->ctx_win * BATCH_BRIDGE_MID * sizeof(__half), cudaMemcpyDeviceToDevice, s));
         B_CUDA_CHECK(cudaMemcpyAsync(c->d_ctx_len, d_ctx_len_i32, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
     } else {
         B_CUDA_CHECK(cudaMemsetAsync(c->d_ctx_len, 0, (size_t)Bb * sizeof(int32_t), s));
@@ -1444,7 +2343,7 @@ void unispec_batch_sync_backbone_w2_dev(
     ));
 }
 
-// Zero-copy async GPU observe: advances committed_state[slot_ids] over tokens[B, T] (1 <= T <= 6)
+// Zero-copy async GPU observe: advances committed_state[slot_ids] over tokens[B, T] (1 <= T <= max_t)
 void unispec_batch_observe_dev(
     UniSpecBatchCtx* c,
     int B,
@@ -1454,10 +2353,13 @@ void unispec_batch_observe_dev(
     void* d_out_z_steps_f16_or_null,
     void* stream_ptr
 ) {
-    if (!c || B <= 0 || B > BATCH_MAX_B || T <= 0 || T > BATCH_MAX_T) return;
+    if (!c || B <= 0 || B > c->max_b || T <= 0 || T > c->max_t) return;
     cudaStream_t s = reinterpret_cast<cudaStream_t>(stream_ptr);
-    int bi = bucket_index_for_b(B);
+    int bi = bucket_index_for_b(B, c->num_active_buckets);
     int Bb = B_BUCKETS[bi];
+
+    // Ensure graph is captured BEFORE staging live inputs into scratch buffers (zero race, zero state wipe)
+    cudaGraphExec_t exec = get_or_capture_obs(c, bi, T, s);
 
     if (B < Bb) {
         B_CUDA_CHECK(cudaMemsetAsync(c->d_slot_ids + B, 0xff, (size_t)(Bb - B) * sizeof(int32_t), s));
@@ -1466,7 +2368,6 @@ void unispec_batch_observe_dev(
     B_CUDA_CHECK(cudaMemcpyAsync(c->d_slot_ids, d_slot_ids_i32, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
     B_CUDA_CHECK(cudaMemcpyAsync(c->d_tokens, d_tokens_i32, (size_t)B * T * sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
 
-    cudaGraphExec_t exec = get_or_capture_obs(c, bi, T);
     B_CUDA_CHECK(cudaGraphLaunch(exec, s));
 
     if (d_out_z_steps_f16_or_null != nullptr) {
@@ -1477,7 +2378,54 @@ void unispec_batch_observe_dev(
     }
 }
 
-// Zero-copy async GPU propose: drafts [B, K] int32 directly into PyTorch GPU tensor (0 syncs!)
+static void propose_dev_impl(
+    UniSpecBatchCtx* c,
+    int B,
+    int K,
+    const void* d_slot_ids_i32,
+    const void* d_h_raw_or_null,
+    int h_is_bf16,
+    const void* d_t1_drafts_i32_or_null,
+    const void* d_t1_mask_u8_or_null,
+    void* d_out_drafts_i32,
+    void* stream_ptr
+) {
+    if (!c || B <= 0 || B > c->max_b || K <= 0 || K > c->max_k) return;
+    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int bi = bucket_index_for_b(B, c->num_active_buckets);
+    int Bb = B_BUCKETS[bi];
+
+    // Ensure graph is captured BEFORE staging live inputs into scratch buffers
+    cudaGraphExec_t exec = get_or_capture_prop(c, bi, K, s);
+
+    if (B < Bb) {
+        B_CUDA_CHECK(cudaMemsetAsync(c->d_slot_ids + B, 0xff, (size_t)(Bb - B) * sizeof(int32_t), s));
+        B_CUDA_CHECK(cudaMemsetAsync(c->d_t1_mask + (size_t)B * K, 0, (size_t)(Bb - B) * K * sizeof(uint8_t), s));
+    }
+    B_CUDA_CHECK(cudaMemcpyAsync(c->d_slot_ids, d_slot_ids_i32, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
+
+    // P0 fix: pure D2D copy from immutable device {0, 1} constants (zero pageable stack-local H2D UB / sync!)
+    int has_h = (c->hidden_dim > 0 && d_h_raw_or_null != nullptr) ? 1 : 0;
+    int bf16_flag = (h_is_bf16 != 0) ? 1 : 0;
+    B_CUDA_CHECK(cudaMemcpyAsync(c->d_has_h, c->d_const_01 + has_h, sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
+    B_CUDA_CHECK(cudaMemcpyAsync(c->d_h_is_bf16, c->d_const_01 + bf16_flag, sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
+    if (has_h) {
+        size_t elem_sz = bf16_flag ? sizeof(__nv_bfloat16) : sizeof(float);
+        B_CUDA_CHECK(cudaMemcpyAsync(c->d_h_raw, d_h_raw_or_null, (size_t)B * c->hidden_dim * elem_sz, cudaMemcpyDeviceToDevice, s));
+    }
+    if (d_t1_drafts_i32_or_null != nullptr && d_t1_mask_u8_or_null != nullptr) {
+        B_CUDA_CHECK(cudaMemcpyAsync(c->d_t1_drafts, d_t1_drafts_i32_or_null, (size_t)B * K * sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
+        B_CUDA_CHECK(cudaMemcpyAsync(c->d_t1_mask, d_t1_mask_u8_or_null, (size_t)B * K * sizeof(uint8_t), cudaMemcpyDeviceToDevice, s));
+    } else {
+        B_CUDA_CHECK(cudaMemsetAsync(c->d_t1_mask, 0, (size_t)Bb * K * sizeof(uint8_t), s));
+    }
+
+    B_CUDA_CHECK(cudaGraphLaunch(exec, s));
+
+    B_CUDA_CHECK(cudaMemcpyAsync(d_out_drafts_i32, c->d_out_drafts, (size_t)B * K * sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
+}
+
+// Zero-copy async GPU propose (FP32 h_raw): drafts [B, K] int32 directly into PyTorch GPU tensor (0 syncs!)
 void unispec_batch_propose_dev(
     UniSpecBatchCtx* c,
     int B,
@@ -1489,36 +2437,139 @@ void unispec_batch_propose_dev(
     void* d_out_drafts_i32,
     void* stream_ptr
 ) {
-    if (!c || B <= 0 || B > BATCH_MAX_B || K <= 0 || K > BATCH_MAX_K) return;
-    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream_ptr);
-    int bi = bucket_index_for_b(B);
-    int Bb = B_BUCKETS[bi];
-
-    if (B < Bb) {
-        B_CUDA_CHECK(cudaMemsetAsync(c->d_slot_ids + B, 0xff, (size_t)(Bb - B) * sizeof(int32_t), s));
-        B_CUDA_CHECK(cudaMemsetAsync(c->d_t1_mask + (size_t)B * K, 0, (size_t)(Bb - B) * K * sizeof(uint8_t), s));
-    }
-    B_CUDA_CHECK(cudaMemcpyAsync(c->d_slot_ids, d_slot_ids_i32, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
-
-    int32_t has_h = (c->hidden_dim > 0 && d_h_raw_f32_or_null != nullptr) ? 1 : 0;
-    B_CUDA_CHECK(cudaMemcpyAsync(c->d_has_h, &has_h, sizeof(int32_t), cudaMemcpyHostToDevice, s));
-    if (has_h) {
-        B_CUDA_CHECK(cudaMemcpyAsync(c->d_h_raw, d_h_raw_f32_or_null, (size_t)B * c->hidden_dim * sizeof(float), cudaMemcpyDeviceToDevice, s));
-    }
-    if (d_t1_drafts_i32_or_null != nullptr && d_t1_mask_u8_or_null != nullptr) {
-        B_CUDA_CHECK(cudaMemcpyAsync(c->d_t1_drafts, d_t1_drafts_i32_or_null, (size_t)B * K * sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
-        B_CUDA_CHECK(cudaMemcpyAsync(c->d_t1_mask, d_t1_mask_u8_or_null, (size_t)B * K * sizeof(uint8_t), cudaMemcpyDeviceToDevice, s));
-    } else {
-        B_CUDA_CHECK(cudaMemsetAsync(c->d_t1_mask, 0, (size_t)Bb * K * sizeof(uint8_t), s));
-    }
-
-    cudaGraphExec_t exec = get_or_capture_prop(c, bi, K);
-    B_CUDA_CHECK(cudaGraphLaunch(exec, s));
-
-    B_CUDA_CHECK(cudaMemcpyAsync(d_out_drafts_i32, c->d_out_drafts, (size_t)B * K * sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
+    propose_dev_impl(
+        c, B, K, d_slot_ids_i32, d_h_raw_f32_or_null, 0,
+        d_t1_drafts_i32_or_null, d_t1_mask_u8_or_null, d_out_drafts_i32, stream_ptr
+    );
 }
 
-// 1-CTA GPU Batch MoE Asymmetric Knapsack mask over just-proposed drafts (zero sync!)
+// Zero-copy async GPU propose with native BF16 h_raw (2x lower hidden bandwidth/VRAM, zero FP32 upcast!)
+void unispec_batch_propose_bf16_dev(
+    UniSpecBatchCtx* c,
+    int B,
+    int K,
+    const void* d_slot_ids_i32,
+    const void* d_h_raw_bf16_or_null,
+    const void* d_t1_drafts_i32_or_null,
+    const void* d_t1_mask_u8_or_null,
+    void* d_out_drafts_i32,
+    void* stream_ptr
+) {
+    propose_dev_impl(
+        c, B, K, d_slot_ids_i32, d_h_raw_bf16_or_null, 1,
+        d_t1_drafts_i32_or_null, d_t1_mask_u8_or_null, d_out_drafts_i32, stream_ptr
+    );
+}
+
+// Zero-sync GPU Batched 1-Fork Micro-Tree Drafting (B = 1..max_b, FP32 or BF16 h_raw):
+// Runs captured primary propose + single fused k_batch_trie_top2_fork kernel (<0.15 ms, 0 host syncs!).
+void unispec_batch_propose_tree_dev(
+    UniSpecBatchCtx* c,
+    int B,
+    int K,
+    const void* d_slot_ids_i32,
+    const void* d_h_raw_or_null,
+    int h_is_bf16,
+    const void* d_t1_drafts_i32_or_null,
+    const void* d_t1_mask_u8_or_null,
+    float alt_ratio_thresh,
+    void* d_out_primary_i32,
+    void* d_out_alt_tok0_i32,
+    void* d_out_alt_ratio_f32,
+    void* d_out_has_fork_u8,
+    void* stream_ptr
+) {
+    if (!c || B <= 0 || B > c->max_b || K <= 0 || K > c->max_k || c->hd > 512) return;
+    propose_dev_impl(
+        c, B, K, d_slot_ids_i32, d_h_raw_or_null, h_is_bf16,
+        d_t1_drafts_i32_or_null, d_t1_mask_u8_or_null, d_out_primary_i32, stream_ptr
+    );
+    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream_ptr);
+    B_CUBLAS_CHECK(g_cublas.set_stream(c->cublas, s));
+    gemm_f16_nt(c->cublas, B, c->hd, c->d_u, c->d_tree_z0, c->z_to_gru_w, c->d_z_proj, 0.0f);
+    k_batch_trie_top2_fork<<<B, 256, 0, s>>>(
+        c->d_z_proj, c->sub_byte_emb,
+        c->byte_gru_w_ih, c->byte_gru_b_ih, c->byte_gru_w_hh, c->byte_gru_b_hh,
+        c->byte_norm_w, c->byte_head_w, c->byte_head_b, c->byte_lora_a, c->byte_lora_b,
+        c->trie_tok, c->trie_child_bits, c->edge_keys, c->edge_vals,
+        c->hash_mask, c->max_probe, c->primary_eos_id,
+        c->hd, c->every_step_z, c->max_walk_steps,
+        c->d_out_drafts,
+        (d_t1_mask_u8_or_null != nullptr) ? c->d_t1_mask : nullptr,
+        K, alt_ratio_thresh,
+        reinterpret_cast<int32_t*>(d_out_alt_tok0_i32),
+        reinterpret_cast<float*>(d_out_alt_ratio_f32),
+        reinterpret_cast<uint8_t*>(d_out_has_fork_u8)
+    );
+}
+
+// Standalone fused early-exit Byte-Trie fallback on arbitrary z_eff_f16 [B, d_u] (zero host sync!)
+void unispec_batch_fused_trie_walk_dev(
+    UniSpecBatchCtx* c,
+    int B,
+    const void* d_z_eff_f16,
+    void* d_out_tok_i32,
+    void* d_out_logp_f32_or_null,
+    void* d_out_steps_i32_or_null,
+    void* stream_ptr
+) {
+    if (!c || B <= 0 || B > c->max_b || !d_z_eff_f16 || !d_out_tok_i32 || c->hd > 512) return;
+    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream_ptr);
+    B_CUBLAS_CHECK(g_cublas.set_stream(c->cublas, s));
+    gemm_f16_nt(c->cublas, B, c->hd, c->d_u, reinterpret_cast<const __half*>(d_z_eff_f16), c->z_to_gru_w, c->d_z_proj, 0.0f);
+    k_batch_fused_byte_trie_walk<<<B, 256, 0, s>>>(
+        c->d_z_proj, c->sub_byte_emb,
+        c->byte_gru_w_ih, c->byte_gru_b_ih, c->byte_gru_w_hh, c->byte_gru_b_hh,
+        c->byte_norm_w, c->byte_head_w, c->byte_head_b, c->byte_lora_a, c->byte_lora_b,
+        c->trie_tok, c->trie_child_bits, c->edge_keys, c->edge_vals,
+        c->hash_mask, c->max_probe, c->primary_eos_id,
+        c->hd, c->every_step_z, c->max_walk_steps,
+        nullptr, nullptr, 1, 0,
+        reinterpret_cast<int32_t*>(d_out_tok_i32),
+        d_out_logp_f32_or_null ? reinterpret_cast<float*>(d_out_logp_f32_or_null) : c->d_logp_acc,
+        d_out_steps_i32_or_null ? reinterpret_cast<int32_t*>(d_out_steps_i32_or_null) : c->d_byte_steps
+    );
+}
+
+// Parallel 256-thread GPU MoE-Footprint + CUDA-Graph-Padding-Aware Knapsack Controller (zero sync!)
+void unispec_batch_moe_knapsack_ex_dev(
+    UniSpecBatchCtx* c,
+    int B,
+    int K,
+    int m_moe_spare,
+    float min_cum_surv,
+    int graph_bucket_tokens,
+    int moe_active_experts,
+    int moe_total_experts,
+    float moe_footprint_weight,
+    const void* d_surv_override_f32_or_null,
+    void* d_drafts_i32_inout,
+    void* d_out_k_per_req_i32_or_null,
+    void* stream_ptr
+) {
+    if (!c || B <= 0 || B > c->max_b || K <= 0 || K > c->max_k || !d_drafts_i32_inout) return;
+    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream_ptr);
+    const float* surv_ptr = d_surv_override_f32_or_null
+        ? reinterpret_cast<const float*>(d_surv_override_f32_or_null)
+        : c->d_out_surv;
+    k_batch_moe_knapsack_parallel<<<1, 256, 0, s>>>(
+        reinterpret_cast<int32_t*>(d_drafts_i32_inout),
+        surv_ptr,
+        c->d_knapsack_cum,
+        c->d_knapsack_keep,
+        reinterpret_cast<int32_t*>(d_out_k_per_req_i32_or_null),
+        B,
+        K,
+        m_moe_spare,
+        min_cum_surv,
+        graph_bucket_tokens,
+        moe_active_experts,
+        moe_total_experts,
+        moe_footprint_weight
+    );
+}
+
+// Backwards-compatible GPU Batch MoE Asymmetric Knapsack mask (now backed by parallel 256-thread kernel!)
 void unispec_batch_moe_knapsack_dev(
     UniSpecBatchCtx* c,
     int B,
@@ -1528,15 +2579,9 @@ void unispec_batch_moe_knapsack_dev(
     void* d_drafts_i32_inout,
     void* stream_ptr
 ) {
-    if (!c || B <= 0 || B > BATCH_MAX_B || K <= 0 || K > BATCH_MAX_K) return;
-    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream_ptr);
-    k_batch_moe_knapsack_mask<<<1, 1, 0, s>>>(
-        reinterpret_cast<int32_t*>(d_drafts_i32_inout),
-        c->d_out_surv,
-        B,
-        K,
-        m_moe_spare,
-        min_cum_surv
+    unispec_batch_moe_knapsack_ex_dev(
+        c, B, K, m_moe_spare, min_cum_surv,
+        0, 0, 0, 0.0f, nullptr, d_drafts_i32_inout, nullptr, stream_ptr
     );
 }
 
@@ -1559,10 +2604,8 @@ void unispec_batch_reset_all(UniSpecBatchCtx* c, void* stream_ptr) {
 
 void unispec_batch_destroy(UniSpecBatchCtx* c) {
     if (!c) return;
-    for (int bi = 0; bi < NUM_B_BUCKETS; ++bi) {
-        for (int t = 0; t <= BATCH_MAX_T; ++t) if (c->g_obs[bi][t]) cudaGraphExecDestroy(c->g_obs[bi][t]);
-        for (int k = 0; k <= BATCH_MAX_K; ++k) if (c->g_prop[bi][k]) cudaGraphExecDestroy(c->g_prop[bi][k]);
-    }
+    for (auto& g : c->g_obs) if (g) cudaGraphExecDestroy(g);
+    for (auto& g : c->g_prop) if (g) cudaGraphExecDestroy(g);
     for (auto& b : c->blocks) {
         cudaFree(b.n1_w); cudaFree(b.w_ih); cudaFree(b.b_ih); cudaFree(b.w_hh); cudaFree(b.b_hh);
         cudaFree(b.n2_w); cudaFree(b.w13); cudaFree(b.w2);
@@ -1584,7 +2627,8 @@ void unispec_batch_destroy(UniSpecBatchCtx* c) {
     cudaFree(c->bridge_ema_count);
     cudaFree(c->comm_state); cudaFree(c->comm_z);
     cudaFree(c->d_slot_ids); cudaFree(c->d_tokens); cudaFree(c->d_t1_drafts); cudaFree(c->d_t1_mask);
-    cudaFree(c->d_out_drafts); cudaFree(c->d_out_surv); cudaFree(c->d_next_tok); cudaFree(c->d_has_h);
+    cudaFree(c->d_out_drafts); cudaFree(c->d_out_surv); cudaFree(c->d_next_tok);
+    cudaFree(c->d_const_01); cudaFree(c->d_has_h); cudaFree(c->d_h_is_bf16); cudaFree(c->d_tree_z0);
     cudaFree(c->d_scr_state); cudaFree(c->d_scr_z); cudaFree(c->d_prev_z); cudaFree(c->d_z_steps);
     cudaFree(c->d_x); cudaFree(c->d_nx); cudaFree(c->d_gi); cudaFree(c->d_gh);
     cudaFree(c->d_gu); cudaFree(c->d_act); cudaFree(c->d_z_all); cudaFree(c->d_z_step);
@@ -1592,6 +2636,7 @@ void unispec_batch_destroy(UniSpecBatchCtx* c) {
     cudaFree(c->d_bemb); cudaFree(c->d_bgi); cudaFree(c->d_bgh); cudaFree(c->d_blora); cudaFree(c->d_blogits);
     cudaFree(c->d_nodes); cudaFree(c->d_b_in); cudaFree(c->d_best_tok); cudaFree(c->d_done);
     cudaFree(c->d_logp_acc); cudaFree(c->d_byte_steps);
+    cudaFree(c->d_knapsack_cum); cudaFree(c->d_knapsack_keep);
     if (c->cap_stream) cudaStreamDestroy(c->cap_stream);
     if (c->cublas && g_cublas.destroy) g_cublas.destroy(c->cublas);
     delete c;

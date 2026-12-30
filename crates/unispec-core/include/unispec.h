@@ -54,6 +54,17 @@ void unispec_warmup_prompt(
     size_t num_tokens
 );
 
+/* Prefill-tail hidden warmup: ingests up to 32 trailing prompt hidden rows (`[num_rows * hidden_dim]`)
+ * directly into EMA normalization, GPU/CPU `ctx_ring`, and `last_h` for immediate Request #1 context.
+ * Call right after `unispec_warmup_prompt()` when prefill finishes.
+ */
+void unispec_warmup_prompt_hidden(
+    UniSpecHandle* h,
+    int32_t slot_id,
+    const float* hidden_rows,
+    size_t num_rows
+);
+
 /* Idle-time workspace/repo pre-ingestion: warms Tier-1 suffix history + JSON schema keys
  * without mutating recurrent committed_state or bridge EMA stats.
  */
@@ -93,6 +104,33 @@ typedef struct UniSpecTreeDraft {
     int32_t has_fork;
 } UniSpecTreeDraft;
 
+/* Multi-branch best-first draft tree (`budget` <= 15 draft nodes, total `n_nodes` <= 16 including root 0).
+ * Rows `1..=k_primary` are the contiguous primary chain (zero KV compaction when taken!).
+ */
+typedef struct UniSpecBestFirstTree {
+    int32_t  tokens[16];
+    int32_t  parents[16];
+    int32_t  depths[16];
+    uint32_t masks[16];
+    size_t   n_nodes;
+    size_t   k_primary;
+    int32_t  is_chain;
+} UniSpecBestFirstTree;
+
+size_t unispec_expand_best_first_tree(
+    UniSpecHandle* h,
+    int32_t slot_id,
+    size_t budget,
+    UniSpecBestFirstTree* out_tree
+);
+
+size_t unispec_propose_best_first_tree(
+    UniSpecHandle* h,
+    int32_t slot_id,
+    size_t budget,
+    UniSpecBestFirstTree* out_tree
+);
+
 size_t unispec_propose_tree(
     UniSpecHandle* h,
     int32_t slot_id,
@@ -111,6 +149,24 @@ void unispec_observe(
     int32_t num_accepted,
     int32_t num_proposed,
     const float* frontier_hidden_or_null,
+    const int32_t* top16_ids_or_null,
+    const float* top16_logprobs_or_null
+);
+
+/* Rich stream observation: accepts `num_hidden_rows` verified target hidden rows (flat `[num_hidden_rows * hidden_dim]`,
+ * e.g. all accepted rows from a speculative verify pass, where each row can itself be multi-layer concatenated
+ * `[h_{L/4}, h_{L/2}, h_{3L/4}, h_final]` = `hidden_dim` floats). The last row becomes the frontier for `propose()`,
+ * while earlier accepted rows immediately update EMA normalization and multiply online bridge supervision.
+ */
+void unispec_observe_stream(
+    UniSpecHandle* h,
+    int32_t slot_id,
+    const int32_t* token_ids,
+    size_t num_tokens,
+    int32_t num_accepted,
+    int32_t num_proposed,
+    const float* hidden_rows_or_null,
+    size_t num_hidden_rows,
     const int32_t* top16_ids_or_null,
     const float* top16_logprobs_or_null
 );
@@ -151,6 +207,21 @@ void unispec_observe_batch(
     const float* const* top16_logprobs_ptrs
 );
 
+/* Batched rich stream observation accepting per-slot `[hidden_row_counts[b] * hidden_dim]` verified target rows. */
+void unispec_observe_stream_batch(
+    UniSpecHandle* h,
+    size_t batch_size,
+    const int32_t* slot_ids,
+    const int32_t* const* token_ids_ptrs,
+    const size_t* token_lens,
+    const int32_t* num_accepted,
+    const int32_t* num_proposed,
+    const float* const* hidden_rows_ptrs,
+    const size_t* hidden_row_counts,
+    const int32_t* const* top16_ids_ptrs,
+    const float* const* top16_logprobs_ptrs
+);
+
 /* Batched propose across `batch_size` concurrent slots on one shared `UniSpecHandle*`.
  * Writes up to `k_max` draft token IDs into `out_drafts[b * k_max ..]` and actual count into `out_k_eff[b]`.
  */
@@ -163,7 +234,76 @@ void unispec_propose_batch(
     size_t* out_k_eff
 );
 
+/* Loopy-style dynamic copy-lookup burst: `[neural_block (k_neural)] + [0..112 copy continuation]`.
+ * Ramps up through `LOOKUP_STEPS = {0, 16, 48, 112}` on full-block acceptance or strong suffix match.
+ * Returns total draft tokens written into `out_draft_ids[0..max_burst)` and optional `*out_n_lookup`.
+ */
+size_t unispec_propose_dynamic_burst(
+    UniSpecHandle* h,
+    int32_t slot_id,
+    size_t k_neural,
+    size_t max_burst,
+    int32_t* out_draft_ids,
+    size_t* out_n_lookup
+);
+
+/* Batched loopy-style dynamic copy-lookup burst across `batch_size` concurrent slots.
+ * `out_drafts` has stride `max_burst` (`batch_size * max_burst` int32s); `out_n_lookup` may be NULL.
+ */
+void unispec_propose_dynamic_burst_batch(
+    UniSpecHandle* h,
+    size_t batch_size,
+    const int32_t* slot_ids,
+    size_t k_neural,
+    size_t max_burst,
+    int32_t* out_drafts,
+    size_t* out_k_eff,
+    size_t* out_n_lookup
+);
+
 void unispec_on_finish(UniSpecHandle* h, int32_t slot_id);
+
+/* P0 Multi-tenant isolation (`arXiv:2612.26615`): bind a slot to a tenant_id (or NULL to clear).
+ * When >1 distinct tenants share a handle, shared online gradient ingestion automatically pauses
+ * to prevent cross-tenant memorization, while per-slot Tier-1 & episodic cache stay isolated.
+ */
+void unispec_set_slot_tenant(
+    UniSpecHandle* h,
+    int32_t slot_id,
+    const char* tenant_id_or_null
+);
+
+/* Purge all slot states, episodic cache entries, workspace tokens, and replay entries belonging
+ * to `tenant_id`. Returns the number of slots reset.
+ */
+size_t unispec_reset_tenant(
+    UniSpecHandle* h,
+    const char* tenant_id
+);
+
+/* Number of live poisoning-watchdog LKG rollbacks triggered on this handle. */
+size_t unispec_get_watchdog_rollbacks(UniSpecHandle* h);
+
+/* Compact BF16 prefill-tail hidden warmup (`num_rows * hidden_dim` raw IEEE/bf16 uint16_t bits). */
+void unispec_warmup_prompt_hidden_bf16(
+    UniSpecHandle* h,
+    int32_t slot_id,
+    const uint16_t* hidden_rows_bf16,
+    size_t num_rows
+);
+
+/* Compact BF16 observe (avoids FP32 upcast of frontier hidden state across FFI). */
+void unispec_observe_bf16(
+    UniSpecHandle* h,
+    int32_t slot_id,
+    const int32_t* token_ids,
+    size_t num_tokens,
+    int32_t num_accepted,
+    int32_t num_proposed,
+    const uint16_t* frontier_hidden_bf16_or_null,
+    const int32_t* top16_ids_or_null,
+    const float* top16_logprobs_or_null
+);
 
 void unispec_get_stats(UniSpecHandle* h, UniSpecStats* out);
 

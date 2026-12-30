@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import gc
 import math
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,11 +35,25 @@ from unispec.hooks.vllm_bridge import (
 MODEL_PATHS: dict[str, str] = {
     "qwen3-4b": "Qwen/Qwen3-4B-Instruct-2507",
     "qwen3.5-4b": "Qwen/Qwen3.5-4B",
-    "qwen2.5-1.5b": "/mnt/ssd/models/Qwen2.5-1.5B-Instruct",
-    "llama3.2-3b": "/mnt/ssd/unispec_models/Llama-3.2-3B-Instruct",
-    "gemma3-4b": "/mnt/ssd/unispec_models/gemma-3-4b-it",
-    "phi4-mini": "/mnt/ssd/unispec_models/Phi-4-mini-instruct",
+    "qwen2.5-1.5b": "Qwen/Qwen2.5-1.5B-Instruct",
+    "llama3.2-3b": "meta-llama/Llama-3.2-3B-Instruct",
+    "gemma3-4b": "google/gemma-3-4b-it",
+    "phi4-mini": "microsoft/Phi-4-mini-instruct",
 }
+
+
+def _resolve_model_path(model_key_or_path: str) -> str:
+    """Resolve model alias to a local `UNISPEC_MODEL_ROOT` snapshot if present, else canonical HF repo ID."""
+    target = MODEL_PATHS.get(model_key_or_path, model_key_or_path)
+    p = Path(target)
+    if p.exists():
+        return str(p)
+    root = os.environ.get("UNISPEC_MODEL_ROOT", "").strip()
+    if root:
+        cand = Path(root) / Path(target).name
+        if cand.exists():
+            return str(cand)
+    return target
 
 
 @dataclass
@@ -64,16 +79,17 @@ def load_real_target(
     device: str = "cuda",
 ) -> LoadedRealTarget:
     """Load a real BF16 or W4A16 (4-bit NF4/FP4) checkpoint onto the GPU and mount TargetContract."""
-    path = MODEL_PATHS.get(model_key_or_path, model_key_or_path)
+    path = _resolve_model_path(model_key_or_path)
     p = Path(path)
-    if not p.exists():
+    is_local = p.exists()
+    if not is_local and ("/" not in path or path.startswith("/")):
         raise FileNotFoundError(f"Model snapshot not found: {path}")
 
-    cfg = AutoConfig.from_pretrained(path, local_files_only=True)
+    cfg = AutoConfig.from_pretrained(path, local_files_only=is_local)
     text_cfg = _extract_text_config(cfg)
-    tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
-    tok_json_path = p / "tokenizer.json"
-    tokenizer_json = tok_json_path.read_text(encoding="utf-8") if tok_json_path.exists() else str(tokenizer.vocab_size)
+    tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=is_local)
+    tok_json_path = p / "tokenizer.json" if is_local else None
+    tokenizer_json = tok_json_path.read_text(encoding="utf-8") if (tok_json_path is not None and tok_json_path.exists()) else str(tokenizer.vocab_size)
 
     model_type = getattr(cfg, "model_type", "")
     layer_types = getattr(text_cfg, "layer_types", None)

@@ -28,10 +28,12 @@ pub const MAX_MLP_INTER: usize = 3072;
 pub const MAX_BYTE_HEAD_DIM: usize = 512;
 
 pub const BYTE_LORA_RANK: usize = 32;
+pub const GEAR2_W2_RANK: usize = 8;
+pub const GEAR2_W2_SCALE: f32 = 0.5;
 pub const K_HORIZONS: usize = 5;
 pub const BRIDGE_BOTTLENECK: usize = 256;
 pub const BRIDGE_LORA_ALPHA: f32 = 16.0;
-pub const BRIDGE_EMA_WARMUP: i64 = 256;
+pub const BRIDGE_EMA_WARMUP: i64 = 64;
 pub const BRIDGE_EMA_MOMENTUM: f32 = 0.02;
 pub const MAX_TOKEN_BYTES: usize = 16;
 
@@ -96,7 +98,7 @@ pub fn matvec(
     in_dim: usize,
     out: &mut [f32],
 ) {
-    if out_dim >= 512 && in_dim >= 512 {
+    if out_dim >= 64 && out_dim.saturating_mul(in_dim) >= 1_048_576 {
         out[..out_dim].par_iter_mut().enumerate().for_each(|(o, dst)| {
             let row = &w[o * in_dim..(o + 1) * in_dim];
             let mut acc0 = 0.0f32;
@@ -341,6 +343,10 @@ pub struct GruBlockWeights {
 
 impl GruBlockWeights {
     pub fn step(&self, x: &mut [f32], h: &mut [f32]) {
+        self.step_with_mlp(x, h, None);
+    }
+
+    pub fn step_with_mlp(&self, x: &mut [f32], h: &mut [f32], mut out_mlp_act: Option<&mut [f32]>) {
         let d_u = self.d_u;
         let mlp_inter = self.mlp_inter;
         let mut nx = [0.0f32; MAX_D_U];
@@ -367,6 +373,11 @@ impl GruBlockWeights {
         let mut act = [0.0f32; MAX_MLP_INTER];
         for i in 0..mlp_inter {
             act[i] = silu(gu[i]) * gu[mlp_inter + i];
+        }
+        if let Some(ref mut dst) = out_mlp_act {
+            if dst.len() >= mlp_inter {
+                dst[..mlp_inter].copy_from_slice(&act[..mlp_inter]);
+            }
         }
         let mut mlp_out = [0.0f32; MAX_D_U];
         matvec(&self.w2, &act[..mlp_inter], None, d_u, mlp_inter, &mut mlp_out[..d_u]);
@@ -479,6 +490,44 @@ impl Core1DS2Weights {
         x[..d_u].copy_from_slice(&x_in[..d_u]);
         for l in 0..self.dims.n_layers {
             self.blocks[l].step(&mut x[..d_u], &mut state[l * d_u..(l + 1) * d_u]);
+        }
+        rms_norm(&x[..d_u], Some(&self.out_norm_w), &mut z_out[..d_u]);
+    }
+
+    /// `backbone_step` variant that also applies `adapter`'s top-layer Gear-2 `w2` LoRA (if any) and returns
+    /// `(out_x_base, out_mlp_act)` for exact Gear-2 online training.
+    pub fn backbone_step_with_gear2(
+        &self,
+        x_in: &[f32],
+        state: &mut [f32],
+        adapter: &OnlineAdapter,
+        z_out: &mut [f32],
+        out_x_base: &mut [f32],
+        out_mlp_act: &mut [f32],
+    ) {
+        let d_u = self.dims.d_u;
+        let mlp_inter = self.dims.mlp_inter;
+        let last_l = self.dims.n_layers - 1;
+        let mut x = [0.0f32; MAX_D_U];
+        x[..d_u].copy_from_slice(&x_in[..d_u]);
+        for l in 0..self.dims.n_layers {
+            if l == last_l {
+                self.blocks[l].step_with_mlp(
+                    &mut x[..d_u],
+                    &mut state[l * d_u..(l + 1) * d_u],
+                    Some(&mut out_mlp_act[..mlp_inter]),
+                );
+            } else {
+                self.blocks[l].step(&mut x[..d_u], &mut state[l * d_u..(l + 1) * d_u]);
+            }
+        }
+        out_x_base[..d_u].copy_from_slice(&x[..d_u]);
+        if adapter.has_gear2_w2_lora() {
+            let mut dx = [0.0f32; MAX_D_U];
+            adapter.last_layer_w2_delta(&out_mlp_act[..mlp_inter], &mut dx[..d_u]);
+            for i in 0..d_u {
+                x[i] += dx[i];
+            }
         }
         rms_norm(&x[..d_u], Some(&self.out_norm_w), &mut z_out[..d_u]);
     }
@@ -697,6 +746,177 @@ impl Core1DS2Weights {
         let tok2 = if ratio > 0.25 && b2 < 256 { finish_from(b2) } else { -1 };
         (tok1, if tok2 != tok1 { tok2 } else { -1 }, ratio)
     }
+
+    /// Top-K (up to 4) byte-trie candidates from `z_eff` with approximate token log-probabilities,
+    /// used by `propose_best_first_tree` to expand multi-branch draft trees up to budget 15.
+    pub fn decode_trie_topk_candidates(
+        &self,
+        z_eff: &[f32],
+        trie: &VocabByteTrie,
+        adapter: &OnlineAdapter,
+        max_cands: usize,
+    ) -> Vec<(i32, f32)> {
+        let cap = max_cands.clamp(1, 4);
+        let d_u = self.dims.d_u;
+        let hd = self.dims.byte_head_dim;
+        let mut z_proj = [0.0f32; MAX_BYTE_HEAD_DIM];
+        let mut h = [0.0f32; MAX_BYTE_HEAD_DIM];
+        matvec(&self.z_to_gru_w, &z_eff[..d_u], None, hd, d_u, &mut z_proj[..hd]);
+        for j in 0..hd {
+            h[j] = z_proj[j].tanh();
+        }
+        let mut inp = [0.0f32; MAX_BYTE_HEAD_DIM];
+        let mut gi = [0.0f32; 3 * MAX_BYTE_HEAD_DIM];
+        let mut gh = [0.0f32; 3 * MAX_BYTE_HEAD_DIM];
+        let mut hn = [0.0f32; MAX_BYTE_HEAD_DIM];
+        let mut logits = [0.0f32; BYTE_VOCAB];
+        let mut lora_mid = [0.0f32; BYTE_LORA_RANK];
+
+        let b_off = BYTE_VOCAB * hd;
+        if self.dims.every_step_z {
+            for j in 0..hd { inp[j] = self.sub_byte_emb[b_off + j] + z_proj[j]; }
+        } else {
+            inp[..hd].copy_from_slice(&self.sub_byte_emb[b_off..b_off + hd]);
+        }
+        matvec(&self.byte_gru_w_ih, &inp[..hd], Some(&self.byte_gru_b_ih), 3 * hd, hd, &mut gi[..3 * hd]);
+        matvec(&self.byte_gru_w_hh, &h[..hd], Some(&self.byte_gru_b_hh), 3 * hd, hd, &mut gh[..3 * hd]);
+        let mut h1 = [0.0f32; MAX_BYTE_HEAD_DIM];
+        for j in 0..hd {
+            let r = sigmoid(gi[j] + gh[j]);
+            let z = sigmoid(gi[hd + j] + gh[hd + j]);
+            let n = (gi[2 * hd + j] + r * gh[2 * hd + j]).tanh();
+            h1[j] = n + z * (h[j] - n);
+        }
+        rms_norm(&h1[..hd], Some(&self.byte_norm_w), &mut hn[..hd]);
+        matvec(&self.byte_head_w, &hn[..hd], Some(&self.byte_head_b), BYTE_VOCAB, hd, &mut logits);
+        matvec(&adapter.byte_lora_a, &hn[..hd], None, BYTE_LORA_RANK, hd, &mut lora_mid);
+        for o in 0..BYTE_VOCAB {
+            let mut acc = 0.0f32;
+            let row = &adapter.byte_lora_b[o * BYTE_LORA_RANK..(o + 1) * BYTE_LORA_RANK];
+            for r in 0..BYTE_LORA_RANK { acc += row[r] * lora_mid[r]; }
+            logits[o] += acc;
+        }
+
+        // Collect all valid root transitions and compute root log-softmax
+        let mut root_mx = f32::NEG_INFINITY;
+        let mut root_valid: Vec<(usize, f32)> = Vec::with_capacity(64);
+        for w in 0..4 {
+            let mut bits = trie.trie_child_bits[w];
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                let b = (w << 6) + tz;
+                let v = logits[b];
+                if v > root_mx { root_mx = v; }
+                root_valid.push((b, v));
+                bits &= bits - 1;
+            }
+        }
+        if trie.primary_eos_id >= 0 {
+            let v = logits[EOS_BYTE];
+            if v > root_mx { root_mx = v; }
+            root_valid.push((EOS_BYTE, v));
+        }
+        if root_valid.is_empty() || !root_mx.is_finite() {
+            return Vec::new();
+        }
+        let mut sum_e = 0.0f32;
+        for &(_, v) in &root_valid {
+            sum_e += (v - root_mx).clamp(-80.0, 0.0).exp();
+        }
+        let log_z0 = root_mx + sum_e.max(1e-12).ln();
+        root_valid.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        root_valid.truncate(cap);
+
+        let finish_from = |first_b: usize, first_lp: f32| -> (i32, f32) {
+            if first_b == EOS_BYTE && trie.primary_eos_id >= 0 {
+                return (trie.primary_eos_id, first_lp);
+            }
+            if first_b >= 256 {
+                return (trie.primary_eos_id.max(0), first_lp);
+            }
+            let Some(mut node) = trie.lookup_edge(0, first_b as u8) else { return (0, first_lp); };
+            let mut deepest = trie.trie_tok[node];
+            let mut hh = h1;
+            let mut b_in = first_b;
+            let mut total_lp = first_lp;
+            let mut n_steps = 1usize;
+            let mut inp2 = [0.0f32; MAX_BYTE_HEAD_DIM];
+            let mut gi2 = [0.0f32; 3 * MAX_BYTE_HEAD_DIM];
+            let mut gh2 = [0.0f32; 3 * MAX_BYTE_HEAD_DIM];
+            let mut hn2 = [0.0f32; MAX_BYTE_HEAD_DIM];
+            let mut lg2 = [0.0f32; BYTE_VOCAB];
+            let mut lm2 = [0.0f32; BYTE_LORA_RANK];
+            for _ in 1..trie.max_walk_steps.min(12) {
+                let bo = b_in * hd;
+                if self.dims.every_step_z {
+                    for j in 0..hd { inp2[j] = self.sub_byte_emb[bo + j] + z_proj[j]; }
+                } else {
+                    inp2[..hd].copy_from_slice(&self.sub_byte_emb[bo..bo + hd]);
+                }
+                matvec(&self.byte_gru_w_ih, &inp2[..hd], Some(&self.byte_gru_b_ih), 3 * hd, hd, &mut gi2[..3 * hd]);
+                matvec(&self.byte_gru_w_hh, &hh[..hd], Some(&self.byte_gru_b_hh), 3 * hd, hd, &mut gh2[..3 * hd]);
+                for j in 0..hd {
+                    let r = sigmoid(gi2[j] + gh2[j]);
+                    let z = sigmoid(gi2[hd + j] + gh2[hd + j]);
+                    let n = (gi2[2 * hd + j] + r * gh2[2 * hd + j]).tanh();
+                    hh[j] = n + z * (hh[j] - n);
+                }
+                rms_norm(&hh[..hd], Some(&self.byte_norm_w), &mut hn2[..hd]);
+                matvec(&self.byte_head_w, &hn2[..hd], Some(&self.byte_head_b), BYTE_VOCAB, hd, &mut lg2);
+                matvec(&adapter.byte_lora_a, &hn2[..hd], None, BYTE_LORA_RANK, hd, &mut lm2);
+                for o in 0..BYTE_VOCAB {
+                    let mut acc = 0.0f32;
+                    let row = &adapter.byte_lora_b[o * BYTE_LORA_RANK..(o + 1) * BYTE_LORA_RANK];
+                    for r in 0..BYTE_LORA_RANK { acc += row[r] * lm2[r]; }
+                    lg2[o] += acc;
+                }
+                let pick = trie.mask_and_argmax(node, &lg2);
+                // Compute step logp over valid children + EOT
+                let base_w = node * 4;
+                let best_v = lg2[pick];
+                let mut se = 0.0f32;
+                for w in 0..4 {
+                    let mut bits = trie.trie_child_bits[base_w + w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        let ch = (w << 6) + tz;
+                        se += (lg2[ch] - best_v).clamp(-80.0, 0.0).exp();
+                        bits &= bits - 1;
+                    }
+                }
+                if trie.trie_tok[node] >= 0 {
+                    se += (lg2[EOT_BYTE] - best_v).clamp(-80.0, 0.0).exp();
+                }
+                total_lp -= se.max(1.0).ln();
+                n_steps += 1;
+                if pick < 256 {
+                    if let Some(nxt) = trie.lookup_edge(node, pick as u8) {
+                        node = nxt;
+                        let t = trie.trie_tok[node];
+                        if t >= 0 { deepest = t; }
+                        b_in = pick;
+                    } else {
+                        return (deepest.max(0), total_lp / (n_steps as f32).powf(0.7));
+                    }
+                } else {
+                    let t = trie.trie_tok[node];
+                    return (if t >= 0 { t } else { deepest.max(0) }, total_lp / (n_steps as f32).powf(0.7));
+                }
+            }
+            let t = trie.trie_tok[node];
+            (if t >= 0 { t } else { deepest.max(0) }, total_lp / (n_steps as f32).powf(0.7))
+        };
+
+        let mut out: Vec<(i32, f32)> = Vec::with_capacity(cap);
+        for (fb, fv) in root_valid {
+            let (tok, lp) = finish_from(fb, fv - log_z0);
+            if tok >= 0 && !out.iter().any(|&(t, _)| t == tok) {
+                out.push((tok, lp));
+            }
+        }
+        out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        out
+    }
 }
 
 /// Cross-engine compatible online adapter (`w_res`, `byte_lora_a/b`, optional `OpaqueFeatureBridge`).
@@ -715,6 +935,9 @@ pub struct OnlineAdapter {
     pub bridge_ema_count: i64,
     pub conf_w: Vec<f32>,          // [K_HORIZONS * d_u]
     pub conf_b: Vec<f32>,          // [K_HORIZONS]
+    pub conf_w_ent: Vec<f32>,      // [K_HORIZONS] live target top-k entropy weight
+    pub conf_w_mgn: Vec<f32>,      // [K_HORIZONS] live target top-2 margin weight
+    pub conf_w_vel: Vec<f32>,      // [K_HORIZONS] live target hidden velocity weight
     // Gear-2: 8-layer SwiGLU w2-LoRA (cross-compatible with Python AsyncAdapterTrainer!)
     pub lora_w2_scale: f32,
     pub lora_w2_rank: usize,
@@ -724,6 +947,11 @@ pub struct OnlineAdapter {
     pub ctx_bridge_q: Vec<f32>,    // [BRIDGE_BOTTLENECK * d_u]
     pub ctx_bridge_v: Vec<f32>,    // [BRIDGE_BOTTLENECK * BRIDGE_BOTTLENECK]
     pub ctx_bridge_o: Vec<f32>,    // [d_u * BRIDGE_BOTTLENECK] (zero-init for Day-0 parity)
+    // Optional strictly-convex GPU HotVocabHead ([z_eff (d_u) || b_hid (256)] -> 4096, FP16 persisted)
+    pub hv_slot_to_tok: Vec<i32>,  // [active_n <= 4096]
+    pub hv_steps: u64,
+    pub hv_w_f16: Vec<u16>,        // [4096 * hv_feat_dim]
+    pub hv_b_f32: Vec<f32>,        // [4096]
 }
 
 pub const CTX_BRIDGE_WINDOW: usize = 32;
@@ -762,6 +990,38 @@ impl OnlineAdapter {
                 *v = u * scale;
             }
         }
+        let mut ctx_q = if hidden_dim > 0 { vec![0.0f32; BRIDGE_BOTTLENECK * d_u] } else { Vec::new() };
+        let mut ctx_v = if hidden_dim > 0 { vec![0.0f32; BRIDGE_BOTTLENECK * BRIDGE_BOTTLENECK] } else { Vec::new() };
+        if hidden_dim > 0 {
+            let sq = 0.5 / (d_u as f32).sqrt();
+            let mut st_q: u64 = 0xA24BAED4963EE407;
+            for v in &mut ctx_q {
+                st_q ^= st_q << 13; st_q ^= st_q >> 7; st_q ^= st_q << 17;
+                let u = ((st_q >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0;
+                *v = u * sq;
+            }
+            let sv = 0.5 / (BRIDGE_BOTTLENECK as f32).sqrt();
+            let mut st_v: u64 = 0x9FB21C651E98DF25;
+            for v in &mut ctx_v {
+                st_v ^= st_v << 13; st_v ^= st_v >> 7; st_v ^= st_v << 17;
+                let u = ((st_v >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0;
+                *v = u * sv;
+            }
+        }
+        // Gear-2 SwiGLU w2 LoRA (top block L-1 initialized for online training; B=0 preserves exact Day-0 parity)
+        let n_layers = dims.n_layers;
+        let inter = dims.mlp_inter;
+        let mut lora_w2_a: Vec<Vec<f32>> = (0..n_layers).map(|_| vec![0.0f32; GEAR2_W2_RANK * inter]).collect();
+        let lora_w2_b: Vec<Vec<f32>> = (0..n_layers).map(|_| vec![0.0f32; d_u * GEAR2_W2_RANK]).collect();
+        if let Some(last_a) = lora_w2_a.last_mut() {
+            let sa = 1.0 / (inter as f32).sqrt();
+            let mut st_a: u64 = 0xBF58476D1CE4E5B9;
+            for v in last_a.iter_mut() {
+                st_a ^= st_a << 13; st_a ^= st_a >> 7; st_a ^= st_a << 17;
+                let u = ((st_a >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0;
+                *v = u * sa;
+            }
+        }
         Self {
             d_u,
             byte_head_dim: hd,
@@ -776,13 +1036,20 @@ impl OnlineAdapter {
             bridge_ema_count: 0,
             conf_w: vec![0.0f32; K_HORIZONS * d_u],
             conf_b: vec![0.0f32; K_HORIZONS],
-            lora_w2_scale: 0.5,
-            lora_w2_rank: 0,
-            lora_w2_a: Vec::new(),
-            lora_w2_b: Vec::new(),
-            ctx_bridge_q: if hidden_dim > 0 { vec![0.0f32; BRIDGE_BOTTLENECK * d_u] } else { Vec::new() },
-            ctx_bridge_v: if hidden_dim > 0 { vec![0.0f32; BRIDGE_BOTTLENECK * BRIDGE_BOTTLENECK] } else { Vec::new() },
+            conf_w_ent: vec![0.0f32; K_HORIZONS],
+            conf_w_mgn: vec![0.0f32; K_HORIZONS],
+            conf_w_vel: vec![0.0f32; K_HORIZONS],
+            lora_w2_scale: GEAR2_W2_SCALE,
+            lora_w2_rank: GEAR2_W2_RANK,
+            lora_w2_a,
+            lora_w2_b,
+            ctx_bridge_q: ctx_q,
+            ctx_bridge_v: ctx_v,
             ctx_bridge_o: if hidden_dim > 0 { vec![0.0f32; d_u * BRIDGE_BOTTLENECK] } else { Vec::new() },
+            hv_slot_to_tok: Vec::new(),
+            hv_steps: 0,
+            hv_w_f16: Vec::new(),
+            hv_b_f32: Vec::new(),
         }
     }
 
@@ -795,6 +1062,41 @@ impl OnlineAdapter {
             && self.ctx_bridge_q.iter().all(|x| x.is_finite())
             && self.ctx_bridge_v.iter().all(|x| x.is_finite())
             && self.ctx_bridge_o.iter().all(|x| x.is_finite())
+            && self.lora_w2_a.iter().all(|v| v.iter().all(|x| x.is_finite()))
+            && self.lora_w2_b.iter().all(|v| v.iter().all(|x| x.is_finite()))
+    }
+
+    /// Compute top-layer Gear-2 `w2` LoRA residual `scale * B @ (A @ mlp_act)` into `out_dx[..d_u]`.
+    pub fn last_layer_w2_delta(&self, mlp_act: &[f32], out_dx: &mut [f32]) {
+        let d_u = self.d_u;
+        out_dx[..d_u].fill(0.0);
+        if !self.has_gear2_w2_lora() {
+            return;
+        }
+        let rank = self.lora_w2_rank;
+        let Some(a) = self.lora_w2_a.last() else { return; };
+        let Some(b) = self.lora_w2_b.last() else { return; };
+        let inter = mlp_act.len();
+        if a.len() != rank * inter || b.len() != d_u * rank {
+            return;
+        }
+        let mut mid = vec![0.0f32; rank];
+        for r in 0..rank {
+            let row = &a[r * inter..(r + 1) * inter];
+            let mut acc = 0.0f32;
+            for c in 0..inter {
+                acc += row[c] * mlp_act[c];
+            }
+            mid[r] = acc * self.lora_w2_scale;
+        }
+        for o in 0..d_u {
+            let row = &b[o * rank..(o + 1) * rank];
+            let mut acc = 0.0f32;
+            for r in 0..rank {
+                acc += row[r] * mid[r];
+            }
+            out_dx[o] = acc;
+        }
     }
 
     /// Project opaque target hidden state `h` -> `u_t` (`[BRIDGE_BOTTLENECK]`) for the `W_h=32` context ring.
@@ -804,6 +1106,20 @@ impl OnlineAdapter {
         }
         let mut hn = vec![0.0f32; self.hidden_dim];
         self.normalize_h(h_raw, &mut hn);
+        matvec(&self.bridge_fc1, &hn, None, BRIDGE_BOTTLENECK, self.hidden_dim, &mut out_u[..BRIDGE_BOTTLENECK]);
+        for v in out_u.iter_mut().take(BRIDGE_BOTTLENECK) {
+            *v = silu(*v);
+        }
+        true
+    }
+
+    /// Compact BF16 variant of `project_ctx` (takes raw IEEE/bf16 `u16` bits directly).
+    pub fn project_ctx_bf16(&self, h_raw_bf16: &[u16], out_u: &mut [f32]) -> bool {
+        if self.hidden_dim == 0 || h_raw_bf16.len() < self.hidden_dim || out_u.len() < BRIDGE_BOTTLENECK {
+            return false;
+        }
+        let mut hn = vec![0.0f32; self.hidden_dim];
+        self.normalize_h_bf16(h_raw_bf16, &mut hn);
         matvec(&self.bridge_fc1, &hn, None, BRIDGE_BOTTLENECK, self.hidden_dim, &mut out_u[..BRIDGE_BOTTLENECK]);
         for v in out_u.iter_mut().take(BRIDGE_BOTTLENECK) {
             *v = silu(*v);
@@ -902,6 +1218,28 @@ impl OnlineAdapter {
         self.bridge_ema_count += 1;
     }
 
+    /// Compact BF16 variant of `update_ema` (avoids intermediate FP32 allocation).
+    pub fn update_ema_bf16(&mut self, h_raw_bf16: &[u16]) {
+        if self.hidden_dim == 0 || h_raw_bf16.len() < self.hidden_dim {
+            return;
+        }
+        let d = self.hidden_dim;
+        let m = if self.bridge_ema_count >= 50 {
+            BRIDGE_EMA_MOMENTUM
+        } else {
+            (1.0 / ((self.bridge_ema_count + 1) as f32)).min(1.0)
+        };
+        for i in 0..d {
+            let raw = bf16::from_bits(h_raw_bf16[i]).to_f32();
+            let v = if raw.is_finite() { raw.clamp(-1e4, 1e4) } else { 0.0 };
+            let mu_new = self.bridge_ema_mu[i] * (1.0 - m) + v * m;
+            let diff = v - mu_new;
+            self.bridge_ema_mu[i] = mu_new;
+            self.bridge_ema_var[i] = self.bridge_ema_var[i] * (1.0 - m) + (diff * diff) * m;
+        }
+        self.bridge_ema_count += 1;
+    }
+
     pub fn normalize_h(&self, h_raw: &[f32], out: &mut [f32]) {
         let d = self.hidden_dim;
         let mut ss = 0.0f32;
@@ -920,6 +1258,63 @@ impl OnlineAdapter {
         for v in out.iter_mut().take(d) {
             *v *= inv;
         }
+    }
+
+    /// Compact BF16 variant of `normalize_h` (NaN/Inf/outlier safe).
+    pub fn normalize_h_bf16(&self, h_raw_bf16: &[u16], out: &mut [f32]) {
+        let d = self.hidden_dim;
+        let mut ss = 0.0f32;
+        for i in 0..d {
+            let raw = bf16::from_bits(h_raw_bf16[i]).to_f32();
+            let v = if raw.is_finite() { raw.clamp(-1e4, 1e4) } else { 0.0 };
+            let std = self.bridge_ema_var[i].max(1e-6).sqrt() + 1e-4;
+            let hs = (v - self.bridge_ema_mu[i]) / std;
+            out[i] = hs;
+            ss += hs * hs;
+        }
+        let inv = 1.0 / (ss / (d as f32) + 1e-6).sqrt();
+        for v in out.iter_mut().take(d) {
+            *v *= inv;
+        }
+    }
+
+    /// Compute flat `K_HORIZONS * d_u` bridge deltas from compact BF16 hidden bits.
+    pub fn bridge_forward_bf16(&self, h_raw_bf16: &[u16], out_deltas: &mut [f32]) -> bool {
+        if self.hidden_dim == 0
+            || h_raw_bf16.len() < self.hidden_dim
+            || self.bridge_ema_count < BRIDGE_EMA_WARMUP
+        {
+            return false;
+        }
+        let d = self.hidden_dim;
+        let d_u = self.d_u;
+        let mut hn = vec![0.0f32; d];
+        self.normalize_h_bf16(h_raw_bf16, &mut hn);
+        let mut mid = [0.0f32; BRIDGE_BOTTLENECK];
+        matvec(&self.bridge_fc1, &hn, None, BRIDGE_BOTTLENECK, d, &mut mid);
+        for v in &mut mid {
+            *v = silu(*v);
+        }
+        let scale = BRIDGE_LORA_ALPHA / (BRIDGE_BOTTLENECK as f32);
+        let total = K_HORIZONS * d_u;
+        matvec(&self.bridge_fc2, &mid, None, total, BRIDGE_BOTTLENECK, &mut out_deltas[..total]);
+        for v in &mut out_deltas[..total] {
+            *v *= scale;
+        }
+        true
+    }
+
+    /// Pack an FP32 hidden slice into compact BF16 `Arc<[u16]>` (2x RAM cut for replay buffers).
+    #[inline]
+    pub fn pack_f32_to_bf16_arc(h_raw: &[f32]) -> std::sync::Arc<[u16]> {
+        let v: Vec<u16> = h_raw
+            .iter()
+            .map(|&x| {
+                let c = if x.is_finite() { x.clamp(-1e4, 1e4) } else { 0.0 };
+                bf16::from_f32(c).to_bits()
+            })
+            .collect();
+        std::sync::Arc::from(v)
     }
 
     /// Compute flat `K_HORIZONS * d_u` bridge deltas (returns `false` if gated off / `ema_count < 256`).
@@ -972,6 +1367,9 @@ impl OnlineAdapter {
         let b_cnt = self.bridge_ema_count.to_le_bytes().to_vec();
         let b_cw = to_bytes_f32(&self.conf_w);
         let b_cb = to_bytes_f32(&self.conf_b);
+        let b_cwe = to_bytes_f32(&self.conf_w_ent);
+        let b_cwm = to_bytes_f32(&self.conf_w_mgn);
+        let b_cwv = to_bytes_f32(&self.conf_w_vel);
         let b_ctx_q = to_bytes_f32(&self.ctx_bridge_q);
         let b_ctx_v = to_bytes_f32(&self.ctx_bridge_v);
         let b_ctx_o = to_bytes_f32(&self.ctx_bridge_o);
@@ -1000,6 +1398,22 @@ impl OnlineAdapter {
                 "conf_b".into(),
                 TensorView::new(Dtype::F32, vec![K_HORIZONS], &b_cb).map_err(|e| e.to_string())?,
             );
+            if self.conf_w_ent.len() == K_HORIZONS && self.conf_w_mgn.len() == K_HORIZONS {
+                map.insert(
+                    "conf_w_ent".into(),
+                    TensorView::new(Dtype::F32, vec![K_HORIZONS], &b_cwe).map_err(|e| e.to_string())?,
+                );
+                map.insert(
+                    "conf_w_mgn".into(),
+                    TensorView::new(Dtype::F32, vec![K_HORIZONS], &b_cwm).map_err(|e| e.to_string())?,
+                );
+            }
+            if self.conf_w_vel.len() == K_HORIZONS {
+                map.insert(
+                    "conf_w_vel".into(),
+                    TensorView::new(Dtype::F32, vec![K_HORIZONS], &b_cwv).map_err(|e| e.to_string())?,
+                );
+            }
         }
         if self.hidden_dim > 0 {
             map.insert(
@@ -1074,6 +1488,40 @@ impl OnlineAdapter {
                 );
             }
         }
+        let hv_feat_dim = d_u + if self.hidden_dim > 0 { BRIDGE_BOTTLENECK } else { 0 };
+        let has_hv = !self.hv_slot_to_tok.is_empty()
+            && self.hv_w_f16.len() == 4096 * hv_feat_dim
+            && self.hv_b_f32.len() == 4096;
+        let b_hv_tok: Vec<u8> = if has_hv {
+            let mut b = Vec::with_capacity(self.hv_slot_to_tok.len() * 4);
+            for &x in &self.hv_slot_to_tok { b.extend_from_slice(&x.to_le_bytes()); }
+            b
+        } else { Vec::new() };
+        let b_hv_steps: Vec<u8> = (self.hv_steps as i64).to_le_bytes().to_vec();
+        let b_hv_w: Vec<u8> = if has_hv {
+            let mut b = Vec::with_capacity(self.hv_w_f16.len() * 2);
+            for &x in &self.hv_w_f16 { b.extend_from_slice(&x.to_le_bytes()); }
+            b
+        } else { Vec::new() };
+        let b_hv_b: Vec<u8> = if has_hv { to_bytes_f32(&self.hv_b_f32) } else { Vec::new() };
+        if has_hv {
+            map.insert(
+                "hv_slot_to_tok".into(),
+                TensorView::new(Dtype::I32, vec![self.hv_slot_to_tok.len()], &b_hv_tok).map_err(|e| e.to_string())?,
+            );
+            map.insert(
+                "hv_steps".into(),
+                TensorView::new(Dtype::I64, vec![1], &b_hv_steps).map_err(|e| e.to_string())?,
+            );
+            map.insert(
+                "hv_w_f16".into(),
+                TensorView::new(Dtype::F16, vec![4096, hv_feat_dim], &b_hv_w).map_err(|e| e.to_string())?,
+            );
+            map.insert(
+                "hv_b_f32".into(),
+                TensorView::new(Dtype::F32, vec![4096], &b_hv_b).map_err(|e| e.to_string())?,
+            );
+        }
         // Atomic SIGKILL-safe write: .tmp.<pid> -> rename
         let tmp_name = format!(
             ".{}.tmp.{}",
@@ -1130,9 +1578,12 @@ impl OnlineAdapter {
                     && cv.iter().all(|x| x.is_finite())
                     && co.iter().all(|x| x.is_finite())
                 {
-                    self.ctx_bridge_q = cq;
-                    self.ctx_bridge_v = cv;
-                    self.ctx_bridge_o = co;
+                    let all_zero_qv = cq.iter().all(|&x| x == 0.0) && cv.iter().all(|&x| x == 0.0) && co.iter().all(|&x| x == 0.0);
+                    if !all_zero_qv {
+                        self.ctx_bridge_q = cq;
+                        self.ctx_bridge_v = cv;
+                        self.ctx_bridge_o = co;
+                    }
                 }
             }
         }
@@ -1141,6 +1592,23 @@ impl OnlineAdapter {
                 if cw.len() == K_HORIZONS * d_u && cb.len() == K_HORIZONS {
                     self.conf_w = cw;
                     self.conf_b = cb;
+                }
+            }
+        }
+        if st.tensor("conf_w_ent").is_ok() && st.tensor("conf_w_mgn").is_ok() {
+            if let (Ok(cwe), Ok(cwm)) = (read_tensor_f32(&st, "conf_w_ent"), read_tensor_f32(&st, "conf_w_mgn")) {
+                if cwe.len() == K_HORIZONS && cwm.len() == K_HORIZONS
+                    && cwe.iter().all(|x| x.is_finite()) && cwm.iter().all(|x| x.is_finite())
+                {
+                    self.conf_w_ent = cwe;
+                    self.conf_w_mgn = cwm;
+                }
+            }
+        }
+        if st.tensor("conf_w_vel").is_ok() {
+            if let Ok(cwv) = read_tensor_f32(&st, "conf_w_vel") {
+                if cwv.len() == K_HORIZONS && cwv.iter().all(|x| x.is_finite()) {
+                    self.conf_w_vel = cwv;
                 }
             }
         }
@@ -1178,6 +1646,45 @@ impl OnlineAdapter {
                 self.lora_w2_rank = rank;
                 self.lora_w2_a = a_all;
                 self.lora_w2_b = b_all;
+            }
+        }
+        let hv_feat_dim = d_u + if self.hidden_dim > 0 { BRIDGE_BOTTLENECK } else { 0 };
+        if st.tensor("hv_slot_to_tok").is_ok()
+            && st.tensor("hv_w_f16").is_ok()
+            && st.tensor("hv_b_f32").is_ok()
+        {
+            if let (Ok(t_tok), Ok(t_w), Ok(hb)) = (
+                st.tensor("hv_slot_to_tok"),
+                st.tensor("hv_w_f16"),
+                read_tensor_f32(&st, "hv_b_f32"),
+            ) {
+                let toks: Vec<i32> = t_tok
+                    .data()
+                    .chunks_exact(4)
+                    .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                let wf: Vec<u16> = t_w
+                    .data()
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                if !toks.is_empty()
+                    && toks.len() <= 4096
+                    && wf.len() == 4096 * hv_feat_dim
+                    && hb.len() == 4096
+                    && hb.iter().all(|x| x.is_finite())
+                {
+                    self.hv_slot_to_tok = toks;
+                    self.hv_w_f16 = wf;
+                    self.hv_b_f32 = hb;
+                    self.hv_steps = st
+                        .tensor("hv_steps")
+                        .ok()
+                        .and_then(|_| read_tensor_i64(&st, "hv_steps").ok())
+                        .and_then(|v| v.first().copied())
+                        .unwrap_or(0)
+                        .max(0) as u64;
+                }
             }
         }
         Ok(())

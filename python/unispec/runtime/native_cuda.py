@@ -72,6 +72,10 @@ def load_native_batch_lib() -> ctypes.CDLL | None:
             if not hasattr(lib, "unispec_batch_create"):
                 continue
             lib.unispec_batch_create.restype = ctypes.c_void_p
+            if hasattr(lib, "unispec_batch_create_ex"):
+                lib.unispec_batch_create_ex.restype = ctypes.c_void_p
+            if hasattr(lib, "unispec_batch_get_limits"):
+                lib.unispec_batch_get_limits.restype = None
             lib.unispec_batch_sync_adapter_dev.restype = None
             lib.unispec_batch_sync_backbone_w2_dev.argtypes = [
                 ctypes.c_void_p,
@@ -82,7 +86,15 @@ def load_native_batch_lib() -> ctypes.CDLL | None:
             lib.unispec_batch_sync_backbone_w2_dev.restype = None
             lib.unispec_batch_observe_dev.restype = None
             lib.unispec_batch_propose_dev.restype = None
+            if hasattr(lib, "unispec_batch_propose_bf16_dev"):
+                lib.unispec_batch_propose_bf16_dev.restype = None
+            if hasattr(lib, "unispec_batch_propose_tree_dev"):
+                lib.unispec_batch_propose_tree_dev.restype = None
+            if hasattr(lib, "unispec_batch_fused_trie_walk_dev"):
+                lib.unispec_batch_fused_trie_walk_dev.restype = None
             lib.unispec_batch_moe_knapsack_dev.restype = None
+            if hasattr(lib, "unispec_batch_moe_knapsack_ex_dev"):
+                lib.unispec_batch_moe_knapsack_ex_dev.restype = None
             lib.unispec_batch_reset_slots_dev.restype = None
             lib.unispec_batch_reset_all.restype = None
             lib.unispec_batch_destroy.restype = None
@@ -97,12 +109,28 @@ def load_native_batch_lib() -> ctypes.CDLL | None:
 class NativeCudaBatchEngine:
     """Zero-copy GPU wrapper around `UniSpecBatchCtx*` in `libunispec_batch.so`."""
 
-    def __init__(self, lib: ctypes.CDLL, ctx: int, *, d_u: int, hidden_dim: int, max_slots: int) -> None:
+    def __init__(
+        self,
+        lib: ctypes.CDLL,
+        ctx: int,
+        *,
+        d_u: int,
+        hidden_dim: int,
+        max_slots: int,
+        max_b: int = 128,
+        max_t: int = 9,
+        max_k: int = 8,
+        ctx_win: int = 32,
+    ) -> None:
         self.lib = lib
         self.ctx = ctypes.c_void_p(ctx)
         self.d_u = int(d_u)
         self.hidden_dim = int(hidden_dim)
         self.max_slots = int(max_slots)
+        self.max_b = int(max_b)
+        self.max_t = int(max_t)
+        self.max_k = int(max_k)
+        self.ctx_win = int(ctx_win)
 
         # Pre-allocated FP16 staging buffers for 2 us D2D adapter sync (zero allocations on hot path!)
         self._w_res_f16: torch.Tensor | None = None
@@ -118,9 +146,24 @@ class NativeCudaBatchEngine:
         self._has_ctx_bridge_abi: bool = hasattr(lib, "unispec_batch_sync_ctx_bridge_dev") and hasattr(
             lib, "unispec_batch_set_ctx_ring_dev"
         )
+        self._has_bf16_h_abi: bool = hasattr(lib, "unispec_batch_propose_bf16_dev")
+        self._has_knapsack_ex_abi: bool = hasattr(lib, "unispec_batch_moe_knapsack_ex_dev")
+        self._has_tree_abi: bool = hasattr(lib, "unispec_batch_propose_tree_dev")
+        self._has_fused_trie_abi: bool = hasattr(lib, "unispec_batch_fused_trie_walk_dev")
+        self._w2_f16_stage: torch.Tensor | None = None
 
     @classmethod
-    def from_core(cls, core: Any, *, max_slots: int = 256, max_walk_steps: int = 20) -> NativeCudaBatchEngine | None:
+    def from_core(
+        cls,
+        core: Any,
+        *,
+        max_slots: int = 256,
+        max_walk_steps: int = 20,
+        max_b: int = 128,
+        max_t: int = 9,
+        max_k: int = 8,
+        ctx_win: int | None = None,
+    ) -> NativeCudaBatchEngine | None:
         lib = load_native_batch_lib()
         if lib is None or core.trie is None:
             return None
@@ -132,6 +175,12 @@ class NativeCudaBatchEngine:
         hd = int(cfg.byte_head_dim)
         every_step_z = 1 if bool(cfg.every_step_z) else 0
         hidden_dim = int(core.bridge.target_dim) if core.bridge is not None else 0
+        ema_warmup = int(core.bridge.ema_warmup) if core.bridge is not None else 256
+        eff_ctx_win = (
+            int(ctx_win)
+            if ctx_win is not None
+            else (int(core.ctx_bridge.window) if getattr(core, "ctx_bridge", None) is not None else 0)
+        )
 
         # Keep CPU float32 numpy/torch buffers alive for the duration of unispec_batch_create
         keep: list[torch.Tensor] = []
@@ -176,7 +225,7 @@ class NativeCudaBatchEngine:
         t_ev = trie.edge_vals.detach().to(device="cpu", dtype=torch.int32).contiguous()
         keep.extend([t_tok, t_bits, t_ek, t_ev])
 
-        ctx = lib.unispec_batch_create(
+        base_args = (
             ctypes.c_int(d_u),
             ctypes.c_int(n_layers),
             ctypes.c_int(mlp_inter),
@@ -208,10 +257,43 @@ class NativeCudaBatchEngine:
             ctypes.c_int(int(trie.primary_eos_id)),
             ctypes.c_int(hidden_dim),
         )
+        if hasattr(lib, "unispec_batch_create_ex"):
+            ctx = lib.unispec_batch_create_ex(
+                *base_args,
+                ctypes.c_int(int(max_b)),
+                ctypes.c_int(int(max_t)),
+                ctypes.c_int(int(max_k)),
+                ctypes.c_int(int(eff_ctx_win)),
+                ctypes.c_int64(int(ema_warmup)),
+            )
+        else:
+            if eff_ctx_win > 32:
+                return None
+            ctx = lib.unispec_batch_create(*base_args)
         if not ctx:
             return None
 
-        eng = cls(lib, int(ctx), d_u=d_u, hidden_dim=hidden_dim, max_slots=max_slots)
+        c_mb, c_mt, c_mk, c_cw = ctypes.c_int(128), ctypes.c_int(9), ctypes.c_int(8), ctypes.c_int(32)
+        if hasattr(lib, "unispec_batch_get_limits"):
+            lib.unispec_batch_get_limits(
+                ctypes.c_void_p(int(ctx)),
+                ctypes.byref(c_mb),
+                ctypes.byref(c_mt),
+                ctypes.byref(c_mk),
+                ctypes.byref(c_cw),
+            )
+
+        eng = cls(
+            lib,
+            int(ctx),
+            d_u=d_u,
+            hidden_dim=hidden_dim,
+            max_slots=max_slots,
+            max_b=int(c_mb.value),
+            max_t=int(c_mt.value),
+            max_k=int(c_mk.value),
+            ctx_win=int(c_cw.value),
+        )
         eng.sync_adapter_from_core(core)
         return eng
 
@@ -273,11 +355,16 @@ class NativeCudaBatchEngine:
             )
         if getattr(core, "_gear2_w2_dirty", False):
             for l_i, blk in enumerate(core.backbone.blocks):
-                w2_f16 = blk.w2.weight.detach().to(dtype=torch.float16).contiguous()
+                w2_src = blk.w2.weight.detach()
+                if self._w2_f16_stage is None or self._w2_f16_stage.shape != w2_src.shape:
+                    self._w2_f16_stage = torch.empty(w2_src.shape, device=w2_src.device, dtype=torch.float16)
+                self._w2_f16_stage.copy_(w2_src)
+                if stream is not None:
+                    self._w2_f16_stage.record_stream(st)
                 self.lib.unispec_batch_sync_backbone_w2_dev(
                     self.ctx,
                     ctypes.c_int(l_i),
-                    ctypes.c_void_p(w2_f16.data_ptr()),
+                    ctypes.c_void_p(self._w2_f16_stage.data_ptr()),
                     s_ptr,
                 )
             core._gear2_w2_dirty = False
@@ -289,15 +376,30 @@ class NativeCudaBatchEngine:
         tokens_i32: torch.Tensor,            # [B, T] int32 contiguous on CUDA
         out_z_steps_f16: torch.Tensor | None = None,  # [B, T, d_u] fp16 contiguous on CUDA
     ) -> None:
+        if not self.ctx or tokens_i32.ndim != 2:
+            return
         B, T = int(tokens_i32.shape[0]), int(tokens_i32.shape[1])
+        if B <= 0 or B > self.max_b or T <= 0 or T > self.max_t:
+            return
+        if not slot_ids_i32.is_cuda or not tokens_i32.is_cuda or slot_ids_i32.numel() < B:
+            return
+        s_c = slot_ids_i32 if (slot_ids_i32.dtype == torch.int32 and slot_ids_i32.is_contiguous()) else slot_ids_i32.to(dtype=torch.int32).contiguous()
+        t_c = tokens_i32 if (tokens_i32.dtype == torch.int32 and tokens_i32.is_contiguous()) else tokens_i32.to(dtype=torch.int32).contiguous()
+        z_ok = (
+            out_z_steps_f16 is not None
+            and out_z_steps_f16.is_cuda
+            and out_z_steps_f16.dtype == torch.float16
+            and out_z_steps_f16.is_contiguous()
+            and out_z_steps_f16.numel() >= B * T * self.d_u
+        )
         s_ptr = ctypes.c_void_p(int(torch.cuda.current_stream().cuda_stream))
-        z_ptr = ctypes.c_void_p(out_z_steps_f16.data_ptr()) if out_z_steps_f16 is not None else ctypes.c_void_p(0)
+        z_ptr = ctypes.c_void_p(out_z_steps_f16.data_ptr()) if z_ok and out_z_steps_f16 is not None else ctypes.c_void_p(0)
         self.lib.unispec_batch_observe_dev(
             self.ctx,
             ctypes.c_int(B),
             ctypes.c_int(T),
-            ctypes.c_void_p(slot_ids_i32.data_ptr()),
-            ctypes.c_void_p(tokens_i32.data_ptr()),
+            ctypes.c_void_p(s_c.data_ptr()),
+            ctypes.c_void_p(t_c.data_ptr()),
             z_ptr,
             s_ptr,
         )
@@ -307,14 +409,131 @@ class NativeCudaBatchEngine:
         self,
         slot_ids_i32: torch.Tensor,          # [B] int32 contiguous
         K: int,
-        h_raw_f32: torch.Tensor | None,      # [B, D] fp32 contiguous or None
+        h_raw_f32: torch.Tensor | None,      # [B, D] fp32 OR bf16 contiguous or None
         t1_drafts_i32: torch.Tensor | None,  # [B, K] int32 contiguous or None
         t1_mask_u8: torch.Tensor | None,     # [B, K] uint8/bool contiguous or None
         out_drafts_i32: torch.Tensor,        # [B, K] int32 contiguous
-        ctx_ring_f16: torch.Tensor | None = None,  # [B, 32, 256] fp16/bf16 or None
+        ctx_ring_f16: torch.Tensor | None = None,  # [B, ctx_win, 256] fp16/bf16 or None
         ctx_len_i32: torch.Tensor | None = None,   # [B] int32 or None
     ) -> None:
         B = int(slot_ids_i32.shape[0])
+        K_i = int(K)
+        if not self.ctx or B <= 0 or B > self.max_b or K_i <= 0 or K_i > self.max_k:
+            return
+        if (
+            not slot_ids_i32.is_cuda
+            or not out_drafts_i32.is_cuda
+            or out_drafts_i32.dtype != torch.int32
+            or not out_drafts_i32.is_contiguous()
+            or tuple(out_drafts_i32.shape) != (B, K_i)
+        ):
+            raise ValueError(
+                f"propose_dev invalid out_drafts_i32: device={out_drafts_i32.device}, "
+                f"dtype={out_drafts_i32.dtype}, shape={tuple(out_drafts_i32.shape)}, expected=({B}, {K_i})"
+            )
+        s_c = slot_ids_i32 if (slot_ids_i32.dtype == torch.int32 and slot_ids_i32.is_contiguous()) else slot_ids_i32.to(dtype=torch.int32).contiguous()
+        s_ptr = ctypes.c_void_p(int(torch.cuda.current_stream().cuda_stream))
+        cr: torch.Tensor | None = None
+        cl: torch.Tensor | None = None
+        if self._has_ctx_bridge_abi:
+            ctx_ok = (
+                self.ctx_win > 0
+                and ctx_ring_f16 is not None
+                and ctx_len_i32 is not None
+                and ctx_ring_f16.is_cuda
+                and ctx_len_i32.is_cuda
+                and ctx_ring_f16.ndim == 3
+                and tuple(ctx_ring_f16.shape) == (B, self.ctx_win, 256)
+                and ctx_len_i32.numel() >= B
+            )
+            if ctx_ok and ctx_ring_f16 is not None and ctx_len_i32 is not None:
+                cr = ctx_ring_f16 if (ctx_ring_f16.dtype == torch.float16 and ctx_ring_f16.is_contiguous()) else ctx_ring_f16.to(dtype=torch.float16).contiguous()
+                cl = ctx_len_i32 if (ctx_len_i32.dtype == torch.int32 and ctx_len_i32.is_contiguous()) else ctx_len_i32.to(dtype=torch.int32).contiguous()
+                self.lib.unispec_batch_set_ctx_ring_dev(
+                    self.ctx, ctypes.c_int(B), ctypes.c_void_p(cr.data_ptr()), ctypes.c_void_p(cl.data_ptr()), s_ptr
+                )
+            else:
+                self.lib.unispec_batch_set_ctx_ring_dev(
+                    self.ctx, ctypes.c_int(B), ctypes.c_void_p(0), ctypes.c_void_p(0), s_ptr
+                )
+        t1_d_c: torch.Tensor | None = None
+        t1_m_c: torch.Tensor | None = None
+        if (
+            t1_drafts_i32 is not None
+            and t1_mask_u8 is not None
+            and t1_drafts_i32.is_cuda
+            and t1_mask_u8.is_cuda
+            and tuple(t1_drafts_i32.shape) == (B, K_i)
+            and tuple(t1_mask_u8.shape) == (B, K_i)
+        ):
+            t1_d_c = t1_drafts_i32 if (t1_drafts_i32.dtype == torch.int32 and t1_drafts_i32.is_contiguous()) else t1_drafts_i32.to(dtype=torch.int32).contiguous()
+            t1_m_c = t1_mask_u8 if (t1_mask_u8.dtype == torch.uint8 and t1_mask_u8.is_contiguous()) else t1_mask_u8.to(dtype=torch.uint8).contiguous()
+        t1_d_p = ctypes.c_void_p(t1_d_c.data_ptr()) if t1_d_c is not None else ctypes.c_void_p(0)
+        t1_m_p = ctypes.c_void_p(t1_m_c.data_ptr()) if t1_m_c is not None else ctypes.c_void_p(0)
+        h_valid = (
+            self.hidden_dim > 0
+            and h_raw_f32 is not None
+            and h_raw_f32.is_cuda
+            and h_raw_f32.ndim == 2
+            and tuple(h_raw_f32.shape) == (B, self.hidden_dim)
+        )
+        if h_valid and h_raw_f32 is not None and h_raw_f32.dtype == torch.bfloat16 and self._has_bf16_h_abi:
+            h_c = h_raw_f32.contiguous()
+            self.lib.unispec_batch_propose_bf16_dev(
+                self.ctx,
+                ctypes.c_int(B),
+                ctypes.c_int(K_i),
+                ctypes.c_void_p(s_c.data_ptr()),
+                ctypes.c_void_p(h_c.data_ptr()),
+                t1_d_p,
+                t1_m_p,
+                ctypes.c_void_p(out_drafts_i32.data_ptr()),
+                s_ptr,
+            )
+            return
+        h_f32 = None
+        if h_valid and h_raw_f32 is not None:
+            h_f32 = h_raw_f32 if (h_raw_f32.dtype == torch.float32 and h_raw_f32.is_contiguous()) else h_raw_f32.float().contiguous()
+        self.lib.unispec_batch_propose_dev(
+            self.ctx,
+            ctypes.c_int(B),
+            ctypes.c_int(K_i),
+            ctypes.c_void_p(s_c.data_ptr()),
+            ctypes.c_void_p(h_f32.data_ptr()) if h_f32 is not None else ctypes.c_void_p(0),
+            t1_d_p,
+            t1_m_p,
+            ctypes.c_void_p(out_drafts_i32.data_ptr()),
+            s_ptr,
+        )
+
+    @torch.no_grad()
+    def propose_tree_dev(
+        self,
+        slot_ids_i32: torch.Tensor,          # [B] int32 contiguous
+        K: int,
+        h_raw: torch.Tensor | None,          # [B, D] fp32 or bf16 contiguous or None
+        t1_drafts_i32: torch.Tensor | None,  # [B, K] int32 or None
+        t1_mask_u8: torch.Tensor | None,     # [B, K] uint8 or None
+        out_primary_i32: torch.Tensor,       # [B, K] int32 contiguous
+        out_alt_tok0_i32: torch.Tensor,      # [B] int32 contiguous
+        out_alt_ratio_f32: torch.Tensor,     # [B] fp32 contiguous
+        out_has_fork_u8: torch.Tensor,       # [B] uint8 contiguous
+        *,
+        alt_ratio_thresh: float = 0.50,
+        ctx_ring_f16: torch.Tensor | None = None,
+        ctx_len_i32: torch.Tensor | None = None,
+    ) -> bool:
+        """Zero-sync GPU batched 1-fork micro-tree draft (primary [B, K] + runner-up alt_tok0 [B])."""
+        B = int(slot_ids_i32.shape[0])
+        if (
+            not self._has_tree_abi
+            or not self.ctx
+            or B <= 0
+            or B > self.max_b
+            or int(K) <= 0
+            or int(K) > self.max_k
+        ):
+            return False
         s_ptr = ctypes.c_void_p(int(torch.cuda.current_stream().cuda_stream))
         if self._has_ctx_bridge_abi:
             if ctx_ring_f16 is not None and ctx_len_i32 is not None:
@@ -327,17 +546,56 @@ class NativeCudaBatchEngine:
                 self.lib.unispec_batch_set_ctx_ring_dev(
                     self.ctx, ctypes.c_int(B), ctypes.c_void_p(0), ctypes.c_void_p(0), s_ptr
                 )
-        self.lib.unispec_batch_propose_dev(
+        h_is_bf16 = 0
+        h_buf = None
+        if h_raw is not None:
+            if h_raw.dtype == torch.bfloat16:
+                h_is_bf16 = 1
+                h_buf = h_raw.contiguous()
+            else:
+                h_buf = h_raw if (h_raw.dtype == torch.float32 and h_raw.is_contiguous()) else h_raw.float().contiguous()
+        self.lib.unispec_batch_propose_tree_dev(
             self.ctx,
             ctypes.c_int(B),
             ctypes.c_int(int(K)),
             ctypes.c_void_p(slot_ids_i32.data_ptr()),
-            ctypes.c_void_p(h_raw_f32.data_ptr()) if h_raw_f32 is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(h_buf.data_ptr()) if h_buf is not None else ctypes.c_void_p(0),
+            ctypes.c_int(h_is_bf16),
             ctypes.c_void_p(t1_drafts_i32.data_ptr()) if t1_drafts_i32 is not None else ctypes.c_void_p(0),
             ctypes.c_void_p(t1_mask_u8.data_ptr()) if t1_mask_u8 is not None else ctypes.c_void_p(0),
-            ctypes.c_void_p(out_drafts_i32.data_ptr()),
+            ctypes.c_float(float(alt_ratio_thresh)),
+            ctypes.c_void_p(out_primary_i32.data_ptr()),
+            ctypes.c_void_p(out_alt_tok0_i32.data_ptr()),
+            ctypes.c_void_p(out_alt_ratio_f32.data_ptr()),
+            ctypes.c_void_p(out_has_fork_u8.data_ptr()),
             s_ptr,
         )
+        return True
+
+    @torch.no_grad()
+    def fused_trie_walk_dev(
+        self,
+        z_eff_f16: torch.Tensor,             # [B, d_u] fp16 contiguous
+        out_tok_i32: torch.Tensor,           # [B] int32 contiguous
+        out_logp_f32: torch.Tensor | None = None,
+        out_steps_i32: torch.Tensor | None = None,
+    ) -> bool:
+        """Standalone persistent early-exit Byte-Trie fallback kernel on arbitrary z_eff [B, d_u]."""
+        B = int(z_eff_f16.shape[0])
+        if not self._has_fused_trie_abi or not self.ctx or B <= 0 or B > self.max_b:
+            return False
+        z_c = z_eff_f16 if (z_eff_f16.dtype == torch.float16 and z_eff_f16.is_contiguous()) else z_eff_f16.half().contiguous()
+        s_ptr = ctypes.c_void_p(int(torch.cuda.current_stream().cuda_stream))
+        self.lib.unispec_batch_fused_trie_walk_dev(
+            self.ctx,
+            ctypes.c_int(B),
+            ctypes.c_void_p(z_c.data_ptr()),
+            ctypes.c_void_p(out_tok_i32.data_ptr()),
+            ctypes.c_void_p(out_logp_f32.data_ptr()) if out_logp_f32 is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(out_steps_i32.data_ptr()) if out_steps_i32 is not None else ctypes.c_void_p(0),
+            s_ptr,
+        )
+        return True
 
     @torch.no_grad()
     def moe_knapsack_dev(
@@ -345,18 +603,88 @@ class NativeCudaBatchEngine:
         drafts_i32_inout: torch.Tensor,  # [B, K] int32 contiguous
         m_moe_spare: int,
         min_cum_surv: float = 0.25,
-    ) -> None:
+        *,
+        graph_bucket_tokens: int = 0,
+        moe_active_experts: int = 0,
+        moe_total_experts: int = 0,
+        moe_footprint_weight: float = 0.0,
+        surv_override_f32: torch.Tensor | None = None,
+        out_k_per_req_i32: torch.Tensor | None = None,
+    ) -> bool:
+        """Apply parallel GPU MoE knapsack masking in-place.
+
+        Returns ``True`` when dispatched to the native CUDA kernel, or ``False`` without
+        mutating inputs when ``(B, K)`` exceeds engine capacity or required extended ABI
+        is unavailable so callers can cleanly fall back.
+        """
+        if (
+            not self.ctx
+            or drafts_i32_inout.ndim != 2
+            or not drafts_i32_inout.is_cuda
+            or drafts_i32_inout.dtype != torch.int32
+            or not drafts_i32_inout.is_contiguous()
+        ):
+            return False
         B, K = int(drafts_i32_inout.shape[0]), int(drafts_i32_inout.shape[1])
+        if B <= 0 or B > self.max_b or K <= 0 or K > self.max_k:
+            return False
+        eff_spare = max(0, int(m_moe_spare))
+        eff_gb = max(0, int(graph_bucket_tokens))
+        eff_moe_act = max(0, int(moe_active_experts))
+        eff_moe_tot = max(0, int(moe_total_experts))
         s_ptr = ctypes.c_void_p(int(torch.cuda.current_stream().cuda_stream))
+        needs_ex = (
+            eff_gb > 0
+            or eff_moe_tot > 0
+            or surv_override_f32 is not None
+            or out_k_per_req_i32 is not None
+        )
+        if needs_ex:
+            if not self._has_knapsack_ex_abi:
+                return False
+            surv_c = None
+            if surv_override_f32 is not None:
+                if not surv_override_f32.is_cuda or tuple(surv_override_f32.shape) != (B, K):
+                    return False
+                surv_c = (
+                    surv_override_f32
+                    if (surv_override_f32.dtype == torch.float32 and surv_override_f32.is_contiguous())
+                    else surv_override_f32.float().contiguous()
+                )
+            if out_k_per_req_i32 is not None:
+                if (
+                    not out_k_per_req_i32.is_cuda
+                    or out_k_per_req_i32.dtype != torch.int32
+                    or not out_k_per_req_i32.is_contiguous()
+                    or out_k_per_req_i32.numel() < B
+                ):
+                    return False
+            self.lib.unispec_batch_moe_knapsack_ex_dev(
+                self.ctx,
+                ctypes.c_int(B),
+                ctypes.c_int(K),
+                ctypes.c_int(eff_spare),
+                ctypes.c_float(float(min_cum_surv)),
+                ctypes.c_int(eff_gb),
+                ctypes.c_int(eff_moe_act),
+                ctypes.c_int(eff_moe_tot),
+                ctypes.c_float(float(moe_footprint_weight)),
+                ctypes.c_void_p(surv_c.data_ptr()) if surv_c is not None else ctypes.c_void_p(0),
+                ctypes.c_void_p(drafts_i32_inout.data_ptr()),
+                ctypes.c_void_p(out_k_per_req_i32.data_ptr()) if out_k_per_req_i32 is not None else ctypes.c_void_p(0),
+                s_ptr,
+            )
+            return True
         self.lib.unispec_batch_moe_knapsack_dev(
             self.ctx,
             ctypes.c_int(B),
             ctypes.c_int(K),
-            ctypes.c_int(int(m_moe_spare)),
+            ctypes.c_int(eff_spare),
             ctypes.c_float(float(min_cum_surv)),
             ctypes.c_void_p(drafts_i32_inout.data_ptr()),
             s_ptr,
         )
+        return True
 
     @torch.no_grad()
     def reset_slots_dev(self, slot_ids_i32: torch.Tensor) -> None:

@@ -1,32 +1,37 @@
-UniSpec Community & Enterprise Weights License (v1.0)
+UniSpec Community & Enterprise Weights License (v1.1)
 Copyright (c) 2026 UniSpec Authors. All rights reserved.
 
 This license governs the use, reproduction, modification, and distribution of
 the pretrained UniSpec model weights (`unispec-v1` and any checkpoint files or
 quantized/converted derivatives thereof, collectively the "Weights").
 
-1. FREE COMMUNITY & LOCAL AI USE (NO PERMISSION REQUIRED)
+1. FREE COMMUNITY, LOCAL, OPEN-SOURCE & INTERNAL USE (NO PERMISSION REQUIRED)
    You are granted a worldwide, non-exclusive, royalty-free license to download,
-   use, run, and evaluate the Weights WITHOUT contacting us or paying any fee,
-   provided you meet EITHER (a) OR (b), AND you meet (c):
+   use, run, integrate, and evaluate the Weights WITHOUT contacting us or paying
+   any fee, provided you meet EITHER (a) OR (b), AND you meet (c):
 
-   (a) Personal, Local, Academic, or Research Use:
+   (a) Personal, Local, Open-Source, Academic, Research, or Small-Team
+       Self-Hosted Use:
        You are an individual running local AI on your own hardware, a student,
-       an academic or non-profit researcher, or an open-source contributor; OR
+       an academic or non-profit researcher, an open-source contributor or
+       maintainer integrating or calling the Weights from open-source software,
+       or a small team sharing a self-hosted private/local system (including
+       with an internal request router, API-key management, or automatic draft
+       model selection for trusted internal users); OR
 
-   (b) Small-Business Internal Use:
-       You are a legal entity with LESS THAN USD $1,000,000 in annual gross
-       revenue AND LESS THAN USD $1,000,000 in total external funding (equity
+   (b) Internal Business Use (Under $50M Scale):
+       You are a legal entity with LESS THAN USD $50,000,000 in annual gross
+       revenue AND LESS THAN USD $50,000,000 in total external funding (equity
        or debt raised), using the Weights strictly for your own internal
-       development or internal workflows; AND
+       development, internal workflows, or private internal team endpoints; AND
 
-   (c) No Hosted Inference / Multi-Tenant API Serving:
-       You do NOT use the Weights to provide a hosted inference API, cloud GPU
-       serving platform, multi-tenant LLM endpoint, or commercial SaaS/product
-       serving external third-party customers.
+   (c) No External Commercial Cloud / Third-Party SaaS Inference Serving:
+       You do NOT use the Weights to operate a commercial cloud GPU serving
+       platform, a public commercial inference-as-a-service API, or a commercial
+       SaaS/product serving external third-party customers.
 
    Enterprise Evaluation / PoC Carve-Out:
-   Organizations with USD $1,000,000 or more in annual revenue or funding may
+   Organizations with USD $50,000,000 or more in annual revenue or funding may
    internally evaluate and benchmark the Weights in non-production environments
    for up to 30 days without a Commercial License. Production deployment or
    external serving requires a Commercial License under Section 2.
@@ -35,20 +40,23 @@ quantized/converted derivatives thereof, collectively the "Weights").
    You MUST obtain a separate written Commercial License from the Licensor
    before using the Weights if ANY of the following apply:
 
-   (a) Organization Scale:
-       You (or your parent/affiliated corporate group) have USD $1,000,000 or
-       more in annual gross revenue OR USD $1,000,000 or more in total external
-       funding; OR
+   (a) Large Organization Scale:
+       You (or your parent/affiliated corporate group) have USD $50,000,000 or
+       more in annual gross revenue OR USD $50,000,000 or more in total external
+       funding and use the Weights in production; OR
 
-   (b) Hosted Inference & Commercial Products:
-       You use the Weights to accelerate any hosted inference API, cloud
-       service, multi-tenant serving endpoint, or commercially distributed
-       software/hardware appliance for external users or customers, regardless
-       of revenue or organization size; OR
+   (b) External Commercial Cloud / Third-Party Inference Serving:
+       You use the Weights to accelerate a commercial cloud GPU serving
+       platform, a public commercial inference-as-a-service API, or a commercial
+       SaaS/software/hardware product serving external third-party customers,
+       regardless of revenue or organization size. (Self-hosted local servers,
+       internal private team endpoints with routers/API keys, and free
+       open-source tools or plugins that integrate or reference the Weights do
+       NOT trigger this clause.); OR
 
-   (c) Commercial Redistribution:
+   (c) Paid Commercial Redistribution:
        You redistribute, resell, or bundle the Weights (or fine-tuned/adapted
-       derivatives of the Weights) as part of a commercial offering.
+       derivatives of the Weights) as part of a paid commercial offering.
 
    To request a Commercial or Enterprise License, contact:
      Email:  dev@darioa.nl

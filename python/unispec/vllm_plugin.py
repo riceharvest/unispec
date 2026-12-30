@@ -34,6 +34,7 @@ import json
 import logging
 import os
 import time
+import weakref
 from collections import deque
 from pathlib import Path
 from typing import Any, ClassVar, Sequence
@@ -69,6 +70,7 @@ from unispec.models.slora_pool import TenantSLoRAPool
 from unispec.proposer.cluster_runtime import BatchRooflineScheduler
 from unispec.proposer.mount_manager import compute_vllm_mount_key
 from unispec.proposer.profiler import HardwareCostTable
+from unispec.runtime.runtime import extract_session_tenant_id
 from unispec.runtime_guards import (
     configure_cgroup_thread_limits,
     fetch_verified_hub_artifact,
@@ -81,6 +83,46 @@ _PLUGIN_REGISTERED: bool = False
 _RUNNER_HOOK_INSTALLED: bool = False
 UNISPEC_ARCHITECTURE_NAME: str = "UniSpecAFHeader"
 UNISPEC_METHOD_NAME: str = "unispec"
+
+
+def recommended_vllm_compilation_config(
+    *,
+    max_num_seqs: int = 512,
+    num_speculative_tokens: int = 7,
+    max_prefill_tokens: int = 6144,
+) -> dict[str, Any]:
+    """Build vLLM `--compilation-config` with extended `cudagraph_capture_sizes` (Speculators v0.10.0 #1292/#1365).
+
+    Prevents mixed prefill+decode steps and high-concurrency verification batches (`B*(K+1)`) from
+    overflowing vLLM's default 512/1024 capture cap into CPU-bound eager execution on B200/B300/H200.
+    """
+    target_cap = max(
+        int(max_prefill_tokens),
+        int(max_num_seqs) * (max(1, int(num_speculative_tokens)) + 1),
+    )
+    sizes: list[int] = [1, 2, 4, 8]
+    s = 16
+    while s <= min(256, target_cap):
+        sizes.append(s)
+        s += 8
+    s = 272
+    while s <= min(1024, target_cap):
+        sizes.append(s)
+        s += 16
+    s = 1280
+    while s <= min(4096, target_cap):
+        sizes.append(s)
+        s += 256
+    s = 5120
+    while s <= target_cap:
+        sizes.append(s)
+        s += 1024
+    if sizes[-1] < target_cap:
+        sizes.append(target_cap)
+    return {
+        "cudagraph_capture_sizes": sorted(set(sizes)),
+        "max_cudagraph_capture_size": int(max(sizes)),
+    }
 
 
 def _load_embed_and_lm_weights_from_checkpoint(
@@ -322,14 +364,365 @@ def inspect_speculative_state_rollback_safety(
     return (len(unsafe_reasons) == 0), unsafe_reasons
 
 
+def _extract_vllm_embed_outer(target_model: Any) -> Any | None:
+    """Locate the outer embedding module on `target_model` BEFORE unwrapping LoRA / offload wrappers."""
+    if target_model is None:
+        return None
+    lm = _unwrap_language_model(target_model)
+    roots = [lm] if lm is target_model else [lm, target_model]
+    for root in roots:
+        if hasattr(root, "get_input_embeddings"):
+            try:
+                emb = root.get_input_embeddings()
+                if emb is not None:
+                    return emb
+            except Exception:
+                pass
+        for attr_chain in (
+            ("model", "embed_tokens"),
+            ("model", "decoder", "embed_tokens"),
+            ("transformer", "wte"),
+            ("gpt_neox", "embed_in"),
+            ("embed_tokens",),
+        ):
+            cur = root
+            for a in attr_chain:
+                cur = getattr(cur, a, None)
+                if cur is None:
+                    break
+            if cur is not None:
+                return cur
+    return None
+
+
+def _devices_compatible(a: torch.device, b: torch.device) -> bool:
+    if a.type != b.type:
+        return False
+    if a.index is None or b.index is None:
+        return True
+    return a.index == b.index
+
+
+def _is_quantized_dtype(dt: Any) -> bool:
+    if not isinstance(dt, torch.dtype):
+        return False
+    if not dt.is_floating_point:
+        return True
+    name = str(dt).lower()
+    return "float8" in name or "fp8" in name or "float4" in name or "fp4" in name
+
+
+def inspect_target_embedding_safety(
+    target_model: Any,
+    *,
+    expected_device: torch.device | str | None = None,
+    require_direct_gpu_embed: bool = False,
+) -> tuple[bool, dict[str, Any]]:
+    """Runtime diagnostic audit confirming CUDA-graph safety on standard GPU, quantized, and CPU-offloaded `embed_tokens`.
+
+    Pure metadata inspection (NEVER invokes `embed_tokens.forward()`, allocates GPU memory, or syncs!).
+    Key architectural invariant:
+      - UniSpec `runtime_v2` (`Core1DS2` zero-weight architecture) NEVER accesses, hooks, or invokes the
+        target model's `embed_tokens` inside CUDA graph capture or on the hot path (`runtime_v2_cudagraph_safe=True`).
+      - Legacy `AF-Header` / `ByteHorizon` paths MUST NOT bind raw `embed_tokens.weight` or invoke
+        `target_embed_module` inside CUDA graph capture when `direct_gpu_embed_safe=False` (quantized,
+        CPU-offloaded, meta, custom, or TP-sharded embeddings).
+
+    Returns `(is_safe, report)`:
+      - By default (`require_direct_gpu_embed=False`), `is_safe` reflects `runtime_v2_cudagraph_safe` (`True`
+        for standard GPU, quantized, AND CPU-offloaded embeddings!).
+      - When `require_direct_gpu_embed=True`, `is_safe` reflects `direct_gpu_embed_safe`.
+    """
+    exp_dev = torch.device(expected_device) if expected_device is not None else None
+    outer = _extract_vllm_embed_outer(target_model)
+    leaf = _extract_vllm_embed_leaf(target_model)
+    reasons: list[str] = []
+
+    if leaf is None:
+        report: dict[str, Any] = {
+            "runtime_v2_cudagraph_safe": True,
+            "unispec_touches_target_embed_in_cudagraph": False,
+            "direct_gpu_embed_safe": False,
+            "legacy_embed_cudagraph_safe": False,
+            "embed_found": False,
+            "embed_class": None,
+            "embed_device": None,
+            "embed_dtype": None,
+            "is_cpu_offloaded": False,
+            "is_quantized": False,
+            "is_meta": False,
+            "is_custom_module": False,
+            "mode": "absent",
+            "unsafe_for_direct_gpu_reasons": ["embed_tokens_not_found"],
+        }
+        return (report["direct_gpu_embed_safe"] if require_direct_gpu_embed else report["runtime_v2_cudagraph_safe"]), report
+
+    w = getattr(leaf, "weight", None)
+    if not isinstance(w, torch.Tensor):
+        w = getattr(leaf, "qweight", None)
+    embed_dev = w.device if isinstance(w, torch.Tensor) else None
+    if embed_dev is None and hasattr(leaf, "parameters"):
+        try:
+            for p_e in leaf.parameters():
+                embed_dev = p_e.device
+                break
+        except Exception:
+            pass
+    embed_dtype = w.dtype if isinstance(w, torch.Tensor) else None
+
+    # Detect whether any non-embedding parameter of target_model lives on an accelerator (CUDA/XPU)
+    model_has_gpu_params = False
+    if target_model is not None and hasattr(target_model, "named_parameters"):
+        try:
+            for pname, p in target_model.named_parameters():
+                if "embed" in pname.lower():
+                    continue
+                if p.device.type in ("cuda", "xpu"):
+                    model_has_gpu_params = True
+                    break
+        except Exception:
+            pass
+
+    is_meta = bool(embed_dev is not None and embed_dev.type == "meta")
+    if is_meta:
+        reasons.append("meta_device_embed_tokens")
+
+    # CPU-offload detection: device mismatch against expected_device/model GPU OR explicit offload hooks/attrs/class
+    mods_to_check = [m for m in (outer, leaf) if m is not None]
+    has_offload_marker = False
+    for m in mods_to_check:
+        cname_l = type(m).__name__.lower()
+        if any(tag in cname_l for tag in ("offload", "cpuembed", "hostembed")):
+            has_offload_marker = True
+        if bool(getattr(m, "cpu_offload", False)) or bool(getattr(m, "offload_to_cpu", False)) or bool(getattr(m, "is_cpu_offloaded", False)):
+            has_offload_marker = True
+        hf_hook = getattr(m, "_hf_hook", None)
+        if hf_hook is not None:
+            if bool(getattr(hf_hook, "offload", False)) or "offload" in type(hf_hook).__name__.lower():
+                has_offload_marker = True
+            exec_d = getattr(hf_hook, "execution_device", None)
+            if exec_d is not None and embed_dev is not None and str(exec_d) != str(embed_dev):
+                has_offload_marker = True
+
+    is_cpu_offloaded = bool(
+        has_offload_marker
+        or (
+            embed_dev is not None
+            and embed_dev.type == "cpu"
+            and (
+                model_has_gpu_params
+                or (exp_dev is not None and exp_dev.type in ("cuda", "xpu"))
+            )
+        )
+    )
+    if is_cpu_offloaded:
+        reasons.append(f"cpu_offloaded_embed_tokens(device={embed_dev}, expected={exp_dev})")
+
+    # Quantization detection: dtype, quant_method, packed weight attrs, parameter/module class tags
+    _QUANT_TAGS = (
+        "quant", "4bit", "8bit", "bnb", "fp8", "fp4", "nf4", "gguf", "ggml",
+        "awq", "gptq", "marlin", "int4", "int8", "compressed", "exl", "hqq",
+    )
+    is_quantized = False
+    if embed_dtype is not None and _is_quantized_dtype(embed_dtype):
+        is_quantized = True
+        reasons.append(f"quantized_embed_dtype({embed_dtype})")
+    if w is not None:
+        w_cls = type(w).__name__.lower()
+        if any(tag in w_cls for tag in _QUANT_TAGS) or hasattr(w, "quant_state") or hasattr(w, "CB"):
+            is_quantized = True
+            reasons.append(f"quantized_embed_param_type({type(w).__name__})")
+    for m in mods_to_check:
+        m_cls = type(m).__name__.lower()
+        if any(tag in m_cls for tag in _QUANT_TAGS):
+            is_quantized = True
+            reasons.append(f"quantized_embed_module_type({type(m).__name__})")
+        qm = getattr(m, "quant_method", None)
+        if qm is not None and "unquantized" not in type(qm).__name__.lower():
+            is_quantized = True
+            reasons.append(f"quantized_embed_method({type(qm).__name__})")
+        for q_attr in ("qweight", "quant_state", "weight_scale", "weight_scales", "scales", "qzeros", "ggml_type", "quant_type"):
+            if getattr(m, q_attr, None) is not None:
+                is_quantized = True
+                reasons.append(f"quantized_embed_attr({q_attr})")
+                break
+        bits_attr = getattr(m, "bits", None)
+        if isinstance(bits_attr, int) and 0 < bits_attr < 16:
+            is_quantized = True
+            reasons.append(f"quantized_embed_bits({bits_attr})")
+
+    tp_size = int(getattr(leaf, "tp_size", 1) or 1)
+    if tp_size > 1:
+        reasons.append(f"tp_sharded_embed_tokens(tp_size={tp_size})")
+
+    is_custom_module = bool(
+        (not isinstance(w, torch.Tensor))
+        or w.ndim != 2
+        or (not isinstance(leaf, torch.nn.Embedding) and getattr(leaf, "weight", None) is None)
+    )
+    if is_custom_module:
+        reasons.append(f"custom_or_weightless_embed_module({type(leaf).__name__})")
+
+    if exp_dev is not None and embed_dev is not None and not _devices_compatible(embed_dev, exp_dev) and not is_cpu_offloaded and not is_meta:
+        reasons.append(f"device_mismatch(embed={embed_dev}, expected={exp_dev})")
+
+    if embed_dev is not None and embed_dev.type == "cpu" and not is_cpu_offloaded:
+        # Pure CPU-only test host: not GPU-resident, so direct GPU embed is False
+        reasons.append("non_gpu_cpu_embed_tokens")
+
+    direct_gpu_safe = bool(
+        (not reasons)
+        and isinstance(w, torch.Tensor)
+        and w.ndim == 2
+        and w.device.type in ("cuda", "xpu")
+        and w.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    )
+
+    if is_meta:
+        mode = "meta"
+    elif is_quantized and is_cpu_offloaded:
+        mode = "quantized_cpu_offloaded"
+    elif is_cpu_offloaded:
+        mode = "cpu_offloaded"
+    elif is_quantized:
+        mode = "quantized"
+    elif is_custom_module:
+        mode = "custom"
+    elif direct_gpu_safe:
+        mode = "standard_gpu"
+    elif embed_dev is not None and embed_dev.type == "cpu":
+        mode = "standard_cpu"
+    else:
+        mode = "guarded"
+
+    report = {
+        "runtime_v2_cudagraph_safe": True,
+        "unispec_touches_target_embed_in_cudagraph": False,
+        "direct_gpu_embed_safe": direct_gpu_safe,
+        "legacy_embed_cudagraph_safe": direct_gpu_safe,
+        "embed_found": True,
+        "embed_class": type(leaf).__name__,
+        "embed_device": str(embed_dev) if embed_dev is not None else None,
+        "embed_dtype": str(embed_dtype) if embed_dtype is not None else None,
+        "is_cpu_offloaded": is_cpu_offloaded,
+        "is_quantized": is_quantized,
+        "is_meta": is_meta,
+        "is_custom_module": is_custom_module,
+        "mode": mode,
+        "unsafe_for_direct_gpu_reasons": list(dict.fromkeys(reasons)),
+    }
+    return (direct_gpu_safe if require_direct_gpu_embed else True), report
+
+
+def extract_vllm_lora_ids(
+    input_batch: Any,
+    req_ids: Sequence[Any],
+    *,
+    runner: Any = None,
+    req_states: Any = None,
+) -> list[str | None] | None:
+    """Zero-sync extraction of active per-request `lora_id` / `lora_int_id` from vLLM `input_batch` / `runner`.
+
+    Gracefully returns `None` (base model) whenever vLLM LoRA is off, absent, or all requests use the base model.
+    Never performs a GPU->CPU synchronization!
+    """
+    from unispec.runtime.supercharge import normalize_lora_id
+
+    n = len(req_ids)
+    if n <= 0:
+        return None
+    out: list[str | None] = [None] * n
+    found_any = False
+
+    def _fill_from_source(src: Any, *, idx_np: Any = None) -> bool:
+        nonlocal found_any
+        if src is None:
+            return False
+        if isinstance(src, dict):
+            hit = False
+            for i, rid in enumerate(req_ids):
+                if out[i] is None and rid in src:
+                    norm = normalize_lora_id(src[rid])
+                    if norm is not None:
+                        out[i] = norm
+                        found_any = True
+                        hit = True
+            return hit
+        if isinstance(src, torch.Tensor):
+            if src.device.type != "cpu" or src.ndim != 1:
+                return False
+            src_list = src.tolist()
+            hit = False
+            for i in range(min(n, len(src_list))):
+                if out[i] is None:
+                    row_i = int(idx_np[i]) if (idx_np is not None and i < len(idx_np) and int(idx_np[i]) < len(src_list)) else i
+                    norm = normalize_lora_id(src_list[row_i])
+                    if norm is not None:
+                        out[i] = norm
+                        found_any = True
+                        hit = True
+            return hit
+        if hasattr(src, "index_mapping") or hasattr(src, "prompt_mapping"):
+            seq = getattr(src, "prompt_mapping", None) or getattr(src, "index_mapping", None)
+            if seq is not None and not isinstance(seq, (str, bytes)):
+                return _fill_from_source(seq, idx_np=idx_np)
+            return False
+        if not isinstance(src, (str, bytes)) and hasattr(src, "__len__") and hasattr(src, "__getitem__"):
+            try:
+                slen = len(src)
+            except Exception:
+                return False
+            hit = False
+            for i in range(min(n, slen)):
+                if out[i] is None:
+                    row_i = int(idx_np[i]) if (idx_np is not None and i < len(idx_np) and int(idx_np[i]) < slen) else i
+                    norm = normalize_lora_id(src[row_i])
+                    if norm is not None:
+                        out[i] = norm
+                        found_any = True
+                        hit = True
+            return hit
+        return False
+
+    idx_np_ib = getattr(input_batch, "idx_mapping_np", None) if input_batch is not None else None
+    if input_batch is not None:
+        for attr in ("lora_ids", "lora_int_ids", "lora_requests", "request_lora_mapping", "lora_mapping", "req_id_to_lora_id"):
+            _fill_from_source(getattr(input_batch, attr, None))
+            if all(x is not None for x in out):
+                return out
+    if runner is not None:
+        for attr in ("_lora_id_by_req_id", "req_id_to_lora_id", "lora_id_by_req_id"):
+            _fill_from_source(getattr(runner, attr, None))
+            if all(x is not None for x in out):
+                return out
+    if req_states is not None:
+        for attr in ("req_id_to_lora_id", "lora_ids", "lora_int_ids", "lora_requests"):
+            raw_rs = getattr(req_states, attr, None)
+            if raw_rs is not None:
+                raw_rs_cpu = getattr(raw_rs, "np", raw_rs)
+                _fill_from_source(raw_rs_cpu, idx_np=idx_np_ib)
+                if all(x is not None for x in out):
+                    return out
+    return out if found_any else None
+
+
 def _extract_raw_gpu_embed_weight(
     target_model: Any,
     *,
     vocab_size: int,
     hidden_size: int,
+    expected_device: torch.device | str | None = None,
 ) -> torch.Tensor | None:
-    """Return a zero-copy GPU view of raw unscaled `embed_tokens.weight[:vocab_size]` when
-    unquantized and unsharded (`TP == 1`). Returns `None` for packed/GGUF or `TP > 1` shards."""
+    """Return a zero-copy GPU view of raw unscaled `embed_tokens.weight[:vocab_size]` ONLY when
+    unquantized, GPU-resident on `expected_device`, and unsharded (`TP == 1`).
+    Returns `None` cleanly for CPU-offloaded, quantized, meta, custom, or `TP > 1` embeddings."""
+    is_direct_safe, _ = inspect_target_embedding_safety(
+        target_model,
+        expected_device=expected_device,
+        require_direct_gpu_embed=True,
+    )
+    if not is_direct_safe:
+        return None
     leaf = _extract_vllm_embed_leaf(target_model)
     if leaf is None:
         return None
@@ -338,8 +731,9 @@ def _extract_raw_gpu_embed_weight(
     w = getattr(leaf, "weight", None)
     if (
         isinstance(w, torch.Tensor)
-        and w.is_floating_point()
-        and w.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2)
+        and w.device.type in ("cuda", "xpu")
+        and (expected_device is None or _devices_compatible(w.device, torch.device(expected_device)))
+        and w.dtype in (torch.float16, torch.bfloat16, torch.float32)
         and w.ndim == 2
         and w.shape[1] == hidden_size
         and w.shape[0] >= vocab_size
@@ -766,16 +1160,21 @@ def _make_speculator_config_subclass() -> type:
             v2_enabled = bool(opts.get("runtime_v2", v2_default))
             if v2_enabled and bool(opts.get("auto_ridge_stepdown", True)):
                 cur_k_v2 = int(getattr(spec, "num_speculative_tokens", None) or 3)
-                ridge_tok = int(opts.get("ridge_token_budget", 256))
-                if getattr(spec, "disable_by_batch_size", None) is None and cur_k_v2 > 0:
+                _scale_p = str(opts.get("scale_preset", os.environ.get("UNISPEC_V2_SCALE_PRESET", "")) or "").strip().lower()
+                _def_ridge = 1024 if _scale_p == "enterprise" else 256
+                _def_min_b = 64 if _scale_p == "enterprise" else 32
+                ridge_tok = int(opts.get("ridge_token_budget", os.environ.get("UNISPEC_V2_RIDGE_TOKEN_BUDGET", _def_ridge)))
+                ridge_min_b = int(opts.get("ridge_min_batch", os.environ.get("UNISPEC_V2_RIDGE_MIN_BATCH", _def_min_b)))
+                if getattr(spec, "disable_by_batch_size", None) is None and cur_k_v2 > 0 and ridge_tok > 0:
                     # vLLM checks `num_reqs > disable_by_batch_size`, so subtract 1 to trigger at B*(1+K) >= ridge_tok
-                    ridge_b = max(32, ridge_tok // (1 + cur_k_v2) - 1)
+                    ridge_b = max(ridge_min_b, ridge_tok // (1 + cur_k_v2) - 1)
                     spec.disable_by_batch_size = ridge_b
                     logger.info(
-                        "UniSpec runtime_v2 auto_ridge_stepdown: disable_by_batch_size=%d (K=%d, ridge=%d toks)",
+                        "UniSpec runtime_v2 auto_ridge_stepdown: disable_by_batch_size=%d (K=%d, ridge=%d toks, min_b=%d)",
                         ridge_b,
                         cur_k_v2,
                         ridge_tok,
+                        ridge_min_b,
                     )
             default_auto_k = "0" if (oc_enabled or v2_enabled) else "1"
             auto_k_env = os.environ.get("UNISPEC_AUTO_STATIC_K_MAX", default_auto_k) != "0"
@@ -1473,12 +1872,41 @@ def _make_base_speculator_subclass() -> type:
             self.runtime_v2_adapter_cache_dir: str | None = (
                 opts.get("adapter_cache_dir") or os.environ.get("UNISPEC_ADAPTER_CACHE_DIR") or None
             )
-            self.runtime_v2_enable_knapsack: bool = bool(
-                opts.get("enable_knapsack", False)
-                or os.environ.get("UNISPEC_V2_KNAPSACK", "").strip().lower() in ("1", "true", "yes")
-            )
+            _scale_preset = str(
+                opts.get("scale_preset", os.environ.get("UNISPEC_V2_SCALE_PRESET", "")) or ""
+            ).strip().lower()
+            _is_ent = _scale_preset == "enterprise"
+            _raw_prof_opt = opts.get("profile")
+            _profile_name = str(
+                (_raw_prof_opt if _raw_prof_opt else os.environ.get("UNISPEC_PROFILE", "default")) or "default"
+            ).strip().lower()
+            _is_agent_par = _profile_name == "agent-parallel"
+            self.runtime_v2_profile: str = _profile_name
+
+            def _opt_bool(key: str, env_key: str, default: bool) -> bool:
+                if key in opts and opts[key] is not None:
+                    return bool(opts[key])
+                ev = os.environ.get(env_key, "").strip().lower()
+                if ev in ("1", "true", "yes"):
+                    return True
+                if ev in ("0", "false", "no"):
+                    return False
+                return bool(default)
+
+            def _opt_int_tuple(key: str, env_key: str) -> tuple[int, ...] | None:
+                raw = opts.get(key, os.environ.get(env_key, None))
+                if raw is None or raw == "":
+                    return None
+                if isinstance(raw, str):
+                    vals = [int(x.strip()) for x in raw.split(",") if x.strip()]
+                else:
+                    vals = [int(x) for x in raw]
+                return tuple(vals) if vals else None
+
+            self.runtime_v2_scale_preset: str = _scale_preset or "local"
+            self.runtime_v2_enable_knapsack: bool = _opt_bool("enable_knapsack", "UNISPEC_V2_KNAPSACK", _is_agent_par)
             self.runtime_v2_m_budget: int = int(
-                opts.get("m_budget", os.environ.get("UNISPEC_V2_M_BUDGET", 256))
+                opts.get("m_budget", os.environ.get("UNISPEC_V2_M_BUDGET", 1024 if _is_ent else 256))
             )
             self.runtime_v2_min_marginal_gain: float = float(
                 opts.get("knapsack_min_marginal_gain", os.environ.get("UNISPEC_V2_MIN_MARGINAL_GAIN", 0.25))
@@ -1487,8 +1915,257 @@ def _make_base_speculator_subclass() -> type:
                 opts.get("moe_spare_ratio", os.environ.get("UNISPEC_V2_MOE_SPARE_RATIO", 0.55))
             )
             self.runtime_v2_max_draft_batch: int = int(
-                opts.get("max_draft_batch", os.environ.get("UNISPEC_V2_MAX_DRAFT_BATCH", 128))
+                opts.get("max_draft_batch", os.environ.get("UNISPEC_V2_MAX_DRAFT_BATCH", 512 if _is_ent else 128))
             )
+            _raw_max_slots = opts.get("max_slots", os.environ.get("UNISPEC_V2_MAX_SLOTS", None))
+            self.runtime_v2_max_slots: int | None = int(_raw_max_slots) if _raw_max_slots not in (None, "") else (1024 if _is_ent else None)
+            self.runtime_v2_graph_buckets: tuple[int, ...] | None = _opt_int_tuple("graph_buckets", "UNISPEC_V2_GRAPH_BUCKETS")
+            self.runtime_v2_history_window: int = int(
+                opts.get("history_window", os.environ.get("UNISPEC_V2_HISTORY_WINDOW", 4096))
+            )
+            self.runtime_v2_prompt_s2_warmup_tokens: int = int(
+                opts.get("prompt_s2_warmup_tokens", os.environ.get("UNISPEC_V2_PROMPT_S2_WARMUP", 512 if _is_agent_par else 128))
+            )
+            self.runtime_v2_enable_tier1: bool = _opt_bool("enable_tier1", "UNISPEC_V2_ENABLE_TIER1", True)
+            self.runtime_v2_tier1_max_ngram: int = int(
+                opts.get("tier1_max_ngram", os.environ.get("UNISPEC_V2_TIER1_MAX_NGRAM", 8))
+            )
+            self.runtime_v2_use_native_cuda_batch: bool = _opt_bool("use_native_cuda_batch", "UNISPEC_V2_NATIVE_CUDA_BATCH", True)
+            self.runtime_v2_enable_cuda_graphs: bool = _opt_bool("enable_cuda_graphs", "UNISPEC_V2_ENABLE_CUDA_GRAPHS", True)
+            self.runtime_v2_eager_capture_on_mount: bool = _opt_bool("eager_capture_on_mount", "UNISPEC_V2_EAGER_CAPTURE", True)
+            self.runtime_v2_enable_online_training: bool = _opt_bool("enable_online_training", "UNISPEC_V2_ONLINE_TRAINING", True)
+            self.runtime_v2_alpha_min: float = float(
+                opts.get("alpha_min", os.environ.get("UNISPEC_V2_ALPHA_MIN", 0.0))
+            )
+            self.runtime_v2_probe_interval: int = int(
+                opts.get("probe_interval", os.environ.get("UNISPEC_V2_PROBE_INTERVAL", 32))
+            )
+            self.runtime_v2_probe_k: int = int(
+                opts.get("probe_k", os.environ.get("UNISPEC_V2_PROBE_K", 2))
+            )
+            _all_upg = _opt_bool("all_upgrades", "UNISPEC_V2_ALL_UPGRADES", False)
+            # P1 Core1DS2-Next + Zero-Regression Parallel-Agent Guard flags
+            self.runtime_v2_enable_prefill_ridge_warmstart: bool = _opt_bool(
+                "enable_prefill_ridge_warmstart", "UNISPEC_V2_PREFILL_RIDGE", True
+            )
+            self.runtime_v2_enable_parallel_readout: bool = _opt_bool(
+                "enable_parallel_readout", "UNISPEC_V2_PARALLEL_READOUT", _is_agent_par
+            )
+            self.runtime_v2_enable_two_scale_ctx: bool = _opt_bool(
+                "enable_two_scale_ctx", "UNISPEC_V2_TWO_SCALE_CTX", True
+            )
+            self.runtime_v2_far_ctx_window: int = int(
+                opts.get("far_ctx_window", os.environ.get("UNISPEC_V2_FAR_CTX_WINDOW", 64))
+            )
+            self.runtime_v2_enable_dash_carry: bool = _opt_bool(
+                "enable_dash_carry", "UNISPEC_V2_DASH_CARRY", True
+            )
+            self.runtime_v2_hot_vocab_size: int = int(
+                opts.get("hot_vocab_size", os.environ.get("UNISPEC_V2_HOT_VOCAB_SIZE", 2048 if _is_agent_par else 0))
+            )
+            self.runtime_v2_enable_dspruce_shortlist: bool = _opt_bool(
+                "enable_dspruce_shortlist",
+                "UNISPEC_V2_DSPRUCE",
+                bool(_is_agent_par or self.runtime_v2_hot_vocab_size > 0),
+            )
+            self.runtime_v2_enable_draft_bridge_chain: bool = _opt_bool(
+                "enable_draft_bridge_chain", "UNISPEC_V2_DRAFT_BRIDGE", _is_agent_par
+            )
+            self.runtime_v2_enable_speculate_or_learn: bool = _opt_bool(
+                "enable_speculate_or_learn", "UNISPEC_V2_SPECULATE_OR_LEARN", True
+            )
+            self.runtime_v2_enforce_sm_speculate_gate: bool = _opt_bool(
+                "enforce_sm_speculate_gate", "UNISPEC_V2_ENFORCE_SM_SPEC_GATE", _is_agent_par
+            )
+            self.runtime_v2_tenant_isolation_mode: str = str(
+                opts.get(
+                    "tenant_isolation_mode",
+                    os.environ.get("UNISPEC_V2_TENANT_ISOLATION", "per_tenant" if _is_agent_par else "request_local"),
+                )
+                or "request_local"
+            ).strip().lower()
+            self.runtime_v2_trusted_team_mode: bool = _opt_bool(
+                "trusted_team_mode", "UNISPEC_TRUSTED_TEAM_MODE", False
+            )
+            self.runtime_v2_max_lora_adapters: int = max(
+                1,
+                int(opts.get("max_lora_adapters", os.environ.get("UNISPEC_MAX_LORA_ADAPTERS", 16))),
+            )
+            self._target_embedding_safety: dict[str, Any] = {}
+            self._target_embed_cudagraph_safe: bool = False
+            self.runtime_v2_enable_parallel_agent_guard: bool = _opt_bool(
+                "enable_parallel_agent_guard", "UNISPEC_V2_PARALLEL_GUARD", _is_agent_par
+            )
+            self.runtime_v2_fast_bypass_min_speedup: float = float(
+                opts.get("fast_bypass_min_speedup", os.environ.get("UNISPEC_V2_FAST_BYPASS_MIN_SPEEDUP", 1.02))
+            )
+            self.runtime_v2_fast_bypass_probe_interval: int = int(
+                opts.get("fast_bypass_probe_interval", os.environ.get("UNISPEC_V2_FAST_BYPASS_PROBE_INTERVAL", 32))
+            )
+            self.runtime_v2_fast_bypass_max_batch: int = int(
+                opts.get("fast_bypass_max_batch", os.environ.get("UNISPEC_V2_FAST_BYPASS_MAX_BATCH", 32))
+            )
+            self.runtime_v2_fast_bypass_long_ctx_threshold: int = int(
+                opts.get("fast_bypass_long_ctx_threshold", os.environ.get("UNISPEC_V2_FAST_BYPASS_LONG_CTX", 131072))
+            )
+            self.runtime_v2_num_taps: int = max(
+                1,
+                int(opts.get("num_taps", os.environ.get("UNISPEC_V2_NUM_TAPS", 4 if _all_upg else 1))),
+            )
+            self.runtime_v2_tap_layer_ids: tuple[int, ...] | None = _opt_int_tuple("tap_layer_ids", "UNISPEC_V2_TAP_LAYER_IDS")
+            self.runtime_v2_tap_minimum_gap: int = int(
+                opts.get("tap_minimum_gap", os.environ.get("UNISPEC_V2_TAP_MIN_GAP", 1))
+            )
+            self.runtime_v2_tap_bias: str = str(
+                opts.get("tap_bias", os.environ.get("UNISPEC_V2_TAP_BIAS", "uniform")) or "uniform"
+            ).strip().lower()
+            self.runtime_v2_enable_lattice_reranker: bool = _opt_bool(
+                "enable_lattice_reranker", "UNISPEC_V2_LATTICE_RERANKER", False
+            )
+            self.runtime_v2_lattice_candidate_topk: int = int(
+                opts.get("lattice_candidate_topk", os.environ.get("UNISPEC_V2_LATTICE_TOPK", 4))
+            )
+            _raw_tap_max = opts.get("tap_max_tokens", os.environ.get("UNISPEC_V2_TAP_MAX_TOKENS", None))
+            self.runtime_v2_tap_max_tokens: int | None = int(_raw_tap_max) if _raw_tap_max not in (None, "") else None
+            _raw_ctx_w = opts.get(
+                "ctx_window",
+                os.environ.get("UNISPEC_V2_CTX_WINDOW", 128 if _all_upg else (64 if _is_agent_par else None)),
+            )
+            self.runtime_v2_ctx_window: int | None = int(_raw_ctx_w) if _raw_ctx_w not in (None, "", "none") else None
+            self.runtime_v2_dynamic_burst: bool = _opt_bool(
+                "dynamic_burst",
+                "UNISPEC_V2_DYNAMIC_BURST",
+                bool(opts.get("enable_dynamic_copy_ramp", _all_upg)),
+            )
+            self.runtime_v2_k_neural: int | None = (
+                int(opts["k_neural"])
+                if opts.get("k_neural") is not None
+                else (int(os.environ["UNISPEC_V2_K_NEURAL"]) if os.environ.get("UNISPEC_V2_K_NEURAL") else None)
+            )
+            self.runtime_v2_lookup_steps: tuple[int, ...] | None = _opt_int_tuple("lookup_steps", "UNISPEC_V2_LOOKUP_STEPS")
+            self.runtime_v2_copy_lookup_max: int = int(
+                opts.get("copy_lookup_max", os.environ.get("UNISPEC_V2_COPY_LOOKUP_MAX", 112))
+            )
+            self.runtime_v2_copy_lookup_min_match: int = int(
+                opts.get("copy_lookup_min_match", os.environ.get("UNISPEC_V2_COPY_LOOKUP_MIN_MATCH", 3))
+            )
+            self.runtime_v2_copy_lookup_strong_match: int = int(
+                opts.get("copy_lookup_strong_match", os.environ.get("UNISPEC_V2_COPY_LOOKUP_STRONG_MATCH", 12))
+            )
+            self.runtime_v2_copy_lookup_strong_level: int = int(
+                opts.get("copy_lookup_strong_level", os.environ.get("UNISPEC_V2_COPY_LOOKUP_STRONG_LEVEL", 3))
+            )
+            self.runtime_v2_copy_lookup_ramp: int = int(
+                opts.get("copy_lookup_ramp", os.environ.get("UNISPEC_V2_COPY_LOOKUP_RAMP", 2))
+            )
+            self.runtime_v2_copy_lookup_max_match: int = int(
+                opts.get("copy_lookup_max_match", os.environ.get("UNISPEC_V2_COPY_LOOKUP_MAX_MATCH", 32))
+            )
+            _raw_lazy = opts.get("enable_lazy_neural_flush", os.environ.get("UNISPEC_V2_LAZY_FLUSH", None))
+            if isinstance(_raw_lazy, str):
+                _rl = _raw_lazy.strip().lower()
+                self.runtime_v2_lazy_flush: bool | None = True if _rl in ("1", "true", "yes") else (False if _rl in ("0", "false", "no") else None)
+            else:
+                self.runtime_v2_lazy_flush = bool(_raw_lazy) if _raw_lazy is not None else None
+            self.runtime_v2_verify_cost_k: bool = _opt_bool(
+                "enable_verify_cost_k", "UNISPEC_V2_VERIFY_COST_K", bool(_all_upg or _is_agent_par)
+            )
+            _raw_vc_max_t = opts.get("verify_cost_max_t", os.environ.get("UNISPEC_V2_VERIFY_COST_MAX_T", None))
+            self.runtime_v2_verify_cost_max_t: int | None = int(_raw_vc_max_t) if _raw_vc_max_t not in (None, "") else None
+            self.runtime_v2_draft_cost_ms: float = float(
+                opts.get("draft_cost_ms", os.environ.get("UNISPEC_V2_DRAFT_COST_MS", 0.45))
+            )
+            self.runtime_v2_verify_conf_pow: float = float(
+                opts.get("verify_conf_pow", os.environ.get("UNISPEC_V2_VERIFY_CONF_POW", 1.60))
+            )
+            self.runtime_v2_enable_roofline_guard: bool = _opt_bool(
+                "enable_roofline_guard", "UNISPEC_V2_ROOFLINE_GUARD", bool(_all_upg or _is_agent_par)
+            )
+            self.runtime_v2_roofline_margin: float = float(
+                opts.get("roofline_margin", os.environ.get("UNISPEC_V2_ROOFLINE_MARGIN", 1.02 if _is_agent_par else 1.03))
+            )
+            self.runtime_v2_roofline_min_samples: int = int(
+                opts.get("roofline_min_samples", os.environ.get("UNISPEC_V2_ROOFLINE_MIN_SAMPLES", 8))
+            )
+            self.runtime_v2_roofline_probe_interval: int = int(
+                opts.get("roofline_probe_interval", os.environ.get("UNISPEC_V2_ROOFLINE_PROBE_INTERVAL", 32))
+            )
+            self.runtime_v2_roofline_min_ema_count: int = int(
+                opts.get("roofline_min_ema_count", os.environ.get("UNISPEC_V2_ROOFLINE_MIN_EMA", 64))
+            )
+            self.runtime_v2_roofline_buckets: tuple[int, ...] | None = _opt_int_tuple("roofline_buckets", "UNISPEC_V2_ROOFLINE_BUCKETS")
+            self.runtime_v2_shadow_observe_every_n: int = int(
+                opts.get("shadow_observe_every_n", os.environ.get("UNISPEC_V2_SHADOW_OBSERVE_EVERY_N", 0 if _is_ent else 8))
+            )
+            self.runtime_v2_shadow_observe_rows: int = int(
+                opts.get("shadow_observe_rows", os.environ.get("UNISPEC_V2_SHADOW_OBSERVE_ROWS", 4))
+            )
+            self.runtime_v2_all_accepted_hidden: bool = _opt_bool("all_accepted_hidden", "UNISPEC_V2_ALL_ACCEPTED_HIDDEN", True)
+            # Replay / AsyncAdapterTrainer options
+            self.runtime_v2_replay_opts: dict[str, Any] = {
+                "train_only_on_finish": _opt_bool("train_only_on_finish", "UNISPEC_V2_TRAIN_ONLY_ON_FINISH", False),
+                "lr": float(opts.get("replay_lr", os.environ.get("UNISPEC_V2_REPLAY_LR", 1e-3))),
+                "batch_size": int(opts.get("replay_batch_size", os.environ.get("UNISPEC_V2_REPLAY_BATCH_SIZE", 64))),
+                "fifo_cap": int(opts.get("replay_fifo_cap", os.environ.get("UNISPEC_V2_REPLAY_FIFO_CAP", 8192 if _is_ent else 4096))),
+                "reservoir_cap": int(opts.get("replay_reservoir_cap", os.environ.get("UNISPEC_V2_REPLAY_RESERVOIR_CAP", 4096 if _is_ent else 2048))),
+                "train_every_ingests": int(opts.get("train_every_ingests", os.environ.get("UNISPEC_V2_TRAIN_EVERY_INGESTS", 8))),
+                "train_steps_per_job": int(opts.get("train_steps_per_job", os.environ.get("UNISPEC_V2_TRAIN_STEPS_PER_JOB", 16))),
+                "enable_gear2_w2_lora": _opt_bool("enable_gear2_w2_lora", "UNISPEC_V2_GEAR2_LORA", True),
+                "max_train_batch": int(
+                    opts.get(
+                        "max_train_batch",
+                        os.environ.get("UNISPEC_V2_MAX_TRAIN_BATCH", 64 if _is_ent else (16 if _is_agent_par else 0)),
+                    )
+                ),
+                "buf_h_mode": str(
+                    opts.get("buf_h_mode", os.environ.get("UNISPEC_V2_BUF_H_MODE", "bf16")) or "bf16"
+                ).strip().lower(),
+                "ctx_replay_cap": (
+                    int(opts["ctx_replay_cap"])
+                    if opts.get("ctx_replay_cap") is not None
+                    else (int(os.environ["UNISPEC_V2_CTX_REPLAY_CAP"]) if os.environ.get("UNISPEC_V2_CTX_REPLAY_CAP") else None)
+                ),
+                "min_decode_steps_between_trains": int(
+                    opts.get("min_decode_steps_between_trains", os.environ.get("UNISPEC_V2_MIN_DECODE_STEPS_BETWEEN_TRAINS", 8))
+                ),
+                "high_batch_throttle_threshold": int(
+                    opts.get("high_batch_throttle_threshold", os.environ.get("UNISPEC_V2_HIGH_BATCH_THROTTLE", 32))
+                ),
+                "per_position_loss_weight": str(
+                    opts.get("per_position_loss_weight", os.environ.get("UNISPEC_V2_POS_LOSS_WEIGHT", "uniform")) or "uniform"
+                ).strip().lower(),
+                "dpace_alpha": float(
+                    opts.get("dpace_alpha", os.environ.get("UNISPEC_V2_DPACE_ALPHA", 0.5))
+                ),
+                "loss_gamma": float(
+                    opts.get("loss_gamma", os.environ.get("UNISPEC_V2_LOSS_GAMMA", 4.0))
+                ),
+                "loss_normalization": str(
+                    opts.get("loss_normalization", os.environ.get("UNISPEC_V2_LOSS_NORM", "valid_token_count")) or "valid_token_count"
+                ).strip().lower(),
+                "selector_miss_policy": str(
+                    opts.get("selector_miss_policy", os.environ.get("UNISPEC_V2_SELECTOR_MISS_POLICY", "strict")) or "strict"
+                ).strip().lower(),
+                "optimizer": str(
+                    opts.get("optimizer", os.environ.get("UNISPEC_V2_OPTIMIZER", "adamw")) or "adamw"
+                ).strip().lower(),
+                "quantized_verifier_mode": _opt_bool(
+                    "quantized_verifier_mode", "UNISPEC_V2_QUANTIZED_VERIFIER", False
+                ),
+                "anneal_start_step": int(
+                    opts.get("anneal_start_step", os.environ.get("UNISPEC_V2_ANNEAL_START_STEP", 0))
+                ),
+                "anneal_lr_factor": float(
+                    opts.get("anneal_lr_factor", os.environ.get("UNISPEC_V2_ANNEAL_LR_FACTOR", 0.1))
+                ),
+                "max_lora_adapters": int(self.runtime_v2_max_lora_adapters),
+            }
+            self._v2_multi_tap: Any = None
+            self._v2_last_step_ts: float | None = None
+            self._v2_prev_step_b: int = 0
+            self._v2_prev_step_k: int = 0
+            self._v2_prev_step_prefill: bool = False
+            self._v2_prev_step_tokens: int = 0
             self._v2_stats_path: str | None = opts.get("v2_stats_json") or os.environ.get("UNISPEC_V2_STATS_JSON") or None
             self._v2_shim: Any = None
 
@@ -1684,8 +2361,11 @@ def _make_base_speculator_subclass() -> type:
             )
             self._online_session: Any = None
             self._observed_adapter_keys: set[int] = set()
+            # runtime_v2 routes concurrent LoRAs through an LRU-bounded per-`lora_id` adapter bank
+            # (never freezing online adaptation to one static state even when `max_loras > 1`!).
             self._multi_tenant_adapter_frozen: bool = bool(
-                getattr(vllm_config, "lora_config", None) is not None
+                (not self.use_runtime_v2)
+                and getattr(vllm_config, "lora_config", None) is not None
                 and int(getattr(getattr(vllm_config, "lora_config", None), "max_loras", 1) or 1) > 1
             )
             self.bh_lm_weight_view: torch.Tensor | None = None
@@ -1790,7 +2470,15 @@ def _make_base_speculator_subclass() -> type:
                 self._load_universal_header_weights()
 
             if self.stats_json_path:
-                atexit.register(self._flush_stats)
+                _spec_ref = weakref.ref(self)
+
+                def _atexit_flush() -> None:
+                    inst = _spec_ref()
+                    if inst is not None:
+                        inst._flush_stats()
+
+                self._atexit_flush_cb = _atexit_flush
+                atexit.register(_atexit_flush)
 
         def _init_shm_ring(self) -> None:
             if not self.shm_verify_path or self.shm_ring is not None:
@@ -2072,9 +2760,13 @@ def _make_base_speculator_subclass() -> type:
                 )
                 self.bh_bridge = br
                 self.bh_lm_weight_view = lm_weight_view if tp_size <= 1 else None
-                self.target_embed_module = emb_leaf
+                _, emb_rep_bh = inspect_target_embedding_safety(target_model, expected_device=self.device)
+                self._target_embedding_safety = emb_rep_bh
+                self._target_embed_cudagraph_safe = bool(emb_rep_bh.get("legacy_embed_cudagraph_safe", False))
+                self.stats["target_embedding_safety"] = dict(emb_rep_bh)
+                self.target_embed_module = emb_leaf if self._target_embed_cudagraph_safe else None
                 self.target_embed_w = _extract_raw_gpu_embed_weight(
-                    target_model, vocab_size=global_vocab_size, hidden_size=hidden_size
+                    target_model, vocab_size=global_vocab_size, hidden_size=hidden_size, expected_device=self.device
                 )
                 if self.bh_lm_weight_view is None and (not is_tied) and w_up_projector is not None:
                     self.bh_u_table = w_up_projector(br["pi_out_unit"].float()).to(
@@ -2149,13 +2841,22 @@ def _make_base_speculator_subclass() -> type:
             )
             emb_scale = float(getattr(emb_leaf, "embed_scale", 1.0) or 1.0)
             self.target_embed_scale = emb_scale if emb_scale > 0.0 else 1.0
+            _, emb_rep_af = inspect_target_embedding_safety(target_model, expected_device=self.device)
+            self._target_embedding_safety = emb_rep_af
+            self._target_embed_cudagraph_safe = bool(emb_rep_af.get("legacy_embed_cudagraph_safe", False))
+            self.stats["target_embedding_safety"] = dict(emb_rep_af)
             if is_tied:
                 embed_anchor_rows = lm_anchor_rows
             else:
-                raw_emb_s = emb_leaf(t_ids_gpu)
-                if self.target_embed_scale != 1.0:
-                    raw_emb_s = raw_emb_s / self.target_embed_scale
-                embed_anchor_rows = raw_emb_s.to(device=self.device, dtype=torch.bfloat16)
+                emb_w_dev = emb_w.device if isinstance(emb_w, torch.Tensor) else self.device
+                if emb_w_dev.type == "meta":
+                    embed_anchor_rows = lm_anchor_rows
+                else:
+                    t_ids_for_emb = t_ids_gpu.to(device=emb_w_dev) if emb_w_dev != t_ids_gpu.device else t_ids_gpu
+                    raw_emb_s = emb_leaf(t_ids_for_emb)
+                    if self.target_embed_scale != 1.0:
+                        raw_emb_s = raw_emb_s / self.target_embed_scale
+                    embed_anchor_rows = raw_emb_s.to(device=self.device, dtype=torch.bfloat16)
 
             self.bridge = solve_analytical_mount_bridge(
                 frame,
@@ -2174,7 +2875,7 @@ def _make_base_speculator_subclass() -> type:
                 tp_world_size=tp_size,
                 tp_group=tp_pg,
                 device=self.device,
-                build_gpu_embed_proj=False,
+                build_gpu_embed_proj=(not self._target_embed_cudagraph_safe),
                 lm_anchor_rows=lm_anchor_rows,
                 embed_anchor_rows=embed_anchor_rows,
                 w_up_projector=w_up_projector,
@@ -2197,11 +2898,12 @@ def _make_base_speculator_subclass() -> type:
             if used_probe and self.device.type == "cuda":
                 torch.cuda.empty_cache()
 
-            self.target_embed_module = emb_leaf
+            self.target_embed_module = emb_leaf if self._target_embed_cudagraph_safe else None
             self.target_embed_w = _extract_raw_gpu_embed_weight(
                 target_model,
                 vocab_size=global_vocab_size,
                 hidden_size=hidden_size,
+                expected_device=self.device,
             )
             self._graph_pool.clear()
             self._fused_b1_graphs.clear()
@@ -2308,15 +3010,20 @@ def _make_base_speculator_subclass() -> type:
             self.stats["mount_key"] = self.mount_key
 
         def attach_target_embed_weight(self, target_model: Any) -> bool:
-            """Bind live GPU `target_model.get_input_embeddings().weight` (`0 B` extra VRAM)."""
-            if self.bridge is None:
+            """Bind live GPU `target_model.get_input_embeddings().weight` (`0 B` extra VRAM) ONLY when unquantized & GPU-resident."""
+            _, emb_rep = inspect_target_embedding_safety(target_model, expected_device=self.device)
+            self._target_embedding_safety = emb_rep
+            self._target_embed_cudagraph_safe = bool(emb_rep.get("legacy_embed_cudagraph_safe", False))
+            self.stats["target_embedding_safety"] = dict(emb_rep)
+            if self.bridge is None or not self._target_embed_cudagraph_safe:
                 return False
             w = _extract_raw_gpu_embed_weight(
                 target_model,
                 vocab_size=self.bridge.vocab_size,
                 hidden_size=self.bridge.target_hidden_size,
+                expected_device=self.device,
             )
-            if w is None or w.device != self.device:
+            if w is None or not _devices_compatible(w.device, self.device):
                 return False
             self.target_embed_w = w
             self._graph_pool.clear()  # Ensure future CUDA graphs capture live GPU embed pointer
@@ -2379,20 +3086,31 @@ def _make_base_speculator_subclass() -> type:
                                 k_win = spec_ref.num_speculative_steps + 1
                                 n_take = min(n_r, 4)
                                 starts = cu[:n_take].to(device=logits.device, dtype=torch.long)
+                                ends = cu[1 : n_take + 1].to(device=logits.device, dtype=torch.long)
                                 offs = torch.arange(k_win, device=logits.device, dtype=torch.long).unsqueeze(0)
-                                row_idx = (starts.unsqueeze(1) + offs).clamp(0, logits.shape[0] - 1)
+                                raw_idx = starts.unsqueeze(1) + offs
+                                # Clamp strictly within each request's `[starts[i], ends[i])` to prevent cross-request logit bleed!
+                                valid_pos = (raw_idx < ends.unsqueeze(1)) & (ends.unsqueeze(1) > starts.unsqueeze(1))
+                                max_row_per_req = (ends - 1).clamp(min=0, max=logits.shape[0] - 1).unsqueeze(1)
+                                row_idx = torch.minimum(raw_idx.clamp(min=0, max=logits.shape[0] - 1), max_row_per_req)
                                 sel_logits = logits.index_select(0, row_idx.reshape(-1)).view(n_take, k_win, -1)
                                 kk = min(16, int(sel_logits.shape[-1]))
-                                top_v, top_ids = torch.topk(sel_logits.detach(), k=kk, dim=-1)
-                                top_lp = F.log_softmax(top_v.float(), dim=-1)
+                                sel_f32 = sel_logits.detach().float()
+                                # Exact full-vocab log-sum-exp normalization (preserves tail mass outside top-16!)
+                                full_lse = torch.logsumexp(sel_f32, dim=-1, keepdim=True)
+                                top_v, top_ids = torch.topk(sel_f32, k=kk, dim=-1)
+                                top_lp = top_v - full_lse
+                                # Mask out-of-range positions (`raw_idx >= ends[i]`) cleanly so Soft-KL ignores them
+                                top_ids = torch.where(valid_pos.unsqueeze(-1), top_ids.to(dtype=torch.int32), torch.full_like(top_ids, -1, dtype=torch.int32))
+                                top_lp = torch.where(valid_pos.unsqueeze(-1), top_lp.to(dtype=torch.bfloat16), torch.full_like(top_lp, -20.0, dtype=torch.bfloat16))
                                 if n_take == n_r:
-                                    spec_ref._v2_shim._pending_topk_ids = top_ids.to(dtype=torch.int32)
-                                    spec_ref._v2_shim._pending_topk_lp = top_lp.to(dtype=torch.bfloat16)
+                                    spec_ref._v2_shim._pending_topk_ids = top_ids
+                                    spec_ref._v2_shim._pending_topk_lp = top_lp
                                 else:
                                     pad_ids = torch.full((n_r, k_win, kk), -1, dtype=torch.int32, device=logits.device)
-                                    pad_lp = torch.zeros((n_r, k_win, kk), dtype=torch.bfloat16, device=logits.device)
-                                    pad_ids[:n_take].copy_(top_ids.to(dtype=torch.int32))
-                                    pad_lp[:n_take].copy_(top_lp.to(dtype=torch.bfloat16))
+                                    pad_lp = torch.full((n_r, k_win, kk), -20.0, dtype=torch.bfloat16, device=logits.device)
+                                    pad_ids[:n_take].copy_(top_ids)
+                                    pad_lp[:n_take].copy_(top_lp)
                                     spec_ref._v2_shim._pending_topk_ids = pad_ids
                                     spec_ref._v2_shim._pending_topk_lp = pad_lp
                     except Exception:
@@ -2406,6 +3124,30 @@ def _make_base_speculator_subclass() -> type:
             rejection_sampler._unispec_v2_hooked = True
             logger.info("UniSpec runtime_v2 installed worker-side GPU top16 rejection_sampler tap.")
             return True
+
+        def verify_v2_drafts_dspruce(
+            self,
+            verify_logits: torch.Tensor,
+            drafted_tokens: Sequence[int],
+            *,
+            temperature: float = 0.7,
+            batch_row: int = 0,
+            generator: torch.Generator | None = None,
+        ) -> tuple[list[int], int]:
+            """Lossless `T > 0` verification using live `DSpruce` exact shortlist `q(d)` from `runtime_v2`."""
+            if self._v2_shim is None:
+                from unispec.engines.hf_shim import HFUniSpecShim
+
+                return HFUniSpecShim.verify_draft_tokens_lossless(
+                    verify_logits, drafted_tokens, temperature=float(temperature), generator=generator
+                )
+            return self._v2_shim.runtime.verify_drafts_dspruce(
+                verify_logits,
+                drafted_tokens,
+                temperature=float(temperature),
+                batch_row=batch_row,
+                generator=generator,
+            )
 
         def install_rejection_sampler_hook(self, rejection_sampler: Any) -> bool:
             """Wrap `rejection_sampler.__call__` to log BOTH accepted and rejected draft positions
@@ -2469,30 +3211,62 @@ def _make_base_speculator_subclass() -> type:
 
                 gate_ks = spec_ref._last_binary_gate_k_per_req
                 spec_ref._last_binary_gate_k_per_req = None
+                is_capturing = draft_tokens.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
                 if getattr(input_batch, "has_structured_output_reqs", False):
                     if gate_ks is not None and all(int(k) == 0 for k in gate_ks):
                         orig_set(input_batch, draft_tokens[:, :0])
                         return
-                    orig_set(input_batch, draft_tokens)
+                    orig_set(input_batch, draft_tokens.clamp(min=0))
                     return
+                # P0: Never let `-1` abstentions (chunked prefill, slot overflow, alpha breaker, bypass,
+                # knapsack, or dynamic burst) silently become bogus token ID `0` on CPU OR CUDA!
+                if (
+                    draft_tokens.ndim >= 2
+                    and draft_tokens.numel() > 0
+                    and not is_capturing
+                    and (draft_tokens.device.type != "cuda" or int(torch.cuda.get_sync_debug_mode()) == 0)
+                ):
+                    spec_ref._v2_has_dynamic_k_gpu = False
+                    if bool((draft_tokens < 0).any().item()):
+                        valid_ks = (draft_tokens >= 0).sum(dim=1).to(dtype=torch.int32).tolist()
+                        if gate_ks is not None and len(gate_ks) == len(valid_ks):
+                            gate_ks = [min(int(g), int(v)) for g, v in zip(gate_ks, valid_ks)]
+                        else:
+                            gate_ks = valid_ks
+                safe_dt = draft_tokens.clamp(min=0) if draft_tokens.ndim >= 2 else draft_tokens
+                # Sanitize `req_states.draft_tokens` in-place so paths that bypass the scheduler
+                # (e.g. vLLM `warmup_kernels` feeding `req_states.draft_tokens` directly into `embed_tokens`)
+                # NEVER pass `-1` into `embed_tokens` while `dmap` still enforces exact `k_bin` widths!
+                rs_ref = getattr(spec_ref, "req_states", None)
+                rs_dt = getattr(rs_ref, "draft_tokens", None) if rs_ref is not None else None
+                im_ib = getattr(input_batch, "idx_mapping", None)
+                if isinstance(rs_dt, torch.Tensor) and isinstance(im_ib, torch.Tensor) and im_ib.numel() > 0:
+                    idx_s = im_ib.to(device=rs_dt.device, dtype=torch.long)
+                    v_lim = max(0, int(getattr(spec_ref, "_v2_vocab_lim", 0) or getattr(spec_ref, "vocab_size", 0) or 0) - 1)
+                    if v_lim > 0:
+                        rs_dt[idx_s] = rs_dt[idx_s].clamp(0, v_lim)
+                    else:
+                        rs_dt[idx_s] = rs_dt[idx_s].clamp(min=0)
                 if (
                     gate_ks is not None
                     and len(gate_ks) == len(input_batch.req_ids)
                 ):
-                    if all(int(k) == 0 for k in gate_ks):
-                        orig_set(input_batch, draft_tokens[:, :0])
+                    max_w = int(safe_dt.shape[1]) if safe_dt.ndim >= 2 else 0
+                    clamped_ks = [max(0, min(int(k), max_w)) for k in gate_ks]
+                    if all(k == 0 for k in clamped_ks):
+                        orig_set(input_batch, safe_dt[:, :0])
                     else:
-                        orig_set(input_batch, draft_tokens)
+                        orig_set(input_batch, safe_dt)
                     if hasattr(draft_tokens_handler, "_draft_tokens_by_req"):
                         dmap = draft_tokens_handler._draft_tokens_by_req
-                        for req_id, k_bin in zip(input_batch.req_ids, gate_ks):
+                        for req_id, k_bin in zip(input_batch.req_ids, clamped_ks):
                             cur_v = dmap.get(req_id)
-                            if isinstance(cur_v, list):
-                                dmap[req_id] = cur_v[: int(k_bin)]
+                            if isinstance(cur_v, list) or hasattr(cur_v, "__getitem__"):
+                                dmap[req_id] = cur_v[:k_bin]
                             else:
-                                dmap[req_id] = int(k_bin)
+                                dmap[req_id] = k_bin
                     return
-                orig_set(input_batch, draft_tokens)
+                orig_set(input_batch, safe_dt)
 
             draft_tokens_handler.set_draft_tokens = _wrapped_set_draft_tokens
             draft_tokens_handler._unispec_gate_hooked = True
@@ -2511,7 +3285,7 @@ def _make_base_speculator_subclass() -> type:
             self._runner_ref = runner
             if self.use_runtime_v2:
                 from unispec.engines.vllm_shim import VllmUniSpecShim
-                from unispec.runtime import ReplayConfig, RuntimeConfig
+                from unispec.runtime import Core1DS2Config, ReplayConfig, RuntimeConfig
 
                 model_cfg = getattr(self.vllm_config, "model_config", None) if self.vllm_config is not None else None
                 hf_txt = getattr(model_cfg, "hf_text_config", None) if model_cfg is not None else None
@@ -2521,24 +3295,203 @@ def _make_base_speculator_subclass() -> type:
                     from transformers import AutoTokenizer
 
                     tok = AutoTokenizer.from_pretrained(getattr(model_cfg, "tokenizer", getattr(model_cfg, "model", "")), trust_remote_code=True)
-                k_cap_vals = tuple(sorted({1, 2, 3, int(self.num_speculative_steps)}))
-                rcfg = RuntimeConfig(
-                    max_slots=max(256, int(self.max_num_reqs)),
-                    max_draft_batch=self.runtime_v2_max_draft_batch,
-                    enable_cuda_graphs=True,
-                    eager_capture_on_mount=True,
-                    eager_capture_k=self.num_speculative_steps,
-                    eager_capture_k_values=k_cap_vals,
-                    adapter_cache_dir=self.runtime_v2_adapter_cache_dir,
-                    replay=ReplayConfig(train_only_on_finish=False, lr=1e-3, batch_size=64, fifo_cap=4096, reservoir_cap=2048, train_every_ingests=8, train_steps_per_job=16),
-                    alpha_min=0.0,
-                    enable_knapsack=self.runtime_v2_enable_knapsack,
-                    m_budget=self.runtime_v2_m_budget,
-                    knapsack_min_marginal_gain=self.runtime_v2_min_marginal_gain,
-                    moe_spare_ratio=self.runtime_v2_moe_spare_ratio,
-                    device=str(self.device),
+                if self.runtime_v2_dynamic_burst:
+                    k_n_cap = (
+                        min(int(self.runtime_v2_k_neural), int(self.num_speculative_steps))
+                        if self.runtime_v2_k_neural is not None
+                        else min(4, int(self.num_speculative_steps))
+                    )
+                    k_cap_vals = (max(1, k_n_cap),)
+                else:
+                    k_cap_vals = tuple(sorted({1, 2, 3, int(self.num_speculative_steps)}))
+                actual_taps = 1
+                self._v2_multi_tap = None
+                if self.runtime_v2_num_taps > 1 and target_model is not None and h_dim is not None and h_dim > 0:
+                    from unispec.hooks.multilayer_tap import StaticMultiLayerTapBuffer
+
+                    sched_cfg = getattr(self.vllm_config, "scheduler_config", None) if self.vllm_config is not None else None
+                    max_bt = int(getattr(sched_cfg, "max_num_batched_tokens", 2048) or 2048)
+                    tap_max_toks = (
+                        int(self.runtime_v2_tap_max_tokens)
+                        if self.runtime_v2_tap_max_tokens is not None
+                        else max(2048, max_bt)
+                    )
+                    m_dtype = getattr(model_cfg, "dtype", torch.bfloat16) if model_cfg is not None else torch.bfloat16
+                    if not isinstance(m_dtype, torch.dtype):
+                        m_dtype = torch.bfloat16
+                    tap_buf = StaticMultiLayerTapBuffer(
+                        target_model,
+                        hidden_size=h_dim,
+                        max_tokens=tap_max_toks,
+                        num_taps=self.runtime_v2_num_taps,
+                        hf_text_config=hf_txt,
+                        tap_layer_ids=self.runtime_v2_tap_layer_ids,
+                        minimum_gap=self.runtime_v2_tap_minimum_gap,
+                        tap_bias=self.runtime_v2_tap_bias,
+                        device=self.device,
+                        dtype=m_dtype,
+                    )
+                    if tap_buf.num_taps > 1:
+                        self._v2_multi_tap = tap_buf
+                        actual_taps = int(tap_buf.num_taps)
+                    else:
+                        tap_buf.remove()
+                # Detect recurrent/hybrid target & vLLM CUDA-graph capture ceiling (#1292/#1326/#1365)
+                is_recurrent_tgt = bool(
+                    self._v2_multi_tap is not None and getattr(self._v2_multi_tap.plan, "has_recurrent_layers", False)
                 )
+                if not is_recurrent_tgt and target_model is not None and hasattr(target_model, "modules"):
+                    try:
+                        for _m in target_model.modules():
+                            _cn = type(_m).__name__.lower()
+                            if any(_t in _cn for _t in ("gateddeltanet", "shortconv", "mambamixer", "kimidelt", "linearattn")):
+                                is_recurrent_tgt = True
+                                break
+                    except Exception:
+                        pass
+                comp_cfg = getattr(self.vllm_config, "compilation_config", None) if self.vllm_config is not None else None
+                vllm_max_cg_cap: int | None = None
+                vllm_cg_sizes: tuple[int, ...] | None = None
+                if comp_cfg is not None:
+                    cap_sz = getattr(comp_cfg, "max_cudagraph_capture_size", None)
+                    cap_list = getattr(comp_cfg, "cudagraph_capture_sizes", None)
+                    if cap_list:
+                        vllm_cg_sizes = tuple(sorted(int(x) for x in cap_list if int(x) > 0))
+                        vllm_max_cg_cap = int(max(vllm_cg_sizes))
+                    elif cap_sz:
+                        vllm_max_cg_cap = int(cap_sz)
+                v2_moe_num_experts = int(
+                    getattr(hf_txt, "num_experts", None)
+                    or getattr(hf_txt, "num_local_experts", None)
+                    or getattr(hf_txt, "n_routed_experts", None)
+                    or 0
+                ) if hf_txt is not None else 0
+                v2_moe_top_k = int(
+                    getattr(hf_txt, "num_experts_per_tok", None)
+                    or getattr(hf_txt, "top_k", None)
+                    or 0
+                ) if hf_txt is not None else 0
+                need_cg_cap = int(self.max_num_reqs) * (int(self.num_speculative_steps) + 1)
+                if vllm_max_cg_cap is not None and vllm_max_cg_cap < need_cg_cap:
+                    logger.warning(
+                        "UniSpec vLLM CUDA-graph capture cap (%d) < max_num_seqs*(K+1) (%d): high-concurrency "
+                        "verify/mixed-prefill steps will fall back to eager (Speculators #1292/#1365). "
+                        "Use recommended_vllm_compilation_config(max_num_seqs=%d, num_speculative_tokens=%d).",
+                        vllm_max_cg_cap,
+                        need_cg_cap,
+                        int(self.max_num_reqs),
+                        int(self.num_speculative_steps),
+                    )
+                resolved_max_slots = max(
+                    int(self.max_num_reqs),
+                    int(self.runtime_v2_max_slots) if self.runtime_v2_max_slots is not None else 256,
+                )
+                if self.runtime_v2_graph_buckets is not None:
+                    resolved_graph_buckets = self.runtime_v2_graph_buckets
+                else:
+                    # Auto-scale powers-of-2 CUDA graph buckets up to `max_draft_batch` (local 1..128 -> enterprise 1..512+)
+                    gb_list: list[int] = []
+                    cur_b = 1
+                    cap_b = max(1, int(self.runtime_v2_max_draft_batch))
+                    while cur_b < cap_b:
+                        gb_list.append(cur_b)
+                        cur_b *= 2
+                    gb_list.append(cap_b)
+                    resolved_graph_buckets = tuple(gb_list)
+                resolved_vc_max_t = (
+                    int(self.runtime_v2_verify_cost_max_t)
+                    if self.runtime_v2_verify_cost_max_t is not None
+                    else max(16, int(self.num_speculative_steps) + 1)
+                )
+                core_cfg_v2 = Core1DS2Config(
+                    hot_vocab_size=int(self.runtime_v2_hot_vocab_size),
+                    enable_parallel_head=bool(self.runtime_v2_enable_parallel_readout),
+                    far_ctx_window=int(self.runtime_v2_far_ctx_window),
+                )
+                rcfg_kwargs: dict[str, Any] = {
+                    "core": core_cfg_v2,
+                    "profile": self.runtime_v2_profile,
+                    "max_slots": resolved_max_slots,
+                    "history_window": self.runtime_v2_history_window,
+                    "prompt_s2_warmup_tokens": self.runtime_v2_prompt_s2_warmup_tokens,
+                    "max_draft_batch": self.runtime_v2_max_draft_batch,
+                    "graph_buckets": resolved_graph_buckets,
+                    "enable_tier1": self.runtime_v2_enable_tier1,
+                    "tier1_max_ngram": self.runtime_v2_tier1_max_ngram,
+                    "num_taps": actual_taps,
+                    "ctx_window": self.runtime_v2_ctx_window,
+                    "tenant_isolation_mode": self.runtime_v2_tenant_isolation_mode,
+                    "trusted_team_mode": self.runtime_v2_trusted_team_mode,
+                    "max_lora_adapters": self.runtime_v2_max_lora_adapters,
+                    "enable_prefill_ridge_warmstart": self.runtime_v2_enable_prefill_ridge_warmstart,
+                    "enable_parallel_readout": self.runtime_v2_enable_parallel_readout,
+                    "enable_two_scale_ctx": self.runtime_v2_enable_two_scale_ctx,
+                    "enable_dash_carry": self.runtime_v2_enable_dash_carry,
+                    "enable_dspruce_shortlist": self.runtime_v2_enable_dspruce_shortlist,
+                    "enable_draft_bridge_chain": self.runtime_v2_enable_draft_bridge_chain,
+                    "enable_speculate_or_learn": self.runtime_v2_enable_speculate_or_learn,
+                    "enforce_sm_speculate_gate": self.runtime_v2_enforce_sm_speculate_gate,
+                    "enable_parallel_agent_guard": self.runtime_v2_enable_parallel_agent_guard,
+                    "fast_bypass_min_speedup": self.runtime_v2_fast_bypass_min_speedup,
+                    "fast_bypass_probe_interval": self.runtime_v2_fast_bypass_probe_interval,
+                    "fast_bypass_max_batch": self.runtime_v2_fast_bypass_max_batch,
+                    "fast_bypass_long_ctx_threshold": self.runtime_v2_fast_bypass_long_ctx_threshold,
+                    "enable_dynamic_copy_ramp": self.runtime_v2_dynamic_burst,
+                    "copy_lookup_max": self.runtime_v2_copy_lookup_max,
+                    "copy_lookup_min_match": self.runtime_v2_copy_lookup_min_match,
+                    "copy_lookup_strong_match": self.runtime_v2_copy_lookup_strong_match,
+                    "copy_lookup_strong_level": self.runtime_v2_copy_lookup_strong_level,
+                    "copy_lookup_ramp": self.runtime_v2_copy_lookup_ramp,
+                    "copy_lookup_max_match": self.runtime_v2_copy_lookup_max_match,
+                    "enable_lazy_neural_flush": self.runtime_v2_lazy_flush,
+                    "enable_verify_cost_k": self.runtime_v2_verify_cost_k,
+                    "verify_cost_max_t": resolved_vc_max_t,
+                    "draft_cost_ms": self.runtime_v2_draft_cost_ms,
+                    "verify_conf_pow": self.runtime_v2_verify_conf_pow,
+                    "is_recurrent_target": is_recurrent_tgt,
+                    "max_cudagraph_capture_size": vllm_max_cg_cap,
+                    "moe_num_experts": v2_moe_num_experts,
+                    "moe_top_k": v2_moe_top_k,
+                    "cudagraph_capture_sizes": vllm_cg_sizes,
+                    "enable_lattice_reranker": self.runtime_v2_enable_lattice_reranker,
+                    "lattice_candidate_topk": self.runtime_v2_lattice_candidate_topk,
+                    "enable_roofline_guard": self.runtime_v2_enable_roofline_guard,
+                    "roofline_margin": self.runtime_v2_roofline_margin,
+                    "roofline_min_samples": self.runtime_v2_roofline_min_samples,
+                    "roofline_probe_interval": self.runtime_v2_roofline_probe_interval,
+                    "roofline_min_ema_count": self.runtime_v2_roofline_min_ema_count,
+                    "use_native_cuda_batch": self.runtime_v2_use_native_cuda_batch,
+                    "enable_cuda_graphs": self.runtime_v2_enable_cuda_graphs,
+                    "eager_capture_on_mount": self.runtime_v2_eager_capture_on_mount,
+                    "eager_capture_k": min(4, int(self.num_speculative_steps)) if self.runtime_v2_dynamic_burst else self.num_speculative_steps,
+                    "eager_capture_k_values": k_cap_vals,
+                    "enable_online_training": self.runtime_v2_enable_online_training,
+                    "adapter_cache_dir": self.runtime_v2_adapter_cache_dir,
+                    "replay": ReplayConfig(**self.runtime_v2_replay_opts),
+                    "alpha_min": self.runtime_v2_alpha_min,
+                    "probe_interval": self.runtime_v2_probe_interval,
+                    "probe_k": self.runtime_v2_probe_k,
+                    "enable_knapsack": self.runtime_v2_enable_knapsack,
+                    "m_budget": self.runtime_v2_m_budget,
+                    "knapsack_min_marginal_gain": self.runtime_v2_min_marginal_gain,
+                    "moe_spare_ratio": self.runtime_v2_moe_spare_ratio,
+                    "device": str(self.device),
+                }
+                if self.runtime_v2_lookup_steps is not None:
+                    rcfg_kwargs["lookup_steps"] = self.runtime_v2_lookup_steps
+                if self.runtime_v2_roofline_buckets is not None:
+                    rcfg_kwargs["roofline_buckets"] = self.runtime_v2_roofline_buckets
+                rcfg = RuntimeConfig(**rcfg_kwargs)
                 self._v2_shim = VllmUniSpecShim(cfg=rcfg)
+                self._v2_bypass_buf: torch.Tensor = torch.zeros(
+                    (max(1, resolved_max_slots), max(1, int(self.num_speculative_steps))),
+                    dtype=torch.long,
+                    device=self.device,
+                )
+                self._v2_bypass_slices: dict[tuple[int, int], torch.Tensor] = {}
+                self._v2_bypass_zero_ks: dict[int, list[int]] = {}
+                self._v2_last_bypass_reason: str = "ok"
+                self.last_dspruce_state: dict[str, torch.Tensor] | None = None
                 self._v2_first_real_req_ema: int | None = None
                 self._v2_warmed_rids: set[Any] = set()
                 self._v2_prof_calls: int = 0
@@ -2548,14 +3501,22 @@ def _make_base_speculator_subclass() -> type:
                 tp_size_v2 = int(getattr(par_cfg, "tensor_parallel_size", 1) or 1)
                 tp_pg_v2 = _resolve_tp_process_group(None, tp_size_v2)
                 model_id_v2 = str(getattr(model_cfg, "model", "") or "") if model_cfg is not None else None
-                self._v2_mount_vram_before_mb = float(torch.cuda.memory_allocated(self.device)) / 1e6 if torch.cuda.is_available() else 0.0
+                _is_cuda_dev = self.device.type == "cuda" and torch.cuda.is_available()
+                self._v2_mount_vram_before_mb = float(torch.cuda.memory_allocated(self.device)) / 1e6 if _is_cuda_dev else 0.0
                 self._v2_shim.mount_from_vllm(
                     tok,
                     hidden_dim=h_dim,
+                    num_taps=actual_taps,
+                    ctx_window=self.runtime_v2_ctx_window,
                     tp_group=tp_pg_v2,
                     pretrained_ckpt=self.runtime_v2_ckpt,
                     adapter_path=self.runtime_v2_adapter,
                     model_id=model_id_v2,
+                )
+                self._v2_vocab_lim = (
+                    len(self._v2_shim.runtime.vocab.vocab_bytes)
+                    if self._v2_shim.runtime.vocab is not None
+                    else int(getattr(self, "vocab_size", 0) or 0)
                 )
                 if runner is not None:
                     rs_v2 = getattr(runner, "rejection_sampler", None)
@@ -2591,7 +3552,7 @@ def _make_base_speculator_subclass() -> type:
                         runner._unispec_v2_cap_hooked = True
                 self._v2_mount_vram_delta_mb = (
                     (float(torch.cuda.memory_allocated(self.device)) / 1e6 - self._v2_mount_vram_before_mb)
-                    if torch.cuda.is_available()
+                    if _is_cuda_dev
                     else 0.0
                 )
                 if getattr(self, "_v2_stats_path", None):
@@ -2619,13 +3580,45 @@ def _make_base_speculator_subclass() -> type:
                         )
                     except Exception:
                         pass
+                # Diagnostic audit of target embed_tokens (confirms runtime_v2 zero-weight CUDA-graph safety
+                # even when target embed_tokens is quantized or CPU-offloaded!)
+                _, emb_report_v2 = inspect_target_embedding_safety(target_model, expected_device=self.device)
+                self._target_embedding_safety = emb_report_v2
+                self._target_embed_cudagraph_safe = bool(emb_report_v2.get("legacy_embed_cudagraph_safe", False))
+                self.stats["target_embedding_safety"] = dict(emb_report_v2)
+                self.stats["multi_tenant_adapter_frozen"] = False
+                self.stats["trusted_team_mode"] = bool(self.runtime_v2_trusted_team_mode)
+                self.stats["max_lora_adapters"] = int(self.runtime_v2_max_lora_adapters)
+
+                # P0: Run stateful SSM/GDN/ShortConv rollback safety audit on runtime_v2 BEFORE returning!
+                is_safe_v2, unsafe_reasons_v2 = inspect_speculative_state_rollback_safety(
+                    self.vllm_config,
+                    target_model,
+                    runner=runner,
+                    num_speculative_tokens=self.num_speculative_steps,
+                )
+                self._ssm_unsafe_reasons = unsafe_reasons_v2
+                self._ssm_rollback_unsafe_clamped = (not is_safe_v2) and (not self._allow_unverified_ssm_spec)
+                self.stats["ssm_rollback_unsafe_clamped"] = self._ssm_rollback_unsafe_clamped
+                self.stats["ssm_unsafe_reasons"] = list(unsafe_reasons_v2)
+                if self._ssm_rollback_unsafe_clamped:
+                    logger.warning(
+                        "UniSpec runtime_v2 auto-clamping speculation to K=0 (`query_len=1`) to guarantee 100%% parity: %s",
+                        "; ".join(unsafe_reasons_v2),
+                    )
+                elif not is_safe_v2:
+                    logger.warning(
+                        "UniSpec runtime_v2 running with UNISPEC_ALLOW_UNVERIFIED_SSM_SPEC=1 despite unsafe rollback state: %s",
+                        "; ".join(unsafe_reasons_v2),
+                    )
                 logger.info(
-                    "UniSpec runtime_v2 (1D_S2 zero-weight) mounted before profile_run (tp_rank=%d, master=%s, hidden_dim=%s, vram_delta=%.1f MB, graphs=%d).",
+                    "UniSpec runtime_v2 (1D_S2 zero-weight) mounted before profile_run (tp_rank=%d, master=%s, hidden_dim=%s, vram_delta=%.1f MB, graphs=%d, ssm_clamped=%s).",
                     self._v2_shim.runtime.tp_rank,
                     self._v2_shim.runtime.is_tp_master,
                     h_dim,
                     self._v2_mount_vram_delta_mb,
                     self._v2_shim.runtime.graph_capture_count,
+                    self._ssm_rollback_unsafe_clamped,
                 )
                 return
             # Estimate target model weight bytes (dense + MoE routed), GDN fraction & hardware-gated
@@ -2723,11 +3716,17 @@ def _make_base_speculator_subclass() -> type:
                     logger.warning("UniSpec startup OnlineDecoderAdapter init failed: %s", exc)
             if self._oc_driver is not None and target_model is not None:
                 try:
-                    emb_w_oc = self.target_embed_w
-                    if emb_w_oc is None:
+                    is_direct_emb_oc, emb_rep_oc = inspect_target_embedding_safety(
+                        target_model, expected_device=self.device, require_direct_gpu_embed=True
+                    )
+                    self._target_embedding_safety = emb_rep_oc
+                    self._target_embed_cudagraph_safe = bool(is_direct_emb_oc)
+                    self.stats["target_embedding_safety"] = dict(emb_rep_oc)
+                    emb_w_oc = self.target_embed_w if is_direct_emb_oc else None
+                    if emb_w_oc is None and is_direct_emb_oc:
                         emb_leaf_oc = _extract_vllm_embed_leaf(target_model)
                         emb_w_oc = getattr(emb_leaf_oc, "weight", None) if emb_leaf_oc is not None else None
-                    if emb_w_oc is None and hasattr(target_model, "get_input_embeddings"):
+                    if emb_w_oc is None and is_direct_emb_oc and hasattr(target_model, "get_input_embeddings"):
                         emb_mod = target_model.get_input_embeddings()
                         emb_w_oc = getattr(emb_mod, "weight", None)
                     lm_leaf_oc = _extract_vllm_lm_head_leaf(target_model)
@@ -2761,14 +3760,14 @@ def _make_base_speculator_subclass() -> type:
 
         def _project_embed(self, token_ids: torch.Tensor) -> torch.Tensor:
             """100% on-GPU canonical 512-d embedding lookup with `0 B` extra `e_up` VRAM at any TP:
-              1. Unquantized `TP == 1`: zero-copy `F.embedding` on `self.target_embed_w` -> `@ pi_emb.T`.
-              2. `TP > 1` or packed/GGUF `VocabParallelEmbedding`: calls `self.target_embed_module(ids)`
-                 (natively masking shard bounds & all-reducing across TP) -> `@ pi_emb.T`.
-              3. Standalone detached fallback: `bridge.project_embed_gpu(token_ids)`."""
+              1. Unquantized `TP == 1` GPU: zero-copy `F.embedding` on `self.target_embed_w` -> `@ pi_emb.T`.
+              2. Safe GPU `target_embed_module` (guarded against CPU-offloaded / quantized modules during
+                 CUDA graph capture so H2D/D2H transfers NEVER occur inside capture!).
+              3. Standalone GPU-resident detached fallback: `bridge.project_embed_gpu(token_ids)`."""
             assert self.bridge is not None
-            if self.target_embed_w is not None:
+            if self.target_embed_w is not None and _devices_compatible(self.target_embed_w.device, self.device):
                 return self.bridge.project_embed(self.target_embed_w, token_ids)
-            if self.target_embed_module is not None:
+            if self.target_embed_module is not None and self._target_embed_cudagraph_safe:
                 safe_ids = token_ids.to(device=self.device, dtype=torch.long).clamp(
                     0, max(0, self.bridge.vocab_size - 1)
                 )
@@ -2811,7 +3810,7 @@ def _make_base_speculator_subclass() -> type:
             safe_ids = win_token_ids.to(device=self.device, dtype=torch.long).clamp(0, v_lim)
             if self.bh_u_table is not None:
                 u_win = F.embedding(safe_ids.clamp(0, self.bh_u_table.shape[0] - 1), self.bh_u_table).float()
-            elif self.target_embed_module is not None:
+            elif self.target_embed_module is not None and self._target_embed_cudagraph_safe:
                 w_win = self.target_embed_module(safe_ids)
                 if self.target_embed_scale != 1.0:
                     w_win = w_win / self.target_embed_scale
@@ -3345,7 +4344,33 @@ def _make_base_speculator_subclass() -> type:
 
         def reset_state(self) -> None:
             """Reset slotted anchor history, GPU suffix ring, & per-phase stats cleanly."""
+            if self._v2_shim is not None:
+                self._v2_shim.reset_after_warmup()
+                if hasattr(self, "_v2_warmed_rids"):
+                    self._v2_warmed_rids.clear()
+                self._v2_first_real_req_ema = None
+                self._v2_last_was_bypass = False
+                self._v2_last_step_ts = None
+                self._v2_prev_step_b = 0
+                self._v2_prev_step_k = 0
             self.history_ring.reset()
+
+        def close(self) -> None:
+            """Idempotently stop background threads and release runtime_v2 GPU/native pools."""
+            if self._v2_shim is not None:
+                try:
+                    self._v2_shim.runtime.close()
+                except Exception:
+                    pass
+            self._flush_stats()
+
+        def set_kv_pressure(self, demoting: bool, *, k_cap: int | None = None) -> None:
+            """`ManifoldKV` burst-demotion throttle hook: caps UniSpec burst depth `K` under KV demotion."""
+            self._v2_kv_demotion_active = bool(demoting)
+            if k_cap is not None:
+                self._v2_kv_demotion_k_cap = max(0, int(k_cap))
+            if self._v2_shim is not None:
+                self._v2_shim.runtime.set_kv_pressure(demoting, k_cap=k_cap)
             if self.bh_ring is not None:
                 self.bh_ring.reset()
             if self.gpu_suffix is not None:
@@ -4143,8 +5168,246 @@ def _make_base_speculator_subclass() -> type:
                 return self._return_safe_drafts(max(0, num_reqs), max_k, zero_fill=True)
 
             if self._v2_shim is not None:
+                # P0: Enforce stateful SSM rollback safety AND structured-output guards inside runtime_v2!
+                if self._ssm_rollback_unsafe_clamped:
+                    self._last_binary_gate_k_per_req = [0] * num_reqs
+                    return self._return_safe_drafts(num_reqs, max_k, zero_fill=True)
+                if bool(getattr(input_batch, "has_structured_output_reqs", False)):
+                    self.stats["structured_output_clamped_steps"] = (
+                        int(self.stats.get("structured_output_clamped_steps", 0)) + 1
+                    )
+                    self._last_binary_gate_k_per_req = [0] * num_reqs
+                    return self._return_safe_drafts(num_reqs, max_k, zero_fill=True)
+
+                rt_now = self._v2_shim.runtime
+                now_ts = time.perf_counter()
+                n_tok_no_spec_cur = int(getattr(input_batch, "num_tokens_no_spec", 0) or 0)
+                n_pf_fast = n_tok_no_spec_cur - num_reqs if n_tok_no_spec_cur > num_reqs else 0
+                cur_is_prefill = n_pf_fast > 0
+
+                def _fast_k0_return(reason_tag: str) -> torch.Tensor:
+                    self._v2_last_was_bypass = True
+                    self._v2_prev_step_b = num_reqs
+                    self._v2_prev_step_k = 0
+                    self._v2_last_bypass_reason = reason_tag
+                    zks = self._v2_bypass_zero_ks.get(num_reqs)
+                    if zks is None:
+                        zks = [0] * num_reqs
+                        if len(self._v2_bypass_zero_ks) < 256:
+                            self._v2_bypass_zero_ks[num_reqs] = zks
+                    self._last_binary_gate_k_per_req = zks
+                    sl = self._v2_bypass_slices.get((num_reqs, max_k))
+                    if sl is not None:
+                        return sl
+                    buf = getattr(self, "_v2_bypass_buf", None)
+                    if buf is not None and buf.shape[0] >= num_reqs and buf.shape[1] >= max_k:
+                        sl = buf[:num_reqs, :max_k]
+                        if len(self._v2_bypass_slices) < 256:
+                            self._v2_bypass_slices[(num_reqs, max_k)] = sl
+                        return sl
+                    return torch.zeros((num_reqs, max_k), dtype=torch.long, device=self.device)
+
+                # O(1) live step-cost telemetry update (skipped on repeated consecutive bypasses for <15 us p95!)
+                prev_ts = self._v2_last_step_ts
+                prev_b = self._v2_prev_step_b
+                prev_k = self._v2_prev_step_k
+                if prev_ts is not None and prev_b > 0 and (prev_k > 0 or not self._v2_last_was_bypass):
+                    dt_ms = (now_ts - prev_ts) * 1000.0
+                    if 0.05 <= dt_ms <= 2000.0:
+                        prev_pf = bool(getattr(self, "_v2_prev_step_prefill", False))
+                        prev_tot = int(getattr(self, "_v2_prev_step_tokens", prev_b * (prev_k + 1)))
+                        ns_cpu_rf = getattr(input_batch, "num_sampled_tokens_cpu", None)
+                        if prev_k > 0 and ns_cpu_rf is not None and len(ns_cpu_rf) >= prev_b:
+                            tot_comm = int(sum(int(ns_cpu_rf[i]) for i in range(prev_b)))
+                        elif prev_k > 0 and num_sampled is not None and num_sampled.device.type == "cpu" and num_sampled.numel() >= prev_b:
+                            tot_comm = int(num_sampled[:prev_b].sum().item())
+                        else:
+                            tot_comm = prev_b
+                        if self.runtime_v2_enable_parallel_agent_guard:
+                            rt_now.parallel_guard.record_step(
+                                dt_ms,
+                                is_spec=(prev_k > 0),
+                                committed_tokens=tot_comm,
+                                batch_size=prev_b,
+                                is_prefill=prev_pf,
+                            )
+                        if self.runtime_v2_verify_cost_k and (prev_b == 1 or prev_k == 0):
+                            rt_now.verify_cost.record(
+                                verify_tokens=(prev_k + 1 if prev_b == 1 else 1),
+                                elapsed_ms=dt_ms,
+                                is_prefill=prev_pf,
+                                total_tokens=prev_tot,
+                            )
+                        if self.runtime_v2_enable_roofline_guard and prev_b == num_reqs:
+                            rt_now.roofline.record_step(
+                                dt_ms,
+                                is_spec=(prev_k > 0),
+                                committed_tokens=tot_comm,
+                                batch_size=prev_b,
+                                is_prefill=prev_pf,
+                            )
+                self._v2_last_step_ts = now_ts
+                self._v2_prev_step_prefill = cur_is_prefill
+
+                # Hard Zero-Regression `<50 us` O(1) Fast-Path `K=0` Guard (`profile="agent-parallel"`)
+                # Runs BEFORE req_states scans, hidden tensor slicing, or any GPU kernel dispatch!
+                ib_kv_dem = getattr(input_batch, "kv_demotion_active", None)
+                if ib_kv_dem is not None:
+                    rt_now.parallel_guard.set_kv_pressure(bool(ib_kv_dem))
+                if rt_now.parallel_guard.kv_demotion_active:
+                    k_steps = rt_now.parallel_guard.effective_k_cap(k_steps)
+                    if k_steps <= 0:
+                        return _fast_k0_return("kv_demotion_k0")
+                guard_force_allow = False
+                if self.runtime_v2_enable_parallel_agent_guard:
+                    kv_u_fast = getattr(input_batch, "kv_cache_usage", None)
+                    max_ctx_fast = int(getattr(input_batch, "max_seq_len", 0) or 0)
+                    if max_ctx_fast <= 0:
+                        seq_ub_fast = getattr(input_batch, "seq_lens_cpu_upper_bound", None)
+                        if seq_ub_fast is not None and len(seq_ub_fast) > 0:
+                            max_ctx_fast = int(max(seq_ub_fast[:num_reqs]))
+                    pad_slack_fast = 0
+                    cg_sizes_fast = rt_now.cfg.cudagraph_capture_sizes
+                    if cg_sizes_fast:
+                        tot_no_sp = num_reqs + n_pf_fast
+                        for _cs in cg_sizes_fast:
+                            if _cs >= tot_no_sp:
+                                pad_slack_fast = _cs - tot_no_sp
+                                break
+                    has_burst_fast = bool(getattr(input_batch, "has_suffix_burst", False))
+                    sess_ids_fast = None
+                    if not has_burst_fast:
+                        if rt_now.parallel_guard._session_suffix_burst:
+                            raw_s = getattr(input_batch, "session_ids", None) or getattr(input_batch, "tenant_ids", None)
+                            if raw_s is not None:
+                                sess_ids_fast = raw_s[:num_reqs]
+                            else:
+                                r_fast = getattr(input_batch, "req_ids", None)
+                                if r_fast is not None:
+                                    sess_ids_fast = [extract_session_tenant_id(r) for r in r_fast[:num_reqs]]
+                        elif (
+                            num_reqs < int(rt_now.parallel_guard.max_spec_batch)
+                            and rt_now.parallel_guard.in_bypass
+                            and rt_now.tenant_suffix_cache is not None
+                            and rt_now.tenant_suffix_cache._table
+                        ):
+                            # Bounded O(1) organic suffix-burst peek (<= 4 active slots, 0 GPU syncs)
+                            raw_s_pk = getattr(input_batch, "session_ids", None) or getattr(input_batch, "tenant_ids", None)
+                            r_fast_pk = getattr(input_batch, "req_ids", None)
+                            slot_map_pk = self._v2_shim.slots._req_to_slot
+                            if r_fast_pk is not None and slot_map_pk:
+                                n_chk = min(num_reqs, 4)
+                                for i_pk in range(n_chk):
+                                    sid_pk = slot_map_pk.get(r_fast_pk[i_pk])
+                                    if sid_pk is None:
+                                        continue
+                                    tail_pk = rt_now._slot_tail_cpu.get(int(sid_pk))
+                                    if tail_pk and len(tail_pk) >= 3:
+                                        tid_pk = rt_now.resolve_slot_suffix_key(int(sid_pk)) or (
+                                            str(raw_s_pk[i_pk])
+                                            if (raw_s_pk is not None and i_pk < len(raw_s_pk))
+                                            else extract_session_tenant_id(r_fast_pk[i_pk])
+                                        )
+                                        if rt_now.tenant_suffix_cache.has_strong_match(tid_pk, tail_pk, min_ngram=3):
+                                            has_burst_fast = True
+                                            break
+                    bypass_k0, is_probe_fg, bypass_reason = rt_now.parallel_guard.should_bypass_fast(
+                        num_reqs,
+                        k_steps,
+                        n_prefill_chunk=n_pf_fast,
+                        kv_cache_usage=(float(kv_u_fast) if kv_u_fast is not None else None),
+                        max_ctx_len=max_ctx_fast,
+                        pad_slack=pad_slack_fast,
+                        m_budget=int(rt_now.cfg.m_budget),
+                        session_ids=sess_ids_fast,
+                        has_suffix_burst=has_burst_fast,
+                    )
+                    if bypass_k0:
+                        # One-time Turn-0 prefill Ridge warm-start + Two-Scale far-anchor capture even when
+                        # prefill_saturation rightly clamps K=0 (never fires on steady-state <50 us decode bypass!)
+                        if (
+                            bypass_reason == "prefill_saturation"
+                            and rt_now._ridge_fits == 0
+                            and rt_now.cfg.enable_prefill_ridge_warmstart
+                            and rt_now.core is not None
+                            and rt_now.core.bridge is not None
+                            and not rt_now._adapter_loaded
+                            and last_hidden_states is not None
+                        ):
+                            pt_t0 = getattr(input_batch, "prompt_tokens_by_req", None)
+                            ql_t0 = getattr(input_batch, "query_start_loc", None)
+                            rids_t0 = getattr(input_batch, "req_ids", None)
+                            if pt_t0 and ql_t0 is not None and rids_t0 and len(ql_t0) >= 2 and (
+                                ql_t0.device.type == "cpu" or int(torch.cuda.get_sync_debug_mode()) == 0
+                            ):
+                                rid0 = rids_t0[0]
+                                if rid0 in pt_t0:
+                                    q0_0, q1_0 = int(ql_t0[0].item()), int(ql_t0[1].item())
+                                    if q1_0 - q0_0 > 6 and q1_0 <= int(last_hidden_states.shape[0]):
+                                        h0_slice = last_hidden_states[q0_0 : q1_0 - 1]
+                                        sid0, _ = self._v2_shim.slots.get_or_alloc(rid0)
+                                        if sid0 >= 0:
+                                            rt_now.bind_slot_tenant(sid0, extract_session_tenant_id(rid0))
+                                            rt_now.warmup_prompt(sid0, pt_t0[rid0], prompt_hidden=h0_slice)
+                                            self._v2_shim.slots.mark_warmed(sid0)
+                        return _fast_k0_return(bypass_reason)
+                    if is_probe_fg:
+                        # Low-cost probe re-entry: use K=1 at high batch (B>=32) to guarantee near-zero probe tax
+                        k_probe_cap = 1 if num_reqs >= 32 else max(1, int(rt_now.cfg.probe_k))
+                        k_steps = min(k_steps, k_probe_cap)
+                        guard_force_allow = True
+                    elif bypass_reason.startswith("suffix_burst_override"):
+                        if num_reqs >= 32:
+                            k_steps = min(k_steps, 1)
+                        guard_force_allow = True
+                self._v2_prev_step_tokens = int(getattr(input_batch, "num_tokens", 0) or n_tok_no_spec_cur or num_reqs)
+
+                # Live SpeculateOrLearnController + VerifyCostCalibrator O(1) gate in vllm_plugin.propose()
+                if rt_now.cfg.enable_speculate_or_learn:
+                    rt_now._sm_controller_calls += 1
+                    allow_spec_p, allow_train_p = rt_now.sm_controller.decide(
+                        batch_size=num_reqs,
+                        k_spec=(1 if rt_now.cfg.enable_knapsack else k_steps),
+                        alpha_ema=rt_now._hud_alpha_ema_cpu,
+                        t_ar_ms=max(
+                            1.0,
+                            rt_now.roofline.t_ar_ms
+                            if rt_now.roofline.ar_samples > 0
+                            else rt_now.verify_cost.costs_ms[1],
+                        ),
+                        draft_cost_ms=float(rt_now.cfg.draft_cost_ms),
+                        n_prefill_chunk=n_pf_fast,
+                        m_budget=int(rt_now.cfg.m_budget),
+                    )
+                    if rt_now.trainer is not None:
+                        rt_now.trainer.set_sm_pause(not allow_train_p)
+                    if rt_now.cfg.enforce_sm_speculate_gate and (not allow_spec_p) and (not guard_force_allow):
+                        return _fast_k0_return("sm_controller_abstain")
+                if self.runtime_v2_verify_cost_k and k_steps > 0 and (not guard_force_allow):
+                    rt_now._verify_cost_k_calls += 1
+                    a_vc = max(0.05, min(0.98, float(rt_now._hud_alpha_ema_cpu)))
+                    k_vc = rt_now.verify_cost.select_optimal_k(
+                        [a_vc ** (j + 1) for j in range(k_steps)],
+                        max_k=k_steps,
+                        draft_cost_ms=float(rt_now.cfg.draft_cost_ms),
+                        conf_pow=float(rt_now.cfg.verify_conf_pow),
+                        batch_size=num_reqs,
+                        m_budget=int(rt_now.cfg.m_budget),
+                    )
+                    if k_vc <= 0:
+                        return _fast_k0_return("verify_cost_k0")
+                    k_steps = min(k_steps, int(k_vc))
+
                 raw_rids = getattr(input_batch, "req_ids", None)
                 req_ids_v2 = raw_rids[:num_reqs] if raw_rids is not None else [f"r{i}" for i in range(num_reqs)]
+                raw_sess_v2 = getattr(input_batch, "session_ids", None) or getattr(input_batch, "tenant_ids", None)
+                session_ids_v2 = raw_sess_v2[:num_reqs] if raw_sess_v2 is not None else None
+                lora_ids_v2 = extract_vllm_lora_ids(
+                    input_batch,
+                    req_ids_v2,
+                    runner=self._runner_ref,
+                    req_states=self.req_states,
+                )
                 # Reap any aborted/preempted/max_tokens=1 req_ids no longer tracked by vLLM req_states
                 if self.req_states is not None and self._v2_shim.slots._req_to_slot:
                     rs_rids = getattr(self.req_states, "req_ids", None)
@@ -4164,34 +5427,97 @@ def _make_base_speculator_subclass() -> type:
                             self._v2_shim.runtime.trainer.wait_idle()
                         return torch.zeros((num_reqs, max_k), dtype=torch.long, device=self.device)
                     rt_v2 = self._v2_shim.runtime
-                    self._v2_first_real_req_ema = (
-                        int(rt_v2.core.bridge.ema_count.item())
-                        if (rt_v2.core is not None and rt_v2.core.bridge is not None)
-                        else 0
-                    )
-                    logger.info("UniSpec runtime_v2 real Request #1 ema_count=%d", self._v2_first_real_req_ema)
-                # Slice frontier hidden states strictly at verified/frontier indices (skipping rejected draft positions!)
-                # Guard against TP=4/8 sequence-parallel sharded hidden states (shape[0] < total scheduled tokens).
-                tot_sched_v2 = int(getattr(input_batch, "num_tokens", 0) or 0)
-                if last_hidden_states.shape[0] >= num_reqs and (
-                    tot_sched_v2 <= 0 or last_hidden_states.shape[0] >= tot_sched_v2
-                ):
-                    q_lens = getattr(input_batch, "query_start_loc", None)
-                    if q_lens is not None and len(q_lens) > num_reqs:
-                        front_idx = q_lens[1 : num_reqs + 1].to(device=last_hidden_states.device, dtype=torch.long) - 1
-                        if num_rejected is not None and num_rejected.numel() >= num_reqs:
-                            front_idx = front_idx - num_rejected[:num_reqs].to(device=last_hidden_states.device, dtype=torch.long).clamp(min=0)
-                        front_idx = front_idx.clamp(0, last_hidden_states.shape[0] - 1)
-                        h_front = last_hidden_states.index_select(0, front_idx)
+                    if (
+                        rt_v2.core is not None
+                        and rt_v2.core.bridge is not None
+                        and (rt_v2.device.type != "cuda" or int(torch.cuda.get_sync_debug_mode()) == 0)
+                    ):
+                        self._v2_first_real_req_ema = int(rt_v2.core.bridge.ema_count.item())
                     else:
-                        h_front = last_hidden_states[:num_reqs]
+                        self._v2_first_real_req_ema = int(rt_v2._observe_hidden_rows_cpu)
+                    logger.info("UniSpec runtime_v2 real Request #1 ema_count=%d", self._v2_first_real_req_ema)
+                # Build full token-level hidden source `[tot_sched, eff_D]` (1-tap or 4-tap StaticMultiLayerTapBuffer)
+                # P0: Never silently drop multi-layer capture when `n_hs > max_tokens` — use tail-aligned gather + fallback!
+                tot_sched_v2 = int(getattr(input_batch, "num_tokens", 0) or 0)
+                h_source: torch.Tensor | None = None
+                use_tail_gather = False
+                n_hs_v2 = int(last_hidden_states.shape[0])
+                if n_hs_v2 >= num_reqs and (tot_sched_v2 <= 0 or n_hs_v2 >= tot_sched_v2):
+                    if self._v2_multi_tap is not None and self._v2_multi_tap.num_taps > 1:
+                        self._v2_multi_tap.set_final_norm_hidden(last_hidden_states)
+                        if n_hs_v2 <= self._v2_multi_tap.max_tokens:
+                            t_views = self._v2_multi_tap.get_tapped_views(n_hs_v2)
+                            if len(t_views) == self._v2_multi_tap.num_taps and t_views[0].shape[0] == n_hs_v2:
+                                h_source = torch.cat(t_views, dim=-1)  # [n_hs, num_taps * D]
+                        else:
+                            use_tail_gather = True
+                    elif self._v2_multi_tap is None:
+                        h_source = last_hidden_states
+
+                q_lens = getattr(input_batch, "query_start_loc", None)
+                front_idx: torch.Tensor | None = None
+                h_front: torch.Tensor | None = None
+                h_rej_v2: torch.Tensor | None = None
+                num_rej_eff: torch.Tensor | None = None
+                if h_source is not None or use_tail_gather:
+                    ref_dev = h_source.device if h_source is not None else last_hidden_states.device
+                    max_row_hs = (h_source.shape[0] if h_source is not None else n_hs_v2) - 1
+                    if q_lens is not None and len(q_lens) > num_reqs:
+                        q_ends_hs = (q_lens[1 : num_reqs + 1].to(device=ref_dev, dtype=torch.long) - 1).clamp(0, max(0, max_row_hs))
+                        front_idx = q_ends_hs
+                        if num_rejected is not None and num_rejected.numel() >= num_reqs:
+                            nrej_t = num_rejected[:num_reqs].to(device=ref_dev, dtype=torch.long).clamp(min=0)
+                            front_idx = (q_ends_hs - nrej_t).clamp(0, max(0, max_row_hs))
+                            # DASH rejected-position hidden carry: first rejected draft sits at front_idx + 1 <= q_ends_hs
+                            rej_idx = torch.minimum(front_idx + 1, q_ends_hs)
+                            has_distinct_rej = (nrej_t > 0) & (rej_idx > front_idx)
+                            num_rej_eff = has_distinct_rej.to(dtype=torch.int32)
+                            if h_source is not None:
+                                h_rej_v2 = h_source.index_select(0, rej_idx)
+                            elif self._v2_multi_tap is not None:
+                                h_rej_v2 = self._v2_multi_tap.gather_tapped_hidden(
+                                    rej_idx,
+                                    total_tokens=n_hs_v2,
+                                    fallback_last_hidden=last_hidden_states,
+                                )
+                        if h_source is not None:
+                            h_front = h_source.index_select(0, front_idx)
+                        elif self._v2_multi_tap is not None:
+                            h_front = self._v2_multi_tap.gather_tapped_hidden(
+                                front_idx,
+                                total_tokens=n_hs_v2,
+                                fallback_last_hidden=last_hidden_states,
+                            )
+                    else:
+                        if h_source is not None:
+                            h_front = h_source[:num_reqs]
+                        elif self._v2_multi_tap is not None:
+                            idx_0 = torch.arange(num_reqs, device=ref_dev, dtype=torch.long)
+                            h_front = self._v2_multi_tap.gather_tapped_hidden(
+                                idx_0,
+                                total_tokens=n_hs_v2,
+                                fallback_last_hidden=last_hidden_states,
+                            )
+                # P0: Compute chunked-prefill `has_frontier` from CPU metadata (zero GPU sync!) so mid-chunked-prefill
+                # requests never corrupt GRU state, EMA, or warmed_rids!
+                has_frontier_v2: list[bool] | None = None
+                hf_attr = getattr(input_batch, "has_frontier", None)
+                if hf_attr is not None and len(hf_attr) >= num_reqs:
+                    has_frontier_v2 = [bool(hf_attr[i]) for i in range(num_reqs)]
                 else:
-                    h_front = None
+                    ns_cpu = getattr(input_batch, "num_sampled_tokens_cpu", None)
+                    if ns_cpu is not None and len(ns_cpu) >= num_reqs:
+                        has_frontier_v2 = [int(ns_cpu[i]) > 0 for i in range(num_reqs)]
+                    elif num_sampled is not None and num_sampled.device.type == "cpu" and num_sampled.numel() >= num_reqs:
+                        has_frontier_v2 = [int(num_sampled[i].item()) > 0 for i in range(num_reqs)]
+                    elif getattr(input_batch, "is_chunked_prefill", None) is not None:
+                        icp = getattr(input_batch, "is_chunked_prefill")
+                        if len(icp) >= num_reqs:
+                            has_frontier_v2 = [not bool(icp[i]) for i in range(num_reqs)]
+
                 # Cold-slot bounded prompt warmup + exact zero-sync GPU m+1 burst gather
-                # NOTE: In vLLM V1, `postprocess_sampled()` has ALREADY updated `all_token_ids.gpu`
-                # and `total_len.gpu` with the current step's `num_sampled` (`m + 1`) tokens, while
-                # `total_len.np` holds the pre-step prompt/sequence length on CPU.
                 prompt_by_req: dict[Any, torch.Tensor] | None = None
+                prompt_hiddens_by_req: dict[Any, torch.Tensor] | None = None
                 idx_m_v2 = getattr(input_batch, "idx_mapping", None)
                 im_v2 = (
                     idx_m_v2[:num_reqs].to(device=self.device, dtype=torch.long)
@@ -4206,6 +5532,7 @@ def _make_base_speculator_subclass() -> type:
                     toks_front = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
 
                 committed_v2: torch.Tensor = toks_front.unsqueeze(1)  # default [B, 1]
+                h_obs: torch.Tensor | None = h_front
                 if self.req_states is not None:
                     idx_np_v2 = getattr(input_batch, "idx_mapping_np", None)
                     all_tok_gpu = self.req_states.all_token_ids.gpu
@@ -4216,12 +5543,13 @@ def _make_base_speculator_subclass() -> type:
                         warmed_rids = set()
                         self._v2_warmed_rids = warmed_rids
                     # Pure-GPU zero-sync gather of exact [B, 1 + k_eff] newly sampled burst (right-padded with -1)
+                    # P0: Do NOT clamp `0 -> 1`: mid-chunked-prefill rows (`num_sampled == 0`) produce ALL `-1`!
                     n_samp_v2: torch.Tensor | None = None
                     tot_g_v2: torch.Tensor | None = None
                     if im_v2 is not None and tot_gpu_buf is not None and num_sampled is not None and num_sampled.numel() >= num_reqs:
                         k_win = min(max_k, max(1, k_steps)) + 1
                         tot_g_v2 = tot_gpu_buf[im_v2].to(device=self.device, dtype=torch.long)
-                        n_samp_v2 = num_sampled[:num_reqs].to(device=self.device, dtype=torch.long).clamp(1, k_win)
+                        n_samp_v2 = num_sampled[:num_reqs].to(device=self.device, dtype=torch.long).clamp(0, k_win)
                         starts = (tot_g_v2 - n_samp_v2).clamp(min=0)
                         offs_cache = getattr(self, "_v2_offs_cache", None)
                         if offs_cache is None or offs_cache.shape[1] < k_win or offs_cache.device != self.device:
@@ -4231,8 +5559,35 @@ def _make_base_speculator_subclass() -> type:
                         pos = (starts.unsqueeze(1) + offs).clamp(0, all_tok_gpu.shape[1] - 1)
                         raw_burst = all_tok_gpu[im_v2.unsqueeze(1), pos].to(torch.int32)
                         committed_v2 = torch.where(offs < n_samp_v2.unsqueeze(1), raw_burst, -1)
-                    # Cold-slot prompt warmup (fires ONCE per new req_id; batched D2H read, works on vLLM 0.35 & 0.36+!)
-                    new_b_indices = [b_i for b_i, rid in enumerate(req_ids_v2) if rid not in warmed_rids]
+                        # Pure-GPU all-accepted hidden gather `[B, k_win, eff_D]` aligned 1-to-1 with `committed_v2`
+                        if (
+                            self.runtime_v2_all_accepted_hidden
+                            and (h_source is not None or use_tail_gather)
+                            and front_idx is not None
+                            and q_lens is not None
+                            and len(q_lens) > num_reqs
+                        ):
+                            ref_dev = h_source.device if h_source is not None else last_hidden_states.device
+                            q_starts = q_lens[:num_reqs].to(device=ref_dev, dtype=torch.long)
+                            h_starts = torch.maximum(q_starts, front_idx - n_samp_v2.clamp(min=1).to(device=ref_dev) + 1)
+                            max_h_row = (h_source.shape[0] if h_source is not None else n_hs_v2) - 1
+                            h_pos = (h_starts.unsqueeze(1) + offs.to(device=ref_dev)).clamp(0, max(0, max_h_row))
+                            if h_source is not None:
+                                h_obs = h_source.index_select(0, h_pos.reshape(-1)).view(num_reqs, k_win, h_source.shape[1])
+                            elif self._v2_multi_tap is not None:
+                                g_h = self._v2_multi_tap.gather_tapped_hidden(
+                                    h_pos.reshape(-1),
+                                    total_tokens=n_hs_v2,
+                                    fallback_last_hidden=last_hidden_states,
+                                )
+                                if g_h is not None:
+                                    h_obs = g_h.view(num_reqs, k_win, g_h.shape[-1])
+                    # Cold-slot prompt warmup (fires ONCE per new req_id ONLY once `has_frontier[b_i]` is True!)
+                    new_b_indices = [
+                        b_i
+                        for b_i, rid in enumerate(req_ids_v2)
+                        if rid not in warmed_rids and (has_frontier_v2 is None or has_frontier_v2[b_i])
+                    ]
                     if new_b_indices:
                         pref_buf = getattr(getattr(self.req_states, "prefill_len", None), "np", None)
                         need_gpu_ridx = idx_np_v2 is None or len(idx_np_v2) < num_reqs
@@ -4240,6 +5595,25 @@ def _make_base_speculator_subclass() -> type:
                         need_gpu_pre = (tot_np is None) and (pref_buf is None)
                         tot_g_list = tot_g_v2.tolist() if (need_gpu_pre and tot_g_v2 is not None) else None
                         ns_list = n_samp_v2.tolist() if (need_gpu_pre and n_samp_v2 is not None) else None
+                        q_lens_list = (
+                            q_lens[: num_reqs + 1].tolist()
+                            if (h_source is not None and q_lens is not None and len(q_lens) > num_reqs)
+                            else None
+                        )
+                        ctx_cap_w = (
+                            int(self._v2_shim.runtime.slot_ctx_ring.shape[1])
+                            if self._v2_shim.runtime.slot_ctx_ring is not None
+                            else 64
+                        )
+                        far_cap_w = (
+                            int(self._v2_shim.runtime.slot_far_ring.shape[1])
+                            if self._v2_shim.runtime.slot_far_ring is not None
+                            else 64
+                        )
+                        prefill_h_cap = max(
+                            int(self._v2_shim.runtime.cfg.prompt_s2_warmup_tokens),
+                            ctx_cap_w + far_cap_w,
+                        )
                         for b_i in new_b_indices:
                             rid = req_ids_v2[b_i]
                             warmed_rids.add(rid)
@@ -4262,6 +5636,56 @@ def _make_base_speculator_subclass() -> type:
                                 if prompt_by_req is None:
                                     prompt_by_req = {}
                                 prompt_by_req[rid] = all_tok_gpu[r_idx, :pre_len]
+                                if h_source is not None and q_lens_list is not None:
+                                    q0, q1 = int(q_lens_list[b_i]), int(q_lens_list[b_i + 1])
+                                    if q1 - q0 > 1 and q1 <= h_source.shape[0]:
+                                        # Full bounded prefill hidden slice for Turn-0 Ridge warm-start + Two-Scale Salient-Far-64
+                                        h_tail = h_source[max(q0, q1 - 1 - prefill_h_cap) : q1 - 1]
+                                        if h_tail.shape[0] > 0:
+                                            if prompt_hiddens_by_req is None:
+                                                prompt_hiddens_by_req = {}
+                                            prompt_hiddens_by_req[rid] = h_tail
+                else:
+                    # Lightweight turn-0 prompt warmup when `req_states` is absent but `input_batch` supplies prompt tokens
+                    pt_map = getattr(input_batch, "prompt_tokens_by_req", None)
+                    in_ids_fb = getattr(input_batch, "input_ids", None)
+                    warmed_rids = getattr(self, "_v2_warmed_rids", None)
+                    if warmed_rids is None:
+                        warmed_rids = set()
+                        self._v2_warmed_rids = warmed_rids
+                    new_fb = [
+                        b_i
+                        for b_i, rid in enumerate(req_ids_v2)
+                        if rid not in warmed_rids and (has_frontier_v2 is None or has_frontier_v2[b_i])
+                    ]
+                    if new_fb and (pt_map is not None or (in_ids_fb is not None and q_lens is not None and len(q_lens) > num_reqs)):
+                        q_lens_list = (
+                            q_lens[: num_reqs + 1].tolist()
+                            if (q_lens is not None and len(q_lens) > num_reqs)
+                            else None
+                        )
+                        prefill_h_cap = max(int(rt_now.cfg.prompt_s2_warmup_tokens), 128)
+                        for b_i in new_fb:
+                            rid = req_ids_v2[b_i]
+                            warmed_rids.add(rid)
+                            if pt_map is not None and rid in pt_map:
+                                if prompt_by_req is None:
+                                    prompt_by_req = {}
+                                prompt_by_req[rid] = pt_map[rid]
+                            elif in_ids_fb is not None and q_lens_list is not None:
+                                q0, q1 = int(q_lens_list[b_i]), int(q_lens_list[b_i + 1])
+                                if q1 - q0 > 1 and q1 <= int(in_ids_fb.shape[0]):
+                                    if prompt_by_req is None:
+                                        prompt_by_req = {}
+                                    prompt_by_req[rid] = in_ids_fb[q0:q1]
+                            if h_source is not None and q_lens_list is not None:
+                                q0, q1 = int(q_lens_list[b_i]), int(q_lens_list[b_i + 1])
+                                if q1 - q0 > 1 and q1 <= h_source.shape[0]:
+                                    h_tail = h_source[max(q0, q1 - 1 - prefill_h_cap) : q1 - 1]
+                                    if h_tail.shape[0] > 0:
+                                        if prompt_hiddens_by_req is None:
+                                            prompt_hiddens_by_req = {}
+                                        prompt_hiddens_by_req[rid] = h_tail
 
                 acc_mask_v2: torch.Tensor | None = None
                 was_bypass = bool(getattr(self, "_v2_last_was_bypass", False))
@@ -4280,71 +5704,212 @@ def _make_base_speculator_subclass() -> type:
                         (n_acc / n_prop.clamp(min=1.0)).clamp(0.0, 1.0),
                         torch.full_like(n_prop, -1.0),
                     )
+
                 # Zero-overhead ridge bypass when vLLM native scheduler sets `k_steps == 0`
-                # Still shadow-observes 4 subsampled rows every 8th step (<0.02 ms amortized) so adapter warms silently!
                 if k_steps == 0:
                     self._v2_last_was_bypass = True
-                    sh_ctr = int(getattr(self, "_v2_shadow_ctr", 0)) + 1
-                    self._v2_shadow_ctr = sh_ctr
-                    if (sh_ctr % 8) == 0 and num_reqs > 0:
-                        n_sh = min(4, num_reqs)
-                        self._v2_shim.observe_step(
-                            req_ids_v2[:n_sh],
-                            committed_v2[:n_sh],
-                            prompt_tokens_by_req=prompt_by_req,
-                            accepted_mask=None,
-                            frontier_hidden_states=h_front[:n_sh] if h_front is not None else None,
-                        )
-                    return torch.zeros((num_reqs, max_k), dtype=torch.long, device=self.device)
+                    self._v2_prev_step_b = num_reqs
+                    self._v2_prev_step_k = 0
+                    self._last_binary_gate_k_per_req = [0] * num_reqs
+                    sh_every = int(self.runtime_v2_shadow_observe_every_n)
+                    if sh_every > 0 and num_reqs > 0:
+                        sh_ctr = int(getattr(self, "_v2_shadow_ctr", 0)) + 1
+                        self._v2_shadow_ctr = sh_ctr
+                        if (sh_ctr % sh_every) == 0:
+                            n_sh = min(max(1, int(self.runtime_v2_shadow_observe_rows)), num_reqs)
+                            self._v2_shim.observe_step(
+                                req_ids_v2[:n_sh],
+                                committed_v2[:n_sh],
+                                session_ids=(session_ids_v2[:n_sh] if session_ids_v2 is not None else None),
+                                lora_ids=(lora_ids_v2[:n_sh] if lora_ids_v2 is not None else None),
+                                prompt_tokens_by_req=prompt_by_req,
+                                prompt_hiddens_by_req=prompt_hiddens_by_req,
+                                accepted_mask=None,
+                                frontier_hidden_states=h_obs[:n_sh] if h_obs is not None else None,
+                                rejected_hidden_states=h_rej_v2[:n_sh] if h_rej_v2 is not None else None,
+                                num_rejected=num_rej_eff[:n_sh] if num_rej_eff is not None else None,
+                            )
+                    return _fast_k0_return("k_steps_zero")
 
                 _t_obs0 = time.perf_counter()
                 if os.environ.get("UNISPEC_DEBUG_V2") == "1" and int(getattr(self, "_v2_dbg_n", 0)) < 5:
                     self._v2_dbg_n = int(getattr(self, "_v2_dbg_n", 0)) + 1
                     print(
-                        f"[V2DBG step={self._v2_dbg_n}] B={num_reqs} k_steps={k_steps} "
-                        f"h_shape={tuple(last_hidden_states.shape)} h_front_norm={float(h_front[0].float().norm().item()) if h_front is not None else -1:.2f} "
+                        f"[V2DBG step={self._v2_dbg_n}] B={num_reqs} k_steps={k_steps} taps={self._v2_multi_tap.num_taps if self._v2_multi_tap is not None else 1} "
+                        f"h_shape={tuple(h_obs.shape) if h_obs is not None else None} h_front_norm={float(h_front[0].float().norm().item()) if h_front is not None else -1:.2f} "
                         f"toks_front={toks_front[:2].tolist()} committed_v2={committed_v2[:2].tolist()} "
                         f"num_samp={num_sampled[:2].tolist() if num_sampled is not None else None} "
                         f"num_rej={num_rejected[:2].tolist() if num_rejected is not None else None} "
                         f"pre_lens={[len(v) for v in (prompt_by_req or {}).values()][:2]} "
+                        f"pre_h_lens={[int(v.shape[0]) for v in (prompt_hiddens_by_req or {}).values()][:2]} "
                         f"topk0={self._v2_shim._pending_topk_ids[0, 0, :4].tolist() if self._v2_shim._pending_topk_ids is not None else None}",
                         flush=True,
                     )
+                roofline_shadow = bool(
+                    rt_now.is_bypass_active()
+                    or ((not guard_force_allow) and rt_now.should_roofline_shadow(batch_size=num_reqs))
+                )
+                hard_batch_bypass = bool(
+                    (not guard_force_allow)
+                    and (not self.runtime_v2_enable_knapsack)
+                    and (num_reqs > int(rt_now.cfg.max_draft_batch))
+                )
+                if roofline_shadow or hard_batch_bypass:
+                    self._v2_last_was_bypass = True
+                    self._v2_prev_step_b = num_reqs
+                    self._v2_prev_step_k = 0
+                    self._last_binary_gate_k_per_req = [0] * num_reqs
+                    sh_every = int(self.runtime_v2_shadow_observe_every_n)
+                    if sh_every > 0 and num_reqs > 0:
+                        sh_ctr = int(getattr(self, "_v2_shadow_ctr", 0)) + 1
+                        self._v2_shadow_ctr = sh_ctr
+                        if (sh_ctr % sh_every) == 0:
+                            n_sh = min(max(1, int(self.runtime_v2_shadow_observe_rows)), num_reqs)
+                            try:
+                                self._v2_shim.observe_step(
+                                    req_ids_v2[:n_sh],
+                                    committed_v2[:n_sh],
+                                    session_ids=(session_ids_v2[:n_sh] if session_ids_v2 is not None else None),
+                                    lora_ids=(lora_ids_v2[:n_sh] if lora_ids_v2 is not None else None),
+                                    prompt_tokens_by_req=prompt_by_req,
+                                    prompt_hiddens_by_req=prompt_hiddens_by_req,
+                                    accepted_mask=None,
+                                    frontier_hidden_states=h_obs[:n_sh] if h_obs is not None else None,
+                                    rejected_hidden_states=h_rej_v2[:n_sh] if h_rej_v2 is not None else None,
+                                    num_rejected=num_rej_eff[:n_sh] if num_rej_eff is not None else None,
+                                )
+                            except Exception:
+                                pass
+                    return _fast_k0_return("roofline_or_batch_bypass")
+
+                # Resolve scalar temperature for DSpruce T>0 exact shortlist sampling (100% zero-sync via host UvaBackedTensor.np!)
+                temp_v2 = 0.0
+                runner_temp_np = getattr(
+                    getattr(getattr(getattr(self, "_runner_ref", None), "sampler", None), "sampling_states", None),
+                    "temperature",
+                    None,
+                )
+                temp_np = getattr(runner_temp_np, "np", None)
+                idx_np_temp = getattr(input_batch, "idx_mapping_np", None)
+                if temp_np is not None and idx_np_temp is not None and len(idx_np_temp) >= num_reqs:
+                    try:
+                        temp_v2 = max(0.0, float(temp_np[idx_np_temp[:num_reqs]].max()))
+                    except Exception:
+                        temp_v2 = 0.0
+                elif temperature is not None:
+                    if isinstance(temperature, (int, float)):
+                        temp_v2 = max(0.0, float(temperature))
+                    elif isinstance(temperature, torch.Tensor) and temperature.numel() > 0:
+                        if temperature.device.type == "cpu":
+                            if idx_np_temp is not None and len(idx_np_temp) >= num_reqs and temperature.shape[0] > num_reqs:
+                                temp_v2 = max(0.0, float(temperature[idx_np_temp[:num_reqs]].float().max().item()))
+                            else:
+                                temp_v2 = max(0.0, float(temperature[:num_reqs].float().max().item()))
+                        elif (
+                            rt_now.core is not None
+                            and rt_now.core.hot_vocab is not None
+                            and not torch.cuda.is_current_stream_capturing()
+                            and int(torch.cuda.get_sync_debug_mode()) == 0
+                        ):
+                            if im_v2 is not None and temperature.shape[0] > num_reqs:
+                                temp_v2 = max(0.0, float(temperature[im_v2].float().max().item()))
+                            else:
+                                temp_v2 = max(0.0, float(temperature[:num_reqs].float().max().item()))
+
                 try:
                     self._v2_shim.observe_step(
                         req_ids_v2,
                         committed_v2,
+                        has_frontier=has_frontier_v2,
+                        session_ids=session_ids_v2,
+                        lora_ids=lora_ids_v2,
                         prompt_tokens_by_req=prompt_by_req,
+                        prompt_hiddens_by_req=prompt_hiddens_by_req,
                         accepted_mask=acc_mask_v2,
-                        frontier_hidden_states=h_front,
+                        frontier_hidden_states=h_obs,
+                        rejected_hidden_states=h_rej_v2,
+                        num_rejected=num_rej_eff,
+                        committed_tokens_cpu=getattr(input_batch, "committed_tokens_cpu", None),
                     )
                     _t_prop0 = time.perf_counter()
-                    n_pf_chunk = 0
-                    if self.runtime_v2_enable_knapsack:
-                        n_tok_no_spec = int(getattr(input_batch, "num_tokens_no_spec", 0) or 0)
-                        n_pf_chunk = max(0, n_tok_no_spec - num_reqs)
-                    drafts_v2 = self._v2_shim.propose_step(req_ids_v2, K=k_steps, n_prefill_chunk=n_pf_chunk)
+                    n_pf_chunk = n_pf_fast if self.runtime_v2_enable_knapsack else 0
+
+                    k_eff_burst: torch.Tensor | None = None
+                    if self.runtime_v2_dynamic_burst:
+                        k_n = (
+                            min(int(self.runtime_v2_k_neural), int(k_steps))
+                            if self.runtime_v2_k_neural is not None
+                            else min(4, int(k_steps))
+                        )
+                        drafts_v2, k_eff_burst, _ = self._v2_shim.propose_dynamic_burst_step(
+                            req_ids_v2,
+                            k_neural=max(1, k_n),
+                            max_burst=int(k_steps),
+                            n_prefill_chunk=n_pf_chunk,
+                            has_frontier=has_frontier_v2,
+                        )
+                    else:
+                        drafts_v2 = self._v2_shim.propose_step(
+                            req_ids_v2,
+                            K=k_steps,
+                            n_prefill_chunk=n_pf_chunk,
+                            has_frontier=has_frontier_v2,
+                            lora_ids=lora_ids_v2,
+                            temperature=temp_v2,
+                            bypass_controllers=guard_force_allow,
+                        )
+                    self.last_dspruce_state = rt_now.last_dspruce_state
                 except Exception as exc_v2:
                     logger.warning("UniSpec runtime_v2 step degraded gracefully to Vanilla AR (%s)", exc_v2)
-                    return torch.zeros((num_reqs, max_k), dtype=torch.long, device=self.device)
+                    self._v2_prev_step_b = num_reqs
+                    self._v2_prev_step_k = 0
+                    self._last_binary_gate_k_per_req = [0] * num_reqs
+                    return torch.full((num_reqs, max_k), -1, dtype=torch.long, device=self.device)
                 _t_prop1 = time.perf_counter()
                 self._v2_prof_calls = int(getattr(self, "_v2_prof_calls", 0)) + 1
                 self._v2_prof_obs_ms = float(getattr(self, "_v2_prof_obs_ms", 0.0)) + (_t_prop0 - _t_obs0) * 1000.0
                 self._v2_prof_prop_ms = float(getattr(self, "_v2_prof_prop_ms", 0.0)) + (_t_prop1 - _t_prop0) * 1000.0
-                self._v2_last_was_bypass = (
-                    (not self.runtime_v2_enable_knapsack)
-                    and (num_reqs > int(self._v2_shim.runtime.cfg.max_draft_batch))
-                )
-                if self.runtime_v2_enable_knapsack and num_reqs > 1:
-                    self._last_binary_gate_k_per_req = (
-                        (drafts_v2 >= 0).sum(dim=1).to(dtype=torch.int32).tolist()
-                    )
+                self._v2_last_was_bypass = False
+                # P0: Eliminate per-step GPU `.tolist()` stalls AND stop clamping `-1` abstentions to token `0`!
+                if k_eff_burst is not None:
+                    self._v2_last_k_eff_gpu = k_eff_burst.clamp(0, max_k).to(dtype=torch.int32)
+                    if k_eff_burst.device.type == "cpu":
+                        k_list = self._v2_last_k_eff_gpu.tolist()
+                        self._last_binary_gate_k_per_req = k_list
+                        self._v2_prev_step_k = max(k_list) if k_list else 0
+                    else:
+                        self._last_binary_gate_k_per_req = None
+                        self._v2_has_dynamic_k_gpu = True
+                        self._v2_prev_step_k = int(k_steps)
+                elif self.runtime_v2_enable_knapsack and num_reqs > 1:
+                    self._v2_last_k_eff_gpu = (drafts_v2 >= 0).sum(dim=1).to(dtype=torch.int32)
+                    if drafts_v2.device.type == "cpu":
+                        k_list = self._v2_last_k_eff_gpu.tolist()
+                        self._last_binary_gate_k_per_req = k_list
+                        self._v2_prev_step_k = max(k_list) if k_list else 0
+                    else:
+                        self._last_binary_gate_k_per_req = None
+                        self._v2_has_dynamic_k_gpu = True
+                        self._v2_prev_step_k = int(k_steps)
                 else:
-                    self._last_binary_gate_k_per_req = None
-                out_d = drafts_v2.clamp(min=0).to(dtype=torch.long)
+                    # Zero-sync CPU gate list whenever any request is mid-chunked-prefill or unallocated
+                    if has_frontier_v2 is not None and not all(has_frontier_v2):
+                        self._last_binary_gate_k_per_req = [
+                            (int(k_steps) if bool(hf) else 0) for hf in has_frontier_v2
+                        ]
+                        self._v2_has_dynamic_k_gpu = False
+                    else:
+                        self._last_binary_gate_k_per_req = None
+                        self._v2_has_dynamic_k_gpu = False
+                    self._v2_prev_step_k = int(k_steps)
+                self._v2_prev_step_b = num_reqs
+                # Preserve `-1` abstention sentinels (NEVER turn `-1` into bogus token ID `0`!)
+                out_d = drafts_v2.to(dtype=torch.long)
                 if out_d.shape[1] < max_k:
-                    pad = torch.zeros((num_reqs, max_k - out_d.shape[1]), dtype=torch.long, device=self.device)
+                    pad = torch.full((num_reqs, max_k - out_d.shape[1]), -1, dtype=torch.long, device=self.device)
                     out_d = torch.cat([out_d, pad], dim=1)
+                elif out_d.shape[1] > max_k:
+                    out_d = out_d[:, :max_k]
                 return out_d
 
             # Auto-clamp to K = 0 whenever stateful SSM/ShortConv/KDA layers lack verified rollback!

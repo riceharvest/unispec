@@ -18,11 +18,67 @@ with two architectural safety filters:
 
 from __future__ import annotations
 
+import random
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Sequence
 
 import torch
 import torch.nn as nn
+
+
+@torch.library.custom_op("unispec::tap_write_add", mutates_args=("dst_buf",))
+def _tap_write_add(dst_buf: torch.Tensor, slot_idx: int, h0: torch.Tensor, h1: torch.Tensor) -> None:
+    if h0.device != dst_buf.device or h1.device != dst_buf.device:
+        if dst_buf.is_cuda and torch.cuda.is_current_stream_capturing():
+            return
+        h0 = h0.to(device=dst_buf.device)
+        h1 = h1.to(device=dst_buf.device)
+    d = int(dst_buf.shape[-1])
+    f0 = h0.reshape(-1, d)
+    f1 = h1.reshape(-1, d)
+    n_tot = int(f0.shape[0])
+    n = min(n_tot, int(dst_buf.shape[1]))
+    if n <= 0:
+        return
+    # Always retain the TAIL `n` tokens so long prefills / large batches preserve frontier tokens!
+    src0 = f0[n_tot - n : n_tot]
+    src1 = f1[n_tot - n : n_tot]
+    dst = dst_buf[slot_idx, :n]
+    if src0.dtype == dst.dtype and src1.dtype == dst.dtype:
+        torch.add(src0, src1, out=dst)
+    else:
+        torch.add(src0.to(dtype=dst.dtype), src1.to(dtype=dst.dtype), out=dst)
+
+
+@_tap_write_add.register_fake
+def _tap_write_add_fake(dst_buf: torch.Tensor, slot_idx: int, h0: torch.Tensor, h1: torch.Tensor) -> None:
+    return None
+
+
+@torch.library.custom_op("unispec::tap_write_copy", mutates_args=("dst_buf",))
+def _tap_write_copy(dst_buf: torch.Tensor, slot_idx: int, h: torch.Tensor) -> None:
+    if h.device != dst_buf.device:
+        if dst_buf.is_cuda and torch.cuda.is_current_stream_capturing():
+            return
+        h = h.to(device=dst_buf.device)
+    d = int(dst_buf.shape[-1])
+    hf = h.reshape(-1, d)
+    n_tot = int(hf.shape[0])
+    n = min(n_tot, int(dst_buf.shape[1]))
+    if n <= 0:
+        return
+    # Always retain the TAIL `n` tokens so long prefills / large batches preserve frontier tokens!
+    src = hf[n_tot - n : n_tot]
+    dst = dst_buf[slot_idx, :n]
+    if src.dtype == dst.dtype:
+        dst.copy_(src)
+    else:
+        dst.copy_(src.to(dtype=dst.dtype))
+
+
+@_tap_write_copy.register_fake
+def _tap_write_copy_fake(dst_buf: torch.Tensor, slot_idx: int, h: torch.Tensor) -> None:
+    return None
 
 _NON_FULL_ATTN_TAGS = (
     "gateddeltanet",
@@ -40,26 +96,181 @@ _NON_FULL_ATTN_TAGS = (
 
 @dataclass(frozen=True)
 class LayerTapPlan:
-    """Resolved layer indices, final-norm tap, and loop-gating schedule for a target model."""
+    """Resolved layer indices, final-norm tap, norm style, and loop-gating schedule for a target model."""
 
     tap_indices: tuple[int, ...]
     total_layers: int
     full_attention_indices: tuple[int, ...]
     has_final_norm_tap: bool = False
+    final_norm_style: str = "standard"  # "standard" | "gemma_plus_one" | "none"
+    has_recurrent_layers: bool = False
     loop_num_passes: int = 1
     loop_core_start: int = -1
     loop_core_end: int = -1  # exclusive
 
 
+_GEMMA_PLUS_ONE_NORM_ARCHS = (
+    "gemma",
+    "qwen3_5",
+    "qwen3.5",
+    "qwen3_next",
+    "qwen3-next",
+    "step3",
+    "minimax_m3",
+    "minimax-m3",
+)
+
+
+def detect_final_norm_style(
+    target_model: nn.Module,
+    hf_text_config: Any | None = None,
+) -> str:
+    """Detect whether the target model uses standard RMSNorm (`w`) or Gemma-style `(1 + w)` final norm.
+
+    Covers Gemma2/3/4, Qwen3.5 MoE, Qwen3-Next, Step3.5, and MiniMax-M3 (Speculators v0.10.0 #1213/#1328/#1360).
+    """
+    final_norm = _find_final_norm(target_model)
+    if final_norm is None:
+        return "none"
+    cls_name = type(final_norm).__name__.lower()
+    if "gemma" in cls_name or bool(getattr(final_norm, "add_unit_offset", False)):
+        return "gemma_plus_one"
+    if hf_text_config is not None:
+        mt = str(getattr(hf_text_config, "model_type", "") or "").lower()
+        archs = " ".join(str(a).lower() for a in (getattr(hf_text_config, "architectures", None) or ()))
+        hay = f"{mt} {archs} {type(target_model).__name__.lower()}"
+        if any(tag in hay for tag in _GEMMA_PLUS_ONE_NORM_ARCHS):
+            # Confirm weight mean is near 0 (Gemma 1+w init) rather than near 1 when weights are readable
+            w = getattr(final_norm, "weight", None)
+            if isinstance(w, torch.Tensor) and w.numel() > 0 and w.is_floating_point():
+                try:
+                    w_mean = float(w.detach().float().mean().item())
+                    if abs(w_mean) < 0.35:
+                        return "gemma_plus_one"
+                except Exception:
+                    return "gemma_plus_one"
+            else:
+                return "gemma_plus_one"
+    return "standard"
+
+
+def _can_complete_gap_selection(
+    eligible: Sequence[int],
+    needed: int,
+    min_gap: int,
+) -> bool:
+    """Return True iff `eligible` (sorted ascending) contains at least `needed` items separated by `> min_gap`."""
+    if needed <= 0:
+        return True
+    if not eligible:
+        return False
+    count = 0
+    last = -10**9
+    for idx in eligible:
+        if idx - last > min_gap:
+            count += 1
+            last = idx
+            if count >= needed:
+                return True
+    return False
+
+
+def _bias_weights_for_pool(pool: Sequence[int], bias_type: str) -> list[float]:
+    n = len(pool)
+    if n == 0:
+        return []
+    if n == 1 or bias_type == "uniform":
+        return [1.0] * n
+    xs = [i / float(n - 1) for i in range(n)]
+    if bias_type == "deep":
+        return [0.25 + 1.75 * x for x in xs]
+    if bias_type == "shallow":
+        return [0.25 + 1.75 * (1.0 - x) for x in xs]
+    if bias_type == "tails":
+        return [0.25 + 3.5 * abs(x - 0.5) for x in xs]
+    if bias_type == "center":
+        return [2.0 - 3.5 * abs(x - 0.5) for x in xs]
+    raise ValueError(f"Unknown tap bias_type={bias_type!r}; expected one of uniform|deep|shallow|tails|center")
+
+
+def sample_tap_layer_candidates(
+    num_layers: int,
+    num_layer_ids: int,
+    *,
+    num_candidates_per_bias: int = 4,
+    bias_types: Sequence[str] = ("uniform", "deep", "shallow", "tails", "center"),
+    minimum_gap: int = 1,
+    eligible_indices: Sequence[int] | None = None,
+    seed: int = 0,
+) -> dict[str, list[tuple[int, ...]]]:
+    """Generate spaced non-adjacent hidden-state tap candidates (Speculators v0.10.0 #1246).
+
+    Enforces `abs(a - b) > minimum_gap` and feasibility lookahead so valid requests never dead-end
+    with spurious 'no eligible layers' failures.
+    """
+    pool = sorted(
+        {
+            int(i)
+            for i in (eligible_indices if eligible_indices is not None else range(int(num_layers)))
+            if 0 <= int(i) < int(num_layers)
+        }
+    )
+    k = max(1, int(num_layer_ids))
+    gap = max(0, int(minimum_gap))
+    if not _can_complete_gap_selection(pool, k, gap):
+        raise ValueError(
+            f"Cannot select {k} layer IDs from {len(pool)} eligible layers with minimum_gap={gap}"
+        )
+
+    rng = random.Random(int(seed))
+    out: dict[str, list[tuple[int, ...]]] = {}
+    for btype in bias_types:
+        base_w = dict(zip(pool, _bias_weights_for_pool(pool, btype)))
+        cands: list[tuple[int, ...]] = []
+        seen: set[tuple[int, ...]] = set()
+        attempts = 0
+        max_attempts = max(32, int(num_candidates_per_bias) * 24)
+        while len(cands) < int(num_candidates_per_bias) and attempts < max_attempts:
+            attempts += 1
+            rem = list(pool)
+            picked: list[int] = []
+            for step in range(k):
+                need_after = k - step - 1
+                feasible: list[int] = []
+                for cand in rem:
+                    after = [x for x in rem if abs(x - cand) > gap]
+                    if _can_complete_gap_selection(after, need_after, gap):
+                        feasible.append(cand)
+                if not feasible:
+                    break
+                ws = [max(1e-6, base_w[x]) for x in feasible]
+                choice = rng.choices(feasible, weights=ws, k=1)[0]
+                picked.append(choice)
+                rem = [x for x in rem if abs(x - choice) > gap]
+            if len(picked) == k:
+                tup = tuple(sorted(picked))
+                if tup not in seen:
+                    seen.add(tup)
+                    cands.append(tup)
+        out[btype] = cands
+    return out
+
+
 def _find_final_norm(target_model: nn.Module) -> nn.Module | None:
-    """Locate final post-residual RMSNorm/LayerNorm (`model.norm`) before `lm_head`."""
+    """Locate final post-residual RMSNorm/LayerNorm (`model.norm` / `model.embedding_norm` / `norm_f`) before `lm_head`."""
     candidates = [
         ("model", "norm"),
+        ("model", "embedding_norm"),
+        ("model", "norm_f"),
+        ("model", "final_layernorm"),
         ("model", "language_model", "norm"),
+        ("model", "language_model", "embedding_norm"),
         ("language_model", "model", "norm"),
+        ("language_model", "model", "embedding_norm"),
         ("language_model", "norm"),
         ("transformer", "ln_f"),
         ("norm",),
+        ("norm_f",),
     ]
     for path in candidates:
         cur: Any = target_model
@@ -138,14 +349,15 @@ def resolve_layer_tap_plan(
     hf_text_config: Any | None = None,
     num_taps: int = 4,
     prefer_final_norm_tap: bool = True,
+    tap_layer_ids: Sequence[int] | None = None,
+    minimum_gap: int = 1,
+    tap_bias: str = "uniform",
 ) -> LayerTapPlan:
-    """Resolve `num_taps` evenly spaced full-attention tap indices + final `model.norm` tap.
+    """Resolve `num_taps` spaced non-adjacent full-attention tap indices + final `model.norm` tap.
 
-    When `model.norm` exists (standard HF / vLLM / SGLang decoders) and `prefer_final_norm_tap=True`:
-      - Taps `#0 .. num_taps - 2` hook intermediate full-attention layers `[L/4, L/2, 3L/4]`
-        (never raw pre-norm layer `L-1`).
-      - Tap `#num_taps - 1` (tap #4) hooks `model.norm` directly so `h_L @ W_{0,lm}` retains
-        exact `model.norm.weight` (`gamma_norm`) channel scaling for `req = 0` `lm_head` parity!
+    When `tap_layer_ids` is explicitly supplied, honors those layer IDs (clamped/deduped to valid indices).
+    Otherwise enforces `minimum_gap >= 1` whenever feasible so adjacent correlated layers are never picked
+    (Speculators v0.10.0 #1246), and detects Gemma-style `(1+w)` final norms (#1213/#1328/#1360).
     """
     layers = _find_decoder_layers(target_model)
     if layers is None or len(layers) == 0:
@@ -153,61 +365,66 @@ def resolve_layer_tap_plan(
 
     total = len(layers)
     full_idx = tuple(i for i in range(total) if _is_full_attention_layer(layers[i], i, hf_text_config))
+    has_recurrent = len(full_idx) < total
     pool = full_idx if full_idx else tuple(range(total))
     final_norm = _find_final_norm(target_model) if prefer_final_norm_tap else None
     use_final_norm = final_norm is not None
+    norm_style = detect_final_norm_style(target_model, hf_text_config) if use_final_norm else "none"
 
     k_total = max(1, int(num_taps))
-    if use_final_norm:
-        k_inter = min(max(0, k_total - 1), len(pool))
-        if k_inter == 0:
-            picked: tuple[int, ...] = ()
-        else:
-            # Evenly space intermediate taps across [L/4, L/2, 3L/4] strictly inside `pool`
-            # (avoiding duplicating layer L-1 since `model.norm` already captures post-norm L!)
-            inter_pool = pool[:-1] if len(pool) > k_inter else pool
-            raw_picks = [
-                inter_pool[min(len(inter_pool) - 1, round((i + 1) * (len(inter_pool) - 1) / (k_inter + 1)))]
-                for i in range(k_inter)
-            ]
-            seen: set[int] = set()
-            uniq: list[int] = []
-            for idx in raw_picks:
-                if idx not in seen:
-                    seen.add(idx)
+    gap = max(0, int(minimum_gap))
+
+    def _pick_spaced(cand_pool: Sequence[int], count: int) -> tuple[int, ...]:
+        if count <= 0 or not cand_pool:
+            return ()
+        c_list = list(cand_pool)
+        # If bias is non-uniform, deterministically pick top-spaced candidate from weighted generator
+        if tap_bias != "uniform" and _can_complete_gap_selection(c_list, count, gap):
+            sampled = sample_tap_layer_candidates(
+                total,
+                count,
+                num_candidates_per_bias=1,
+                bias_types=(tap_bias,),
+                minimum_gap=gap,
+                eligible_indices=c_list,
+                seed=0,
+            ).get(tap_bias)
+            if sampled:
+                return sampled[0]
+        raw_picks = [
+            c_list[min(len(c_list) - 1, round((i + 1) * (len(c_list) - 1) / (count + 1)))]
+            for i in range(count)
+        ]
+        uniq: list[int] = []
+        for idx in raw_picks:
+            if idx not in uniq and all(abs(idx - u) > gap for u in uniq):
+                uniq.append(idx)
+        # Backfill respecting minimum_gap first, then relaxing gap only if pool is too small
+        for cur_gap in (gap, 0):
+            if len(uniq) >= count:
+                break
+            for idx in c_list:
+                if idx not in uniq and all(abs(idx - u) > cur_gap for u in uniq):
                     uniq.append(idx)
-            if len(uniq) < k_inter:
-                for idx in inter_pool:
-                    if idx not in seen:
-                        seen.add(idx)
-                        uniq.append(idx)
-                        if len(uniq) >= k_inter:
-                            break
-                uniq.sort()
-            picked = tuple(uniq)
+                    if len(uniq) >= count:
+                        break
+        uniq.sort()
+        return tuple(uniq[:count])
+
+    if tap_layer_ids is not None:
+        explicit = tuple(sorted({int(i) for i in tap_layer_ids if 0 <= int(i) < total}))
+        picked = explicit
+    elif use_final_norm:
+        k_inter = min(max(0, k_total - 1), len(pool))
+        inter_pool = pool[:-1] if len(pool) > k_inter else pool
+        picked = _pick_spaced(inter_pool, k_inter)
     else:
         k = max(1, min(k_total, len(pool)))
-        # Fallback for norm-free models: anchor final tap to last full-attention layer
         if k == 1:
             picked = (pool[-1],)
         else:
-            raw_picks = [pool[min(len(pool) - 1, round((i + 1) * (len(pool) - 1) / k))] for i in range(k - 1)]
-            raw_picks.append(pool[-1])
-            seen = set()
-            uniq = []
-            for idx in raw_picks:
-                if idx not in seen:
-                    seen.add(idx)
-                    uniq.append(idx)
-            if len(uniq) < k:
-                for idx in pool:
-                    if idx not in seen:
-                        seen.add(idx)
-                        uniq.append(idx)
-                        if len(uniq) >= k:
-                            break
-                uniq.sort()
-            picked = tuple(uniq)
+            inter = _pick_spaced(pool[:-1], k - 1) if len(pool) > 1 else ()
+            picked = tuple(sorted(set(inter) | {pool[-1]}))
 
     n_pass, c_start, c_end = _detect_loop_config(hf_text_config)
     return LayerTapPlan(
@@ -215,6 +432,8 @@ def resolve_layer_tap_plan(
         total_layers=total,
         full_attention_indices=full_idx,
         has_final_norm_tap=use_final_norm,
+        final_norm_style=norm_style,
+        has_recurrent_layers=has_recurrent,
         loop_num_passes=n_pass,
         loop_core_start=c_start,
         loop_core_end=c_end,
@@ -238,20 +457,57 @@ class StaticMultiLayerTapBuffer:
         max_tokens: int = 512,
         num_taps: int = 4,
         hf_text_config: Any | None = None,
+        tap_layer_ids: Sequence[int] | None = None,
+        minimum_gap: int = 1,
+        tap_bias: str = "uniform",
         device: torch.device | str | None = None,
         dtype: torch.dtype = torch.bfloat16,
     ) -> None:
-        self.plan = resolve_layer_tap_plan(target_model, hf_text_config=hf_text_config, num_taps=num_taps)
+        self.plan = resolve_layer_tap_plan(
+            target_model,
+            hf_text_config=hf_text_config,
+            num_taps=num_taps,
+            tap_layer_ids=tap_layer_ids,
+            minimum_gap=minimum_gap,
+            tap_bias=tap_bias,
+        )
         self.hidden_size = int(hidden_size)
         self.max_tokens = max(1, int(max_tokens))
         self.num_taps = len(self.plan.tap_indices) + (1 if self.plan.has_final_norm_tap else 0)
         if device is None:
-            try:
-                device = next(target_model.parameters()).device
-            except StopIteration:
-                device = torch.device("cpu")
+            # Resolve device from tapped decoder layers / final_norm first so a CPU-offloaded
+            # `embed_tokens` (often the first parameter of the target model) NEVER tricks the
+            # static tap buffer onto CPU (which would cause illegal D2H inside CUDA graph capture!).
+            inferred_dev: torch.device | None = None
+            layers_dev = _find_decoder_layers(target_model)
+            cand_mods: list[nn.Module] = []
+            if layers_dev is not None and self.plan.tap_indices:
+                for t_idx in self.plan.tap_indices:
+                    if 0 <= t_idx < len(layers_dev):
+                        cand_mods.append(layers_dev[t_idx])
+            fn_dev = _find_final_norm(target_model)
+            if fn_dev is not None:
+                cand_mods.append(fn_dev)
+            for mod_d in cand_mods:
+                for p_d in mod_d.parameters():
+                    if p_d.device.type != "meta":
+                        inferred_dev = p_d.device
+                        if inferred_dev.type in ("cuda", "xpu"):
+                            break
+                if inferred_dev is not None and inferred_dev.type in ("cuda", "xpu"):
+                    break
+            if inferred_dev is None:
+                for p_d in target_model.parameters():
+                    if p_d.device.type != "meta":
+                        inferred_dev = p_d.device
+                        if inferred_dev.type in ("cuda", "xpu"):
+                            break
+            device = inferred_dev if inferred_dev is not None else torch.device("cpu")
         self.device = torch.device(device)
-        self.dtype = dtype if self.device.type == "cuda" else torch.float32
+        if self.device.type in ("cuda", "xpu"):
+            self.dtype = dtype
+        else:
+            self.dtype = dtype if dtype in (torch.bfloat16, torch.float32) else torch.float32
 
         # Pre-allocated static GPU buffers (zero allocations during forward / CUDA graph replay!)
         self.buffers = torch.zeros(
@@ -260,6 +516,7 @@ class StaticMultiLayerTapBuffer:
             device=self.device,
         )
         self._last_written_tokens: list[int] = [0] * max(1, self.num_taps)
+        self._last_total_tokens: list[int] = [0] * max(1, self.num_taps)
         self._write_counts: list[int] = [0] * max(1, self.num_taps)
         self._handles: list[Any] = []
         self._install_hooks(target_model)
@@ -293,18 +550,13 @@ class StaticMultiLayerTapBuffer:
                             and h0.shape == h1.shape
                             and int(h0.shape[-1]) == self.hidden_size
                         ):
-                            f0 = h0.detach().reshape(-1, self.hidden_size)
-                            f1 = h1.detach().reshape(-1, self.hidden_size)
-                            n = min(int(f0.shape[0]), self.max_tokens)
-                            if n <= 0:
-                                return
-                            dst = self.buffers[s_idx, :n]
-                            if f0.dtype == self.dtype and f1.dtype == self.dtype:
-                                torch.add(f0[:n], f1[:n], out=dst)
-                            else:
-                                torch.add(f0[:n].to(dtype=self.dtype), f1[:n].to(dtype=self.dtype), out=dst)
-                            self._last_written_tokens[s_idx] = n
-                            self._write_counts[s_idx] += 1
+                            _tap_write_add(self.buffers, s_idx, h0.detach(), h1.detach())
+                            if not torch.compiler.is_compiling():
+                                n_tot = int(h0.numel() // self.hidden_size)
+                                n = min(n_tot, self.max_tokens)
+                                self._last_written_tokens[s_idx] = n
+                                self._last_total_tokens[s_idx] = n_tot
+                                self._write_counts[s_idx] += 1
                             return
                         h_single = h0 if isinstance(h0, torch.Tensor) else None
                     elif isinstance(output, torch.Tensor):
@@ -314,13 +566,13 @@ class StaticMultiLayerTapBuffer:
 
                     if h_single is None or int(h_single.shape[-1]) != self.hidden_size:
                         return
-                    h_flat = h_single.detach().reshape(-1, self.hidden_size)
-                    n = min(int(h_flat.shape[0]), self.max_tokens)
-                    if n <= 0:
-                        return
-                    self.buffers[s_idx, :n].copy_(h_flat[:n].to(dtype=self.dtype))
-                    self._last_written_tokens[s_idx] = n
-                    self._write_counts[s_idx] += 1
+                    _tap_write_copy(self.buffers, s_idx, h_single.detach())
+                    if not torch.compiler.is_compiling():
+                        n_tot = int(h_single.numel() // self.hidden_size)
+                        n = min(n_tot, self.max_tokens)
+                        self._last_written_tokens[s_idx] = n
+                        self._last_total_tokens[s_idx] = n_tot
+                        self._write_counts[s_idx] += 1
 
                 return _hook
 
@@ -339,48 +591,88 @@ class StaticMultiLayerTapBuffer:
                     h_normed = output[0] if isinstance(output, (tuple, list)) and len(output) > 0 else output
                     if not isinstance(h_normed, torch.Tensor) or int(h_normed.shape[-1]) != self.hidden_size:
                         return
-                    h_flat = h_normed.detach().reshape(-1, self.hidden_size)
-                    n = min(int(h_flat.shape[0]), self.max_tokens)
-                    if n <= 0:
-                        return
-                    dst = self.buffers[norm_slot, :n]
-                    if h_flat.dtype == self.dtype:
-                        dst.copy_(h_flat[:n])
-                    else:
-                        dst.copy_(h_flat[:n].to(dtype=self.dtype))
-                    self._last_written_tokens[norm_slot] = n
-                    self._write_counts[norm_slot] += 1
+                    _tap_write_copy(self.buffers, norm_slot, h_normed.detach())
+                    if not torch.compiler.is_compiling():
+                        n_tot = int(h_normed.numel() // self.hidden_size)
+                        n = min(n_tot, self.max_tokens)
+                        self._last_written_tokens[norm_slot] = n
+                        self._last_total_tokens[norm_slot] = n_tot
+                        self._write_counts[norm_slot] += 1
 
                 self._handles.append(final_norm.register_forward_hook(_norm_hook))
 
     def set_final_norm_hidden(self, post_norm_hidden: torch.Tensor) -> None:
-        """Optionally write engine-returned post-norm `target_hidden_states` directly into tap #4."""
+        """Optionally write engine-returned post-norm `target_hidden_states` directly into tap #4 (tail-aligned)."""
         if self.num_taps == 0:
             return
         h_flat = post_norm_hidden.detach().reshape(-1, self.hidden_size)
-        n = min(int(h_flat.shape[0]), self.max_tokens)
+        n_tot = int(h_flat.shape[0])
+        n = min(n_tot, self.max_tokens)
         if n <= 0:
             return
+        src = h_flat[n_tot - n : n_tot]
         last_slot = self.num_taps - 1
         dst = self.buffers[last_slot, :n]
-        if h_flat.dtype == self.dtype:
-            dst.copy_(h_flat[:n])
+        if src.dtype == self.dtype:
+            dst.copy_(src)
         else:
-            dst.copy_(h_flat[:n].to(dtype=self.dtype))
+            dst.copy_(src.to(dtype=self.dtype))
         self._last_written_tokens[last_slot] = n
+        self._last_total_tokens[last_slot] = n_tot
         self._write_counts[last_slot] += 1
 
     def reset_pass_counters(self) -> None:
         """No-op kept for backward compatibility (unconditional overwrites are stateless)."""
         return
 
+    def tail_start_offset(self, total_tokens: int | None = None) -> int:
+        """Original sequence index corresponding to buffer position 0 (tail-retained when `total_tokens > max_tokens`)."""
+        if self.num_taps == 0:
+            return 0
+        tot = int(total_tokens) if total_tokens is not None else min(self._last_total_tokens[: self.num_taps])
+        return max(0, tot - self.max_tokens)
+
     def get_tapped_views(self, num_tokens: int | None = None) -> list[torch.Tensor]:
-        """Return zero-copy views `[h_tap_0, ..., h_tap_{M-1}]` each of shape `[n, hidden_size]`."""
+        """Return zero-copy views `[h_tap_0, ..., h_tap_{M-1}]` each of shape `[n, hidden_size]` (tail-aligned)."""
         if self.num_taps == 0:
             return []
         n = int(num_tokens) if num_tokens is not None else min(self._last_written_tokens[: self.num_taps])
         n = max(0, min(n, self.max_tokens))
         return [self.buffers[i, :n] for i in range(self.num_taps)]
+
+    def gather_tapped_hidden(
+        self,
+        indices: torch.Tensor,
+        *,
+        total_tokens: int,
+        fallback_last_hidden: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Gather `[len(indices), num_taps * hidden_size]` safely even when `total_tokens > max_tokens`.
+
+        Positions within the retained tail `[total_tokens - max_tokens, total_tokens)` receive exact
+        multi-layer taps; any earlier position falls back cleanly to `fallback_last_hidden` tiled
+        across taps (never silently dropping hidden capture to `None`).
+        """
+        if self.num_taps == 0:
+            return None
+        n_stored = min(int(total_tokens), self.max_tokens)
+        if n_stored <= 0:
+            return None
+        tail_off = max(0, int(total_tokens) - n_stored)
+        views = self.get_tapped_views(n_stored)
+        if len(views) != self.num_taps or views[0].shape[0] < n_stored:
+            return None
+        cat_tail = torch.cat(views, dim=-1)  # [n_stored, num_taps * D]
+        idx_l = indices.to(device=cat_tail.device, dtype=torch.long)
+        rel = idx_l - tail_off
+        in_tail = (rel >= 0) & (rel < n_stored)
+        gathered = cat_tail.index_select(0, rel.clamp(0, n_stored - 1))
+        if tail_off > 0 and fallback_last_hidden is not None:
+            fb_src = fallback_last_hidden.detach().reshape(-1, self.hidden_size)
+            fb_rows = fb_src.index_select(0, idx_l.clamp(0, fb_src.shape[0] - 1)).to(dtype=gathered.dtype)
+            fb_tiled = fb_rows.repeat(1, self.num_taps)
+            gathered = torch.where(in_tail.unsqueeze(-1), gathered, fb_tiled)
+        return gathered
 
     def remove(self) -> None:
         for h in self._handles:

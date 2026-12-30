@@ -18,13 +18,15 @@ Hot-path safety:
 from __future__ import annotations
 
 import atexit
+from collections import OrderedDict
 import copy
 import logging
 import os
 import threading
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import torch
 import torch.nn as nn
@@ -33,6 +35,7 @@ from safetensors.torch import load_file as load_safetensors
 from safetensors.torch import save_file as save_safetensors
 
 from .core_1d_s2 import Core1DS2, OpaqueContextBridge, OpaqueFeatureBridge
+from .supercharge import normalize_lora_id
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +67,155 @@ class ReplayConfig:
     enable_burst_dedup: bool = True
     burst_dedup_cap: int = 4096
     gear2_min_unique_bursts: int = 512
+    # Scale & duty-cycle options (local -> enterprise B300/B=512+ tuning)
+    ctx_replay_cap: int | None = None
+    max_train_batch: int = 0  # 0 = unlimited; >0 pauses online training above this batch size
+    min_decode_steps_between_trains: int = 8
+    mid_batch_throttle_threshold: int = 8
+    mid_batch_throttle_steps: int = 16
+    high_batch_throttle_threshold: int = 32
+    high_batch_throttle_steps: int = 32
+    cooldown_after_steps: int = 2000
+    cooldown_decode_steps: int = 64
+    # Speculators v0.10.0 training upgrades:
+    # - Per-position loss weighting: "uniform" | "fixed-exp-decay" | "dpace" (#1334)
+    per_position_loss_weight: str = "uniform"
+    dpace_alpha: float = 0.5
+    loss_gamma: float = 4.0
+    loss_normalization: str = "valid_token_count"  # "valid_token_count" | "effective_weight_sum"
+    # - Strict top-k miss policy: "strict" (mask soft KL if gold not in top-k) | "replace" (#1217/#1563)
+    selector_miss_policy: str = "strict"
+    # - Optimizer: "adamw" (fused) | "muon" (whole-matrix Newton-Schulz Muon for 2D params, #1556)
+    optimizer: str = "adamw"
+    muon_momentum: float = 0.95
+    muon_ns_steps: int = 5
+    # - Quantized-verifier low-LR annealing continuation (#1513) & strict finite hidden guard (#1288)
+    quantized_verifier_mode: bool = False
+    anneal_start_step: int = 0
+    anneal_lr_factor: float = 0.1
+    # UniSpec v2: VECD-MoE (arXiv:2612.40254) narrow-margin (<= 0.5 nat) online QSD loss upweighting
+    enable_narrow_margin_qsd: bool = True
+    narrow_margin_threshold: float = 0.5
+    narrow_margin_boost: float = 2.0
+    # P1 VRAM compression for buf_h: "bf16" (2x cut, full fc1+fc2 grad) | "projected" (40x cut) | "fp32"
+    buf_h_mode: str = "bf16"
+    # P0/P1 Poisoning watchdog & tenant / per-LoRA adapter isolation
+    poison_day0_floor: float = 0.08
+    poison_drop_delta: float = 0.25
+    poison_cooldown_steps: int = 64
+    max_cached_tenants: int = 16
+    max_lora_adapters: int = 16
+    replay_partition_cap: int = 256
+
+
+def _newton_schulz_orthogonalize(G: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch.Tensor:
+    """5-step quintic Newton-Schulz orthogonalization for Whole-Matrix Muon (Speculators v0.10.0 #1556)."""
+    a, b, c = 3.4445, -4.7750, 2.0315
+    X = G.float()
+    transposed = X.shape[0] > X.shape[1]
+    if transposed:
+        X = X.transpose(-2, -1)
+    norm = X.norm().clamp(min=eps)
+    X = X / norm
+    for _ in range(max(1, int(steps))):
+        A = X @ X.transpose(-2, -1)
+        B = b * A + c * (A @ A)
+        X = a * X + B @ X
+    if transposed:
+        X = X.transpose(-2, -1)
+    return X.to(dtype=G.dtype)
+
+
+class WholeMatrixMuon(torch.optim.Optimizer):
+    """Whole-matrix Muon optimizer for 2D weight matrices with AdamW fallback for 1D params (#1556)."""
+
+    def __init__(
+        self,
+        params: Any,
+        *,
+        lr: float = 1e-3,
+        momentum: float = 0.95,
+        weight_decay: float = 1e-2,
+        ns_steps: int = 5,
+    ) -> None:
+        defaults = dict(lr=float(lr), momentum=float(momentum), weight_decay=float(weight_decay), ns_steps=int(ns_steps))
+        super().__init__(params, defaults)
+
+    @torch.no_grad()
+    def step(self, closure: Any = None) -> Any:
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        for group in self.param_groups:
+            lr = float(group["lr"])
+            mu = float(group["momentum"])
+            wd = float(group["weight_decay"])
+            ns_steps = int(group["ns_steps"])
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                g = p.grad
+                st = self.state[p]
+                if "exp_avg" not in st:
+                    st["step"] = torch.zeros((), dtype=torch.float32, device=p.device)
+                    st["exp_avg"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+                    st["exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+                st["step"].add_(1.0)
+                buf = st["exp_avg"]
+                if wd != 0.0:
+                    p.mul_(1.0 - lr * wd)
+                if p.ndim == 2 and min(p.shape) >= 2:
+                    buf.mul_(mu).add_(g, alpha=1.0 - mu)
+                    upd = g.lerp(buf, mu)  # Nesterov momentum
+                    ortho = _newton_schulz_orthogonalize(upd, steps=ns_steps)
+                    # Moonlight / Speculators RMS-matched scaling (`0.2 * sqrt(max(rows, cols))`)
+                    # so AdamW learning rates transfer directly to Muon without retuning.
+                    scale = 0.2 * (float(max(p.shape[0], p.shape[1])) ** 0.5)
+                    p.add_(ortho, alpha=-lr * scale)
+                else:
+                    buf.mul_(0.9).add_(g, alpha=0.1)
+                    v = st["exp_avg_sq"]
+                    v.mul_(0.999).addcmul_(g, g, value=0.001)
+                    step_n = float(st["step"].item()) if p.device.type == "cpu" else st["step"]
+                    bc1 = 1.0 - (0.9 ** step_n)
+                    bc2 = 1.0 - (0.999 ** step_n)
+                    denom = (v / bc2).sqrt().add_(1e-8)
+                    p.addcdiv_(buf / bc1, denom, value=-lr)
+        return loss
+
+
+def _compute_per_position_weights(
+    per_tok_nll: torch.Tensor,   # [B, K] fp32
+    valid_mask: torch.Tensor,    # [B, K] fp32 (0 or 1)
+    *,
+    mode: str = "uniform",
+    dpace_alpha: float = 0.5,
+    gamma: float = 4.0,
+) -> torch.Tensor:
+    """Compute per-position `[B, K]` loss weights (`uniform`, `fixed-exp-decay`, or `dpace` #1334)."""
+    B, K = per_tok_nll.shape
+    if mode == "uniform" or K <= 1:
+        return valid_mask
+    if mode == "fixed-exp-decay":
+        pos = torch.arange(K, device=per_tok_nll.device, dtype=torch.float32)
+        decay = torch.exp(-pos / max(0.5, float(gamma)))  # [K]
+        return valid_mask * decay.unsqueeze(0)
+    if mode == "dpace":
+        with torch.no_grad():
+            # Convert per-position CE -> smoothed confidence in (0, 1], then cumulative survival
+            conf = torch.exp(-per_tok_nll.detach().clamp(0.0, 20.0))
+            a = max(0.0, min(1.0, float(dpace_alpha)))
+            smooth_p = (1.0 - a) * conf + a
+            smooth_p = torch.where(valid_mask > 0.0, smooth_p, torch.ones_like(smooth_p))
+            # Prefix survival prod_{j < k} smooth_p[:, j]
+            ones = torch.ones((B, 1), device=per_tok_nll.device, dtype=torch.float32)
+            cum_surv = torch.cumprod(torch.cat([ones, smooth_p[:, :-1]], dim=1), dim=1)
+            # Suffix sum normalized so earlier positions carry cumulative downstream survival credit
+            rev_cs = torch.cumsum(cum_surv.flip(dims=[1]), dim=1).flip(dims=[1])
+            w = rev_cs / rev_cs[:, :1].clamp(min=1e-6)
+        return valid_mask * w
+    return valid_mask
 
 
 class AsyncAdapterTrainer:
@@ -78,44 +230,63 @@ class AsyncAdapterTrainer:
         self.K = int(self.cfg.k_max)
         self.k_soft = int(self.cfg.k_soft)
         self.total_cap = int(self.cfg.fifo_cap + self.cfg.reservoir_cap)
+        self._sink_idx = self.total_cap  # Extra throwaway sink row for collision-free masked dedup writes
+        self._alloc_cap = self.total_cap + 1
         self.hidden_dim = int(core.bridge.target_dim) if core.bridge is not None else 0
+        self.buf_h_mode = str(getattr(self.cfg, "buf_h_mode", "bf16") or "bf16").strip().lower()
+        if self.buf_h_mode == "projected" and core.bridge is not None:
+            self._buf_h_dim = int(core.bridge.bottleneck)
+            self._buf_h_dtype = torch.bfloat16 if self.device.type != "cuda" or torch.cuda.is_bf16_supported() else torch.float16
+        elif self.buf_h_mode == "fp32":
+            self._buf_h_dim = self.hidden_dim
+            self._buf_h_dtype = torch.float32
+        else:
+            self._buf_h_dim = self.hidden_dim
+            self._buf_h_dtype = torch.bfloat16 if (self.device.type != "cuda" or torch.cuda.is_bf16_supported()) else torch.float16
 
-        # Pre-allocated GPU replay ring (zero dynamic allocation, zero host sync on ingest!)
-        self.buf_z = torch.zeros((self.total_cap, self.K, self.d_u), device=self.device, dtype=self.dtype)
+        # Pre-allocated GPU replay ring (+1 sink row so filtered duplicate bursts never collide with index 0!)
+        self.buf_z = torch.zeros((self._alloc_cap, self.K, self.d_u), device=self.device, dtype=self.dtype)
         self.buf_h = (
-            torch.zeros((self.total_cap, self.hidden_dim), device=self.device, dtype=torch.float32)
+            torch.zeros((self._alloc_cap, self._buf_h_dim), device=self.device, dtype=self._buf_h_dtype)
             if self.hidden_dim > 0
             else None
         )
-        self.buf_toks = torch.full((self.total_cap, self.K), -1, device=self.device, dtype=torch.int32)
-        self.buf_topk_ids = torch.zeros((self.total_cap, self.K, self.k_soft), device=self.device, dtype=torch.int32)
-        self.buf_topk_lp = torch.full((self.total_cap, self.K, self.k_soft), -20.0, device=self.device, dtype=torch.bfloat16)
-        self.buf_has_topk = torch.zeros((self.total_cap,), device=self.device, dtype=torch.bool)
-        self.buf_has_h = torch.zeros((self.total_cap,), device=self.device, dtype=torch.bool)
+        self.buf_toks = torch.full((self._alloc_cap, self.K), -1, device=self.device, dtype=torch.int32)
+        self.buf_topk_ids = torch.zeros((self._alloc_cap, self.K, self.k_soft), device=self.device, dtype=torch.int32)
+        self.buf_topk_lp = torch.full((self._alloc_cap, self.K, self.k_soft), -20.0, device=self.device, dtype=torch.bfloat16)
+        self.buf_has_topk = torch.zeros((self._alloc_cap,), device=self.device, dtype=torch.bool)
+        self.buf_has_h = torch.zeros((self._alloc_cap,), device=self.device, dtype=torch.bool)
         self.gear2_ctx_len = int(self.cfg.gear2_ctx_len)
         self.buf_ctx_toks = torch.full(
-            (self.total_cap, self.gear2_ctx_len), -1, device=self.device, dtype=torch.int32
+            (self._alloc_cap, self.gear2_ctx_len), -1, device=self.device, dtype=torch.int32
         )
         self._any_ctx_cpu: bool = False
-        # W_h = 32 OpaqueContextBridge replay ring (1024 recent snapshots = 16 MB, generation-tagged)
+        # W_h = 32..512 OpaqueContextBridge replay ring (+1 sink row for masked dedup writes)
         self.ctx_window: int = int(core.ctx_bridge.window) if core.ctx_bridge is not None else 32
         self.ctx_dim: int = int(core.ctx_bridge.ctx_dim) if core.ctx_bridge is not None else 256
-        self.ctx_replay_cap: int = 1024
+        if self.cfg.ctx_replay_cap is not None and int(self.cfg.ctx_replay_cap) > 0:
+            raw_ctx_cap = max(16, int(self.cfg.ctx_replay_cap))
+        else:
+            raw_ctx_cap = max(64, min(1024, (32 * 1024) // max(1, self.ctx_window)))
+        self.ctx_replay_cap: int = 1 << (raw_ctx_cap.bit_length() - 1)
+        self._ctx_sink_idx: int = self.ctx_replay_cap
         self.buf_ctx_ring: torch.Tensor | None = (
-            torch.zeros((self.ctx_replay_cap, self.ctx_window, self.ctx_dim), device=self.device, dtype=self.dtype)
+            torch.zeros((self.ctx_replay_cap + 1, self.ctx_window, self.ctx_dim), device=self.device, dtype=self.dtype)
             if core.ctx_bridge is not None
             else None
         )
         self.buf_ctx_len: torch.Tensor | None = (
-            torch.zeros((self.ctx_replay_cap,), device=self.device, dtype=torch.int32)
+            torch.zeros((self.ctx_replay_cap + 1,), device=self.device, dtype=torch.int32)
             if core.ctx_bridge is not None
             else None
         )
         self.buf_ctx_gen: torch.Tensor | None = (
-            torch.full((self.ctx_replay_cap,), -1, device=self.device, dtype=torch.long)
+            torch.full((self.ctx_replay_cap + 1,), -1, device=self.device, dtype=torch.long)
             if core.ctx_bridge is not None
             else None
         )
+        self._sink_idx_t = torch.tensor(self._sink_idx, device=self.device, dtype=torch.long)
+        self._ctx_sink_idx_t = torch.tensor(self._ctx_sink_idx, device=self.device, dtype=torch.long)
         # Pre-allocated 4096-entry burst-hash ring for zero-sync GPU replay deduplication
         self._dedup_cap: int = max(64, int(self.cfg.burst_dedup_cap))
         self._dedup_mask: int = self._dedup_cap - 1
@@ -132,30 +303,59 @@ class AsyncAdapterTrainer:
         self._decode_steps_since_train: int = 0
         self._pending_steps_per_job: int = int(self.cfg.train_steps_per_job)
         self._train_steps_done: int = 0
+        self._narrow_margin_steps: int = 0
         self._swaps_applied: int = 0
 
-        # Shadow copies of online adapters for double-buffered background training
-        self.shadow_w_res = nn.Parameter(core.w_res.detach().clone())
-        self.shadow_la = copy.deepcopy(core.byte_lora_a).to(self.device)
-        self.shadow_lb = copy.deepcopy(core.byte_lora_b).to(self.device)
+        # Shadow copies of online adapters for double-buffered background training.
+        # On FP16 GPUs (e.g. Turing T4), keep FP32 master weights for AdamW so eps=1e-8 never underflows to NaN!
+        self._shadow_dtype = torch.float32 if self.dtype == torch.float16 else self.dtype
+        self.shadow_w_res = nn.Parameter(core.w_res.detach().to(device=self.device, dtype=self._shadow_dtype).clone())
+        self.shadow_la = copy.deepcopy(core.byte_lora_a).to(device=self.device, dtype=self._shadow_dtype)
+        self.shadow_lb = copy.deepcopy(core.byte_lora_b).to(device=self.device, dtype=self._shadow_dtype)
         self.shadow_bridge: OpaqueFeatureBridge | None = (
-            copy.deepcopy(core.bridge).to(self.device) if core.bridge is not None else None
+            copy.deepcopy(core.bridge).to(device=self.device, dtype=self._shadow_dtype) if core.bridge is not None else None
         )
         self.shadow_ctx_bridge: OpaqueContextBridge | None = (
-            copy.deepcopy(core.ctx_bridge).to(self.device) if core.ctx_bridge is not None else None
+            copy.deepcopy(core.ctx_bridge).to(device=self.device, dtype=self._shadow_dtype) if core.ctx_bridge is not None else None
+        )
+        self.shadow_parallel_head: Any = (
+            copy.deepcopy(core.parallel_head).to(device=self.device, dtype=self._shadow_dtype)
+            if core.parallel_head is not None
+            else None
+        )
+        self.shadow_hot_vocab: Any = (
+            copy.deepcopy(core.hot_vocab).to(device=self.device, dtype=self._shadow_dtype)
+            if core.hot_vocab is not None
+            else None
         )
         self._shadow_params: list[nn.Parameter] = [self.shadow_w_res, self.shadow_la.weight, self.shadow_lb.weight]
         if self.shadow_bridge is not None:
             self._shadow_params.extend(list(self.shadow_bridge.parameters()))
         if self.shadow_ctx_bridge is not None:
             self._shadow_params.extend(list(self.shadow_ctx_bridge.parameters()))
-        self.opt = torch.optim.AdamW(
-            self._shadow_params,
-            lr=self.cfg.lr,
-            weight_decay=self.cfg.weight_decay,
-            fused=(self.device.type == "cuda"),
-        )
-        self._eye = torch.eye(self.d_u, device=self.device, dtype=self.dtype)
+        if self.shadow_parallel_head is not None:
+            self._shadow_params.extend(list(self.shadow_parallel_head.parameters()))
+        if self.shadow_hot_vocab is not None:
+            self._shadow_params.extend(list(self.shadow_hot_vocab.parameters()))
+        opt_name = str(self.cfg.optimizer or "adamw").strip().lower()
+        base_lr = float(self.cfg.lr) * (float(self.cfg.anneal_lr_factor) if self.cfg.quantized_verifier_mode and self.cfg.anneal_start_step == 0 else 1.0)
+        if opt_name == "muon":
+            self.opt: torch.optim.Optimizer = WholeMatrixMuon(
+                self._shadow_params,
+                lr=base_lr,
+                momentum=self.cfg.muon_momentum,
+                weight_decay=self.cfg.weight_decay,
+                ns_steps=self.cfg.muon_ns_steps,
+            )
+        else:
+            self.opt = torch.optim.AdamW(
+                self._shadow_params,
+                lr=base_lr,
+                weight_decay=self.cfg.weight_decay,
+                fused=(self.device.type == "cuda"),
+            )
+        self._base_lr = float(self.cfg.lr)
+        self._eye = torch.eye(self.d_u, device=self.device, dtype=self._shadow_dtype)
 
         # Gear-2: 8-layer SwiGLU w2-LoRA shadow weights + frozen base_w2 for idempotent 0.00 ms merge
         self.n_layers = len(core.backbone.blocks)
@@ -174,12 +374,21 @@ class AsyncAdapterTrainer:
         for m in self.shadow_w2_b:
             nn.init.zeros_(m.weight)
         self._g2_params: list[nn.Parameter] = list(self.shadow_w2_a.parameters()) + list(self.shadow_w2_b.parameters())
-        self.opt_g2 = torch.optim.AdamW(
-            self._g2_params,
-            lr=self.cfg.gear2_lr,
-            weight_decay=self.cfg.weight_decay,
-            fused=(self.device.type == "cuda"),
-        )
+        if opt_name == "muon":
+            self.opt_g2: torch.optim.Optimizer = WholeMatrixMuon(
+                self._g2_params,
+                lr=self.cfg.gear2_lr,
+                momentum=self.cfg.muon_momentum,
+                weight_decay=self.cfg.weight_decay,
+                ns_steps=self.cfg.muon_ns_steps,
+            )
+        else:
+            self.opt_g2 = torch.optim.AdamW(
+                self._g2_params,
+                lr=self.cfg.gear2_lr,
+                weight_decay=self.cfg.weight_decay,
+                fused=(self.device.type == "cuda"),
+            )
         self._g2_trained: bool = False
         self._g2_swap_dirty: bool = False
         self.watchdog_resets: int = 0
@@ -189,23 +398,56 @@ class AsyncAdapterTrainer:
 
         # Async coordination primitives (persistent daemon worker thread: zero per-job thread spawn)
         self._lock = threading.Lock()
+        self._live_swap_lock = threading.Lock()
         self._training_active: bool = False
         self._swap_ready: bool = False
+        self._sm_paused: bool = False
+        self._poison_cooldown_steps: int = 0
+        self._alpha_baseline_ema: float | None = None
+        self._active_tenant_id: str | None = None
+        # True LRU-bounded per-`lora_id` / `(tenant_id, lora_id)` adapter bank (`_tenant_snapshots` alias preserved)
+        self._adapter_bank: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._tenant_snapshots: OrderedDict[str, dict[str, Any]] = self._adapter_bank
+        self._adapter_switches: int = 0
+        self._adapter_evictions: int = 0
+        self._adapter_train_steps: dict[str, int] = {}
+        self._adapter_rr_cursor: int = 0
+        self._cold_snapshot: dict[str, Any] = {}
         if self.device.type == "cuda":
             self._train_stream: Any = torch.cuda.Stream(device=self.device)
             self._ready_event: Any = torch.cuda.Event()
+            self._ingest_event: Any = torch.cuda.Event()
         elif self.device.type == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
             self._train_stream = torch.xpu.Stream(device=self.device)
             self._ready_event = torch.xpu.Event()
+            self._ingest_event = torch.xpu.Event()
         else:
             self._train_stream = None
             self._ready_event = None
+            self._ingest_event = None
+        self._ingest_event_recorded: bool = False
+        self._cold_snapshot = self._snapshot_current_shadow()
         self._wake_ev = threading.Event()
         self._idle_ev = threading.Event()
         self._idle_ev.set()
         self._stop_worker: bool = False
+        self._poison_alpha_ref: torch.Tensor | None = None
+        self._poison_check_enabled: bool = True
         self._worker: threading.Thread | None = None
-        atexit.register(self.stop)
+        _self_ref = weakref.ref(self)
+
+        def _atexit_stop() -> None:
+            inst = _self_ref()
+            if inst is not None:
+                inst.stop()
+
+        self._atexit_cb = _atexit_stop
+        atexit.register(_atexit_stop)
+
+    def attach_alpha_ema_ref(self, alpha_ema_tensor: torch.Tensor | None, *, enabled: bool = True) -> None:
+        """Attach runtime's GPU `alpha_ema` tensor so the background thread runs live poisoning checks with 0 hot-path sync."""
+        self._poison_alpha_ref = alpha_ema_tensor
+        self._poison_check_enabled = bool(enabled)
 
     def stop(self) -> None:
         self._stop_worker = True
@@ -250,7 +492,10 @@ class AsyncAdapterTrainer:
             n_new = is_new.to(torch.int64).sum()
             self._unique_bursts_gpu.add_(n_new)
             new_offs = (is_new.to(torch.long).cumsum(0) - 1).clamp_min(0)
-            fifo_idx = (self._fifo_ptr + new_offs) % self.cfg.fifo_cap
+            raw_fifo_idx = (self._fifo_ptr + new_offs) % self.cfg.fifo_cap
+            # Route duplicate (`~is_new`) rows to the dedicated sink row so they NEVER collide with index 0
+            # or overwrite live unique replay entries in ANY buffer (`z`, `toks`, `h`, `topk`, `ctx`).
+            fifo_idx = torch.where(is_new, raw_fifo_idx, self._sink_idx_t.expand(B))
             self._fifo_ptr.add_(n_new.to(torch.long))
         else:
             offs = torch.arange(B, device=dev, dtype=torch.long)
@@ -259,44 +504,56 @@ class AsyncAdapterTrainer:
             fifo_idx = (self._fifo_ptr + offs) % self.cfg.fifo_cap
             self._fifo_ptr.add_(B)
 
-        # Masked write into FIFO ring so duplicate bursts never overwrite unique replay slots
-        m2 = is_new.view(B, 1)
-        m3 = is_new.view(B, 1, 1)
-        self.buf_z[fifo_idx, :K_in] = torch.where(
-            m3, z_steps[:, :K_in].to(device=dev, dtype=self.dtype), self.buf_z[fifo_idx, :K_in]
-        )
+        # Collision-free scatter writes: every `is_new` row has a unique index in [0, fifo_cap-1];
+        # every `~is_new` row writes harmlessly into `_sink_idx` (never sampled by training!).
+        self.buf_z[fifo_idx, :K_in] = z_steps[:, :K_in].to(device=dev, dtype=self.dtype)
         new_toks = torch.full((B, self.K), -1, device=dev, dtype=torch.int32)
         new_toks[:, :K_in] = target_toks[:, :K_in].to(device=dev, dtype=torch.int32)
-        self.buf_toks[fifo_idx] = torch.where(m2, new_toks, self.buf_toks[fifo_idx])
+        self.buf_toks[fifo_idx] = new_toks
 
         if self.buf_h is not None and h_raw is not None:
-            self.buf_h[fifo_idx] = torch.where(
-                m2, h_raw.to(device=dev, dtype=torch.float32), self.buf_h[fifo_idx]
-            )
-            self.buf_has_h[fifo_idx] = torch.where(is_new, torch.ones_like(is_new), self.buf_has_h[fifo_idx])
+            h_f32 = h_raw.to(device=dev, dtype=torch.float32)
+            # Reject non-finite hidden rows (FP8/NVFP4 overflow guard, Speculators v0.10.0 #1288) with zero sync
+            h_finite = torch.isfinite(h_f32).all(dim=-1)
+            h_safe = torch.where(h_finite.view(B, 1), h_f32, torch.zeros_like(h_f32))
+            if self.buf_h_mode == "projected" and self.core.bridge is not None:
+                h_store = self.core.bridge.project_ctx(h_safe).to(dtype=self._buf_h_dtype)
+            else:
+                h_store = h_safe.to(dtype=self._buf_h_dtype)
+            self.buf_h[fifo_idx] = h_store
+            self.buf_has_h[fifo_idx] = h_finite
         else:
-            self.buf_has_h[fifo_idx] = torch.where(is_new, torch.zeros_like(is_new), self.buf_has_h[fifo_idx])
+            self.buf_has_h[fifo_idx] = False
 
         if topk_ids is not None and topk_lp is not None:
+            if topk_ids.ndim == 2:
+                topk_ids = topk_ids.unsqueeze(1)
+            if topk_lp.ndim == 2:
+                topk_lp = topk_lp.unsqueeze(1)
+            k_tk = min(int(topk_ids.shape[1]), K_in)
             ks = min(int(topk_ids.shape[-1]), self.k_soft)
-            self.buf_topk_ids[fifo_idx, :K_in, :ks] = topk_ids[:, :K_in, :ks].to(device=dev, dtype=torch.int32)
-            self.buf_topk_lp[fifo_idx, :K_in, :ks] = topk_lp[:, :K_in, :ks].to(device=dev, dtype=torch.bfloat16)
-            self.buf_has_topk.index_copy_(0, fifo_idx, topk_ids[:, 0, 0].to(device=dev) >= 0)
+            tk_ids_pad = torch.full((B, self.K, self.k_soft), -1, device=dev, dtype=torch.int32)
+            tk_lp_pad = torch.full((B, self.K, self.k_soft), -20.0, device=dev, dtype=torch.bfloat16)
+            tk_ids_pad[:, :k_tk, :ks] = topk_ids[:, :k_tk, :ks].to(device=dev, dtype=torch.int32)
+            tk_lp_pad[:, :k_tk, :ks] = topk_lp[:, :k_tk, :ks].to(device=dev, dtype=torch.bfloat16)
+            self.buf_topk_ids[fifo_idx] = tk_ids_pad
+            self.buf_topk_lp[fifo_idx] = tk_lp_pad
+            self.buf_has_topk[fifo_idx] = topk_ids[:, 0, 0].to(device=dev) >= 0
             self._any_topk_cpu = True
         else:
-            self.buf_has_topk.index_fill_(0, fifo_idx, False)
+            self.buf_has_topk[fifo_idx] = False
 
         if ctx_toks is not None and ctx_toks.numel() > 0:
             lc = min(int(ctx_toks.shape[1]), self.gear2_ctx_len)
             if lc == self.gear2_ctx_len:
-                self.buf_ctx_toks.index_copy_(0, fifo_idx, ctx_toks[:, -lc:].to(device=dev, dtype=torch.int32))
+                self.buf_ctx_toks[fifo_idx] = ctx_toks[:, -lc:].to(device=dev, dtype=torch.int32)
             else:
                 new_ctx = torch.full((B, self.gear2_ctx_len), -1, device=dev, dtype=torch.int32)
                 new_ctx[:, -lc:] = ctx_toks[:, -lc:].to(device=dev, dtype=torch.int32)
-                self.buf_ctx_toks.index_copy_(0, fifo_idx, new_ctx)
+                self.buf_ctx_toks[fifo_idx] = new_ctx
             self._any_ctx_cpu = True
         else:
-            self.buf_ctx_toks.index_fill_(0, fifo_idx, -1)
+            self.buf_ctx_toks[fifo_idx] = -1
 
         if (
             self.buf_ctx_ring is not None
@@ -305,16 +562,20 @@ class AsyncAdapterTrainer:
             and ctx_ring is not None
             and ctx_len is not None
         ):
-            c_idx = fifo_idx & (self.ctx_replay_cap - 1)
+            raw_c_idx = fifo_idx & (self.ctx_replay_cap - 1)
+            c_idx = torch.where(is_new, raw_c_idx, self._ctx_sink_idx_t.expand(B))
             self.buf_ctx_ring[c_idx] = ctx_ring[:, : self.ctx_window, : self.ctx_dim].to(device=dev, dtype=self.dtype)
             self.buf_ctx_len[c_idx] = ctx_len.to(device=dev, dtype=torch.int32)
             self.buf_ctx_gen[c_idx] = fifo_idx
 
-        # Every 4th ingest batch, also copy row 0 into the 512-slot long-term reservoir
+        # Every 4th ingest batch, copy the first UNIQUE (`is_new`) row into the reservoir (zero sync!)
         if self.cfg.reservoir_cap > 0 and (self._total_ingested_cpu % 4 == 0):
-            res_idx = self.cfg.fifo_cap + (self._res_ptr % self.cfg.reservoir_cap)
-            self._res_ptr.add_(1)
-            src = fifo_idx[0:1]
+            any_new = is_new.any()
+            first_new_pos = is_new.to(torch.int8).argmax()
+            raw_res_idx = self.cfg.fifo_cap + (self._res_ptr % self.cfg.reservoir_cap)
+            res_idx = torch.where(any_new, raw_res_idx, self._sink_idx_t.view(1))
+            self._res_ptr.add_(any_new.to(torch.long))
+            src = fifo_idx[first_new_pos : first_new_pos + 1]
             self.buf_z[res_idx] = self.buf_z[src]
             self.buf_toks[res_idx] = self.buf_toks[src]
             self.buf_ctx_toks[res_idx] = self.buf_ctx_toks[src]
@@ -325,9 +586,20 @@ class AsyncAdapterTrainer:
             self.buf_topk_lp[res_idx] = self.buf_topk_lp[src]
             self.buf_has_topk[res_idx] = self.buf_has_topk[src]
 
+        # Record inter-stream event on main stream so `_train_stream` waits before reading replay buffers!
+        if self._ingest_event is not None:
+            if self.device.type == "cuda" and not torch.cuda.is_current_stream_capturing():
+                self._ingest_event.record(torch.cuda.current_stream(self.device))
+                self._ingest_event_recorded = True
+            elif self.device.type == "xpu" and hasattr(torch, "xpu"):
+                self._ingest_event.record(torch.xpu.current_stream(self.device))
+                self._ingest_event_recorded = True
+
         self._total_ingested_cpu += B
         self._ingests_since_train += B
         self._decode_steps_since_train += 1
+        if self._poison_cooldown_steps > 0:
+            self._poison_cooldown_steps -= 1
 
     def _run_shadow_steps(self, n_steps: int) -> float:
         """Run `n_steps` of `B=32` mini-batch multi-step `top16` Soft-KL (or hard-CE) on shadow adapters."""
@@ -376,16 +648,27 @@ class AsyncAdapterTrainer:
 
                 b_deltas = None
                 if self.shadow_bridge is not None and self.buf_h is not None:
-                    h_b = torch.nan_to_num(self.buf_h[idx], nan=0.0, posinf=0.0, neginf=0.0).clamp(-1e3, 1e3)
-                    bd = self.shadow_bridge(h_b)
+                    h_b = torch.nan_to_num(self.buf_h[idx].float(), nan=0.0, posinf=0.0, neginf=0.0).clamp(-1e3, 1e3)
+                    if self.buf_h_mode == "projected":
+                        y_p = self.shadow_bridge.fc2(h_b.to(dtype=self.shadow_bridge.fc2.weight.dtype)) * self.shadow_bridge.scale
+                        y_p = y_p * self.shadow_bridge.confidence_gate(y_p.dtype)
+                        bd = y_p.view(B, self.shadow_bridge.k_horizons, self.d_u)
+                    else:
+                        bd = self.shadow_bridge(h_b)
                     if bd is not None:
                         b_deltas = bd * has_h.view(B, 1, 1).to(dtype=bd.dtype)
 
-                z_eff_all = z_b
-                if b_deltas is not None:
+                z_eff_all = z_b.to(dtype=self._shadow_dtype)
+                if self.shadow_parallel_head is not None:
+                    k_ph = min(self.K, int(self.shadow_parallel_head.k_horizons))
+                    z_par = self.shadow_parallel_head(z_eff_all[:, 0, :], K=k_ph, b_deltas=b_deltas)
+                    if k_ph < self.K:
+                        z_par = torch.cat([z_par, z_eff_all[:, k_ph:, :]], dim=1)
+                    z_eff_all = 0.5 * z_eff_all + 0.5 * z_par.to(dtype=self._shadow_dtype)
+                elif b_deltas is not None:
                     k_lim = min(self.K, b_deltas.shape[1])
-                    z_eff_all = z_b.clone()
-                    z_eff_all[:, :k_lim, :] = z_b[:, :k_lim, :] + b_deltas[:, :k_lim, :]
+                    z_eff_all = z_eff_all.clone()
+                    z_eff_all[:, :k_lim, :] = z_eff_all[:, :k_lim, :] + b_deltas[:, :k_lim, :].to(dtype=self._shadow_dtype)
                 if (
                     self.shadow_ctx_bridge is not None
                     and self.buf_ctx_ring is not None
@@ -397,38 +680,78 @@ class AsyncAdapterTrainer:
                     c_ring = self.buf_ctx_ring[c_slot]  # [B, W, ctx_dim]
                     c_len = torch.where(c_valid, self.buf_ctx_len[c_slot], torch.zeros_like(self.buf_ctx_len[c_slot]))
                     ctx_gate = (
-                        (self.shadow_bridge.ema_count >= self.shadow_bridge.ema_warmup).to(dtype=z_eff_all.dtype)
+                        self.shadow_bridge.confidence_gate(self._shadow_dtype)
                         if self.shadow_bridge is not None
                         else None
                     )
-                    # Broadcast W_h=32 context ring across K horizons
+                    # Broadcast W_h context ring across K horizons
                     c_ring_k = c_ring.unsqueeze(1).expand(B, self.K, self.ctx_window, self.ctx_dim)
                     c_len_k = c_len.unsqueeze(1).expand(B, self.K)
                     ctx_delta = self.shadow_ctx_bridge(z_eff_all, c_ring_k, c_len_k, gate=ctx_gate)
-                    z_eff_all = z_eff_all + ctx_delta
-                z_eff_all = z_eff_all @ readout_m  # [B, K, d_u]
+                    z_eff_all = z_eff_all + ctx_delta.to(dtype=self._shadow_dtype)
+                z_eff_all = (z_eff_all @ readout_m).to(dtype=self.dtype)  # [B, K, d_u]
 
-                # Pure-GPU masked loss (zero host-device syncs; masks phantom padded vocab IDs > V_max!)
+                # Pure-GPU masked loss with optional DPACE / exp-decay per-position weighting (#1334)
                 valid_mask = ((toks_b >= 0) & (toks_b <= V_max)).to(torch.float32)  # [B, K]
                 flat_z = z_eff_all.reshape(B * self.K, self.d_u)
                 flat_w = valid_mask.reshape(-1)
 
                 clamped_hard = toks_b.reshape(-1).long().clamp(0, V_max)
-                loss_hard = self.core.byte_sequence_nll(
+                raw_hard_loss, per_tok_hard_nll = self.core.byte_sequence_nll(
                     flat_z,
                     v_ids_lut[clamped_hard, :L_train].long(),
                     v_lens_lut[clamped_hard].long().clamp(max=L_train - 1),
                     flat_w,
                     byte_lora_a=self.shadow_la,
                     byte_lora_b=self.shadow_lb,
+                    return_per_token=True,
                 )
+                pos_w = _compute_per_position_weights(
+                    per_tok_hard_nll.view(B, self.K),
+                    valid_mask,
+                    mode=self.cfg.per_position_loss_weight,
+                    dpace_alpha=self.cfg.dpace_alpha,
+                    gamma=self.cfg.loss_gamma,
+                )
+                # VECD-MoE (arXiv:2612.40254): upweight narrow top-1/top-2 verifier margin (<= 0.5 nat)
+                # positions where 69.3% of quantized-target draft rejections occur (NaN-safe, zero sync!).
+                narrow_boost_active = False
+                if self._any_topk_cpu and self.cfg.enable_narrow_margin_qsd and self.k_soft >= 2 and float(self.cfg.narrow_margin_boost) > 1.0:
+                    tk_ids_m = self.buf_topk_ids[idx, :, :2]  # [B, K, 2]
+                    tk_lp_m = self.buf_topk_lp[idx, :, :2].float()  # [B, K, 2]
+                    fin_m = torch.isfinite(tk_lp_m).all(dim=-1) & (tk_ids_m[:, :, 0] >= 0) & (tk_ids_m[:, :, 1] >= 0)
+                    margin_bk = (tk_lp_m[:, :, 0] - tk_lp_m[:, :, 1]).clamp(min=0.0)
+                    is_narrow = has_tk.unsqueeze(1) & fin_m & (margin_bk <= float(self.cfg.narrow_margin_threshold))
+                    m_scale = torch.where(
+                        is_narrow,
+                        torch.full_like(pos_w, float(self.cfg.narrow_margin_boost)),
+                        torch.ones_like(pos_w),
+                    )
+                    pos_w = pos_w * m_scale
+                    narrow_boost_active = True
+                    self._narrow_margin_steps += 1
+                if self.cfg.per_position_loss_weight != "uniform" or narrow_boost_active:
+                    denom_h = (
+                        pos_w.sum().clamp(min=1e-6)
+                        if (self.cfg.loss_normalization == "effective_weight_sum" or narrow_boost_active)
+                        else valid_mask.sum().clamp(min=1e-6)
+                    )
+                    loss_hard = (per_tok_hard_nll.view(B, self.K) * pos_w).sum() / denom_h
+                else:
+                    loss_hard = raw_hard_loss
+
                 if self._any_topk_cpu:
                     kk_s = min(8, self.k_soft)
                     tk_ids = self.buf_topk_ids[idx, :, :kk_s]  # [B, K, kk_s]
                     tk_lp = self.buf_topk_lp[idx, :, :kk_s]    # [B, K, kk_s]
                     flat_ids = tk_ids.reshape(B * self.K, kk_s)
                     flat_probs = F.softmax(tk_lp.reshape(B * self.K, kk_s).float(), dim=-1)
-                    row_w = (valid_mask * has_tk.unsqueeze(1).to(torch.float32)).reshape(-1, 1)
+                    # Strict selector miss policy (#1217/#1563): mask soft KL when gold token is outside top-K
+                    if self.cfg.selector_miss_policy == "strict":
+                        gold_in_topk = (tk_ids == toks_b.unsqueeze(-1)).any(dim=-1).to(torch.float32)  # [B, K]
+                        row_w = (pos_w * has_tk.unsqueeze(1).to(torch.float32) * gold_in_topk).reshape(-1, 1)
+                    else:
+                        row_w = (pos_w * has_tk.unsqueeze(1).to(torch.float32)).reshape(-1, 1)
                     weights = (flat_probs * row_w * ((flat_ids >= 0) & (flat_ids <= V_max)).to(torch.float32)).reshape(-1)
                     z_rep = flat_z.unsqueeze(1).expand(B * self.K, kk_s, self.d_u).reshape(-1, self.d_u)
                     clamped = flat_ids.reshape(-1).long().clamp(0, V_max)
@@ -444,10 +767,42 @@ class AsyncAdapterTrainer:
                 else:
                     loss = loss_hard
 
+                # DSpruce exact shortlist + tail calibration loss for HotVocabHead when active
+                if (
+                    self.shadow_hot_vocab is not None
+                    and self.core.hot_vocab is not None
+                    and int(self.core.hot_vocab.hot_count.item()) > 0
+                ):
+                    with torch.no_grad():
+                        self.shadow_hot_vocab.hot_token_ids.copy_(self.core.hot_vocab.hot_token_ids)
+                        self.shadow_hot_vocab.hot_count.copy_(self.core.hot_vocab.hot_count)
+                    q_s, q_tail, _ = self.shadow_hot_vocab.score_shortlist(flat_z.to(dtype=self._shadow_dtype), temperature=1.0)
+                    # Map target token IDs to shortlist slot or tail
+                    s_ids = self.shadow_hot_vocab.hot_token_ids  # [M]
+                    matches = (toks_b.reshape(-1, 1) == s_ids.unsqueeze(0)) & (s_ids.unsqueeze(0) >= 0)  # [N, M]
+                    in_s = matches.any(dim=-1)
+                    hit_pos = matches.to(torch.int64).argmax(dim=-1)
+                    p_hit = q_s.gather(1, hit_pos.unsqueeze(1)).squeeze(1)
+                    p_tgt = torch.where(in_s, p_hit, q_tail.squeeze(-1)).clamp(min=1e-7)
+                    loss_ds = -(torch.log(p_tgt) * flat_w).sum() / flat_w.sum().clamp(min=1e-6)
+                    loss = loss + 0.25 * loss_ds
+
+                # Optional low-LR annealing for quantized-verifier continuation (#1513)
+                if (
+                    self.cfg.quantized_verifier_mode
+                    and self.cfg.anneal_start_step > 0
+                    and self._train_steps_done == self.cfg.anneal_start_step
+                ):
+                    annealed_lr = self._base_lr * float(self.cfg.anneal_lr_factor)
+                    for pg in self.opt.param_groups:
+                        pg["lr"] = annealed_lr
+
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self._shadow_params, 1.0)
                 self.opt.step()
                 self._train_steps_done += 1
+                if self._active_tenant_id is not None:
+                    self._adapter_train_steps[self._active_tenant_id] = int(self._train_steps_done)
 
                 # Gear-2: periodic 8-layer SwiGLU w2-LoRA micro-step (gated on >=512 UNIQUE bursts!)
                 if (
@@ -531,12 +886,18 @@ class AsyncAdapterTrainer:
 
         z_g2 = torch.stack(z_burst, dim=1)  # [B2, K, d_u]
         with torch.no_grad():
-            readout_m = self._eye + self.shadow_w_res.detach()
+            readout_m = (self._eye + self.shadow_w_res.detach()).to(dtype=self.dtype)
             b_deltas = None
             if self.shadow_bridge is not None and self.buf_h is not None:
-                bd = self.shadow_bridge(self.buf_h[idx])
+                h_b2 = self.buf_h[idx].float()
+                if self.buf_h_mode == "projected":
+                    y_p2 = self.shadow_bridge.fc2(h_b2.to(dtype=self.shadow_bridge.fc2.weight.dtype)) * self.shadow_bridge.scale
+                    y_p2 = y_p2 * self.shadow_bridge.confidence_gate(y_p2.dtype)
+                    bd = y_p2.view(B2, self.shadow_bridge.k_horizons, self.d_u)
+                else:
+                    bd = self.shadow_bridge(h_b2)
                 if bd is not None:
-                    b_deltas = (bd * has_h.view(B2, 1, 1).to(dtype=bd.dtype)).detach()
+                    b_deltas = (bd * has_h.view(B2, 1, 1).to(dtype=bd.dtype)).to(dtype=self.dtype).detach()
 
         if b_deltas is not None:
             k_lim = min(self.K, b_deltas.shape[1])
@@ -583,30 +944,39 @@ class AsyncAdapterTrainer:
         self._g2_trained = True
         self._g2_swap_dirty = True
 
+    def set_sm_pause(self, paused: bool) -> None:
+        """Pause/resume background training from the Speculate-or-Learn SM controller (`arXiv:2612.00081`)."""
+        self._sm_paused = bool(paused)
+
     def maybe_trigger_train(self, *, force_sync: bool = False, batch_size: int = 1) -> bool:
         """Launch async shadow training when enough new samples arrived (never blocks hot path)."""
         if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            return False
+        if not force_sync and (self._sm_paused or self._poison_cooldown_steps > 0):
             return False
         if self._total_ingested_cpu < self.cfg.min_samples_to_train:
             return False
         steps_to_run = int(self.cfg.train_steps_per_job)
         if not force_sync:
+            if self.cfg.max_train_batch > 0 and batch_size > self.cfg.max_train_batch:
+                return False
             # Duty-cycle throttle: NEVER fire GPU backprop on consecutive decode steps!
-            # Previously, `_ingests_since_train += B` triggered a full 4-step training job on EVERY
-            # single decode step at B >= 32 (100% SM contention -> 3-5x step latency blowup).
-            if self._train_steps_done >= 2000:
-                if self._decode_steps_since_train < 64:
+            if self.cfg.cooldown_after_steps > 0 and self._train_steps_done >= self.cfg.cooldown_after_steps:
+                if self._decode_steps_since_train < self.cfg.cooldown_decode_steps:
                     return False
                 steps_to_run = 1
-            elif batch_size >= 32:
-                if self._decode_steps_since_train < 32:
+            elif batch_size >= self.cfg.high_batch_throttle_threshold:
+                if self._decode_steps_since_train < self.cfg.high_batch_throttle_steps:
                     return False
                 steps_to_run = 1
-            elif batch_size >= 8:
-                if self._decode_steps_since_train < 16:
+            elif batch_size >= self.cfg.mid_batch_throttle_threshold:
+                if self._decode_steps_since_train < self.cfg.mid_batch_throttle_steps:
                     return False
                 steps_to_run = min(steps_to_run, 2)
-            elif self._decode_steps_since_train < 8 or self._ingests_since_train < self.cfg.train_every_ingests:
+            elif (
+                self._decode_steps_since_train < self.cfg.min_decode_steps_between_trains
+                or self._ingests_since_train < self.cfg.train_every_ingests
+            ):
                 return False
 
         if force_sync or not self.cfg.async_enabled or self._train_stream is None:
@@ -653,8 +1023,7 @@ class AsyncAdapterTrainer:
                         }
 
     @torch.no_grad()
-    def _capture_lkg_snapshot(self) -> None:
-        """Capture last-known-good adapter snapshot for instant NaN/poisoning rollback."""
+    def _snapshot_current_shadow(self) -> dict[str, Any]:
         snap: dict[str, Any] = {
             "w_res": self.shadow_w_res.detach().clone(),
             "la": self.shadow_la.weight.detach().clone(),
@@ -666,16 +1035,21 @@ class AsyncAdapterTrainer:
         if self.shadow_bridge is not None:
             snap["b_fc1"] = self.shadow_bridge.fc1.weight.detach().clone()
             snap["b_fc2"] = self.shadow_bridge.fc2.weight.detach().clone()
+            snap["b_gru_in"] = self.shadow_bridge.h_to_gru_in.weight.detach().clone()
+            snap["b_rej_h"] = self.shadow_bridge.rejected_h_proj.weight.detach().clone()
         if self.shadow_ctx_bridge is not None:
             snap["ctx_q"] = self.shadow_ctx_bridge.q_proj.weight.detach().clone()
+            snap["ctx_k"] = self.shadow_ctx_bridge.k_proj.weight.detach().clone()
             snap["ctx_v"] = self.shadow_ctx_bridge.v_proj.weight.detach().clone()
             snap["ctx_o"] = self.shadow_ctx_bridge.o_proj.weight.detach().clone()
-        self._lkg_snapshot = snap
+        if self.shadow_parallel_head is not None:
+            snap["par_sd"] = {k: v.detach().clone() for k, v in self.shadow_parallel_head.state_dict().items()}
+        if self.shadow_hot_vocab is not None:
+            snap["hot_sd"] = {k: v.detach().clone() for k, v in self.shadow_hot_vocab.state_dict().items()}
+        return snap
 
     @torch.no_grad()
-    def _restore_lkg_snapshot(self, reason: str) -> None:
-        """Revert shadow adapters to last-known-good snapshot and clear corrupted optimizer state."""
-        snap = self._lkg_snapshot
+    def _apply_snapshot_to_shadow(self, snap: dict[str, Any]) -> None:
         if not snap:
             return
         self.shadow_w_res.data.copy_(snap["w_res"])
@@ -684,15 +1058,38 @@ class AsyncAdapterTrainer:
         if self.shadow_bridge is not None and "b_fc1" in snap:
             self.shadow_bridge.fc1.weight.data.copy_(snap["b_fc1"])
             self.shadow_bridge.fc2.weight.data.copy_(snap["b_fc2"])
+            if "b_gru_in" in snap:
+                self.shadow_bridge.h_to_gru_in.weight.data.copy_(snap["b_gru_in"])
+            if "b_rej_h" in snap:
+                self.shadow_bridge.rejected_h_proj.weight.data.copy_(snap["b_rej_h"])
         if self.shadow_ctx_bridge is not None and "ctx_q" in snap:
             self.shadow_ctx_bridge.q_proj.weight.data.copy_(snap["ctx_q"])
+            if "ctx_k" in snap:
+                self.shadow_ctx_bridge.k_proj.weight.data.copy_(snap["ctx_k"])
             self.shadow_ctx_bridge.v_proj.weight.data.copy_(snap["ctx_v"])
             self.shadow_ctx_bridge.o_proj.weight.data.copy_(snap["ctx_o"])
+        if self.shadow_parallel_head is not None and "par_sd" in snap:
+            self.shadow_parallel_head.load_state_dict(snap["par_sd"], strict=False)
+        if self.shadow_hot_vocab is not None and "hot_sd" in snap:
+            self.shadow_hot_vocab.load_state_dict(snap["hot_sd"], strict=False)
         for l_i in range(self.n_layers):
             self.shadow_w2_a[l_i].weight.data.copy_(snap["w2_a"][l_i])
             self.shadow_w2_b[l_i].weight.data.copy_(snap["w2_b"][l_i])
         self._g2_trained = bool(snap.get("g2_trained", False))
         self._g2_swap_dirty = True
+
+    @torch.no_grad()
+    def _capture_lkg_snapshot(self) -> None:
+        """Capture last-known-good adapter snapshot for instant NaN/poisoning rollback."""
+        self._lkg_snapshot = self._snapshot_current_shadow()
+
+    @torch.no_grad()
+    def _restore_lkg_snapshot(self, reason: str) -> None:
+        """Revert shadow adapters to last-known-good snapshot and clear corrupted optimizer state."""
+        snap = self._lkg_snapshot
+        if not snap:
+            return
+        self._apply_snapshot_to_shadow(snap)
         # Reset optimizer moment buffers in-place (zero post-mount cudaMalloc!)
         for opt in (self.opt, self.opt_g2):
             for st in opt.state.values():
@@ -706,17 +1103,582 @@ class AsyncAdapterTrainer:
         logger.warning("UniSpec watchdog reverted adapter to last-known-good (%s; resets=%d)", reason, self.watchdog_resets)
 
     @torch.no_grad()
+    def clear_replay_ring(self) -> None:
+        """Wipe replay buffers and dedup hash table cleanly (used on tenant isolation / reset)."""
+        self.wait_idle()
+        self._fifo_ptr.zero_()
+        self._res_ptr.zero_()
+        self._unique_bursts_gpu.zero_()
+        self._unique_bursts_cpu = 0
+        self._dedup_table.fill_(-1)
+        self._total_ingested_cpu = 0
+        self._ingests_since_train = 0
+        self._any_topk_cpu = False
+        self._any_ctx_cpu = False
+        self.buf_toks.fill_(-1)
+        self.buf_has_h.zero_()
+        self.buf_has_topk.zero_()
+        self.buf_ctx_toks.fill_(-1)
+        if self.buf_ctx_len is not None:
+            self.buf_ctx_len.zero_()
+        if self.buf_ctx_gen is not None:
+            self.buf_ctx_gen.fill_(-1)
+
+    @property
+    def _active_adapter_key(self) -> str | None:
+        return self._active_tenant_id
+
+    @_active_adapter_key.setter
+    def _active_adapter_key(self, val: str | None) -> None:
+        self._active_tenant_id = val
+
+    def _effective_max_adapters(self) -> int:
+        ml = int(getattr(self.cfg, "max_lora_adapters", 16) or 16)
+        mt = int(getattr(self.cfg, "max_cached_tenants", 16) or 16)
+        if ml != 16:
+            return max(1, ml)
+        if mt != 16:
+            return max(1, mt)
+        return max(1, ml)
+
+    def _replay_partition_cap(self) -> int:
+        return max(16, min(int(self.cfg.fifo_cap), int(getattr(self.cfg, "replay_partition_cap", 256) or 256)))
+
+    @staticmethod
+    def _clone_snapshot_to_device(snap: dict[str, Any], target_device: torch.device | str) -> dict[str, Any]:
+        dev = torch.device(target_device)
+        out: dict[str, Any] = {}
+        for k, v in snap.items():
+            if isinstance(v, torch.Tensor):
+                out[k] = v.detach().to(device=dev).clone()
+            elif isinstance(v, list):
+                out[k] = [x.detach().to(device=dev).clone() if isinstance(x, torch.Tensor) else x for x in v]
+            elif isinstance(v, dict):
+                out[k] = {
+                    sk: (sv.detach().to(device=dev).clone() if isinstance(sv, torch.Tensor) else sv)
+                    for sk, sv in v.items()
+                }
+            else:
+                out[k] = v
+        return out
+
+    @torch.no_grad()
+    def _reset_optimizer_states_inplace(self) -> None:
+        """Zero AdamW/Muon moment buffers in-place (zero cudaMalloc, zero cross-LoRA momentum bleed!)."""
+        for opt in (self.opt, self.opt_g2):
+            for st in opt.state.values():
+                if "step" in st and isinstance(st["step"], torch.Tensor):
+                    st["step"].zero_()
+                if "exp_avg" in st and isinstance(st["exp_avg"], torch.Tensor):
+                    st["exp_avg"].zero_()
+                if "exp_avg_sq" in st and isinstance(st["exp_avg_sq"], torch.Tensor):
+                    st["exp_avg_sq"].zero_()
+
+    @torch.no_grad()
+    def _capture_active_replay_partition(self) -> dict[str, Any] | None:
+        """Snapshot the active GPU FIFO ring into a compact CPU partition for lossless LoRA switching."""
+        if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            return None
+        if self.device.type == "cuda" and int(torch.cuda.get_sync_debug_mode()) != 0:
+            ptr = int(self._total_ingested_cpu)
+        else:
+            ptr = int(self._fifo_ptr.item())
+        n_valid = min(ptr, int(self.cfg.fifo_cap))
+        if n_valid <= 0:
+            return None
+        cap = self._replay_partition_cap()
+        take = min(n_valid, cap)
+        # Extract the most recent `take` entries in chronological order from the circular FIFO ring
+        start_abs = ptr - take
+        idxs = (torch.arange(start_abs, ptr, device=self.device, dtype=torch.long)) % int(self.cfg.fifo_cap)
+        stage_dev = self.device if (self.device.type == "cuda" and int(torch.cuda.get_sync_debug_mode()) != 0) else torch.device("cpu")
+        part: dict[str, Any] = {
+            "z": self.buf_z.index_select(0, idxs).detach().to(device=stage_dev).clone(),
+            "toks": self.buf_toks.index_select(0, idxs).detach().to(device=stage_dev).clone(),
+            "has_h": self.buf_has_h.index_select(0, idxs).detach().to(device=stage_dev).clone(),
+            "has_topk": self.buf_has_topk.index_select(0, idxs).detach().to(device=stage_dev).clone(),
+            "pending_ingests": int(self._ingests_since_train),
+        }
+        if self.buf_h is not None:
+            part["h"] = self.buf_h.index_select(0, idxs).detach().to(device=stage_dev).clone()
+        if self._any_topk_cpu:
+            part["topk_ids"] = self.buf_topk_ids.index_select(0, idxs).detach().to(device=stage_dev).clone()
+            part["topk_lp"] = self.buf_topk_lp.index_select(0, idxs).detach().to(device=stage_dev).clone()
+        if self._any_ctx_cpu:
+            part["ctx_toks"] = self.buf_ctx_toks.index_select(0, idxs).detach().to(device=stage_dev).clone()
+        return part
+
+    @torch.no_grad()
+    def _restore_replay_partition(self, part: dict[str, Any] | None) -> None:
+        """Restore a saved per-LoRA replay partition into the clean active GPU ring (zero cross-LoRA residue)."""
+        self.clear_replay_ring()
+        if not part:
+            return
+        z_src = part.get("z")
+        toks_src = part.get("toks")
+        if z_src is None or toks_src is None or int(z_src.shape[0]) == 0:
+            return
+        n = min(int(z_src.shape[0]), int(self.cfg.fifo_cap))
+        self.buf_z[:n].copy_(z_src[-n:].to(device=self.device, dtype=self.dtype))
+        self.buf_toks[:n].copy_(toks_src[-n:].to(device=self.device, dtype=torch.int32))
+        if self.buf_h is not None and part.get("h") is not None:
+            self.buf_h[:n].copy_(part["h"][-n:].to(device=self.device, dtype=self._buf_h_dtype))
+        if part.get("has_h") is not None:
+            self.buf_has_h[:n].copy_(part["has_h"][-n:].to(device=self.device, dtype=torch.bool))
+        if part.get("topk_ids") is not None and part.get("topk_lp") is not None:
+            self.buf_topk_ids[:n].copy_(part["topk_ids"][-n:].to(device=self.device, dtype=torch.int32))
+            self.buf_topk_lp[:n].copy_(part["topk_lp"][-n:].to(device=self.device, dtype=torch.bfloat16))
+            if part.get("has_topk") is not None:
+                self.buf_has_topk[:n].copy_(part["has_topk"][-n:].to(device=self.device, dtype=torch.bool))
+            self._any_topk_cpu = True
+        if part.get("ctx_toks") is not None:
+            self.buf_ctx_toks[:n].copy_(part["ctx_toks"][-n:].to(device=self.device, dtype=torch.int32))
+            self._any_ctx_cpu = True
+        self._fifo_ptr.fill_(n)
+        self._unique_bursts_gpu.fill_(n)
+        self._unique_bursts_cpu = n
+        self._total_ingested_cpu = n
+        self._ingests_since_train = int(part.get("pending_ingests", n))
+
+    def _evict_lru_if_needed(self, *, protect_keys: set[str] | None = None) -> None:
+        max_a = self._effective_max_adapters()
+        protected = set(protect_keys or ())
+        if self._active_tenant_id is not None:
+            protected.add(self._active_tenant_id)
+        while len(self._adapter_bank) > max_a:
+            evict_k = None
+            for cand_k in self._adapter_bank.keys():
+                if cand_k not in protected:
+                    evict_k = cand_k
+                    break
+            if evict_k is None:
+                break
+            self._adapter_bank.pop(evict_k, None)
+            self._adapter_train_steps.pop(evict_k, None)
+            self._adapter_evictions += 1
+
+    def _ensure_bank_entry(self, adapter_key: str) -> dict[str, Any]:
+        entry = self._adapter_bank.get(adapter_key)
+        if entry is None:
+            entry = {
+                "weights": self._clone_snapshot_to_device(self._cold_snapshot, "cpu"),
+                "train_steps_done": 0,
+                "replay": None,
+            }
+            self._adapter_bank[adapter_key] = entry
+            self._evict_lru_if_needed(protect_keys={adapter_key})
+        else:
+            self._adapter_bank.move_to_end(adapter_key)
+        return entry
+
+    @torch.no_grad()
+    def _stage_replay_for_inactive_adapter(
+        self,
+        adapter_key: str,
+        z_steps: torch.Tensor,
+        target_toks: torch.Tensor,
+        h_raw: torch.Tensor | None = None,
+        topk_ids: torch.Tensor | None = None,
+        topk_lp: torch.Tensor | None = None,
+        ctx_toks: torch.Tensor | None = None,
+    ) -> None:
+        """Append sliced rows for a non-active LoRA strictly into its isolated replay partition (0 cross-LoRA bleed)."""
+        B = int(z_steps.shape[0])
+        if B <= 0:
+            return
+        if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            return
+        entry = self._ensure_bank_entry(adapter_key)
+        stage_dev = self.device if (self.device.type == "cuda" and int(torch.cuda.get_sync_debug_mode()) != 0) else torch.device("cpu")
+        K_in = min(int(z_steps.shape[1]), self.K)
+        z_new = torch.zeros((B, self.K, self.d_u), device=stage_dev, dtype=self.dtype)
+        z_new[:, :K_in].copy_(z_steps[:, :K_in].detach().to(device=stage_dev, dtype=self.dtype))
+        toks_new = torch.full((B, self.K), -1, device=stage_dev, dtype=torch.int32)
+        toks_new[:, :K_in].copy_(target_toks[:, :K_in].detach().to(device=stage_dev, dtype=torch.int32))
+
+        h_new: torch.Tensor | None = None
+        has_h_new = torch.zeros((B,), device=stage_dev, dtype=torch.bool)
+        if self.buf_h is not None and h_raw is not None:
+            h_f32 = h_raw.detach().to(device=self.device, dtype=torch.float32)
+            h_fin = torch.isfinite(h_f32).all(dim=-1)
+            h_safe = torch.where(h_fin.view(B, 1), h_f32, torch.zeros_like(h_f32))
+            if self.buf_h_mode == "projected" and self.core.bridge is not None:
+                h_store = self.core.bridge.project_ctx(h_safe).to(dtype=self._buf_h_dtype)
+            else:
+                h_store = h_safe.to(dtype=self._buf_h_dtype)
+            h_new = h_store.to(device=stage_dev)
+            has_h_new = h_fin.to(device=stage_dev, dtype=torch.bool)
+
+        tk_ids_new: torch.Tensor | None = None
+        tk_lp_new: torch.Tensor | None = None
+        has_tk_new = torch.zeros((B,), device=stage_dev, dtype=torch.bool)
+        if topk_ids is not None and topk_lp is not None:
+            ti = topk_ids.unsqueeze(1) if topk_ids.ndim == 2 else topk_ids
+            tlp = topk_lp.unsqueeze(1) if topk_lp.ndim == 2 else topk_lp
+            k_tk = min(int(ti.shape[1]), K_in)
+            ks = min(int(ti.shape[-1]), self.k_soft)
+            tk_ids_new = torch.full((B, self.K, self.k_soft), -1, device=stage_dev, dtype=torch.int32)
+            tk_lp_new = torch.full((B, self.K, self.k_soft), -20.0, device=stage_dev, dtype=torch.bfloat16)
+            tk_ids_new[:, :k_tk, :ks].copy_(ti[:, :k_tk, :ks].detach().to(device=stage_dev, dtype=torch.int32))
+            tk_lp_new[:, :k_tk, :ks].copy_(tlp[:, :k_tk, :ks].detach().to(device=stage_dev, dtype=torch.bfloat16))
+            has_tk_new = (ti[:, 0, 0].detach().to(device=stage_dev) >= 0)
+
+        ctx_new: torch.Tensor | None = None
+        if ctx_toks is not None and ctx_toks.numel() > 0:
+            lc = min(int(ctx_toks.shape[1]), self.gear2_ctx_len)
+            ctx_new = torch.full((B, self.gear2_ctx_len), -1, device=stage_dev, dtype=torch.int32)
+            ctx_new[:, -lc:].copy_(ctx_toks[:, -lc:].detach().to(device=stage_dev, dtype=torch.int32))
+
+        cap = self._replay_partition_cap()
+        part = entry.get("replay")
+        if part is None:
+            entry["replay"] = {
+                "z": z_new[-cap:],
+                "toks": toks_new[-cap:],
+                "h": (h_new[-cap:] if h_new is not None else None),
+                "has_h": has_h_new[-cap:],
+                "topk_ids": (tk_ids_new[-cap:] if tk_ids_new is not None else None),
+                "topk_lp": (tk_lp_new[-cap:] if tk_lp_new is not None else None),
+                "has_topk": has_tk_new[-cap:],
+                "ctx_toks": (ctx_new[-cap:] if ctx_new is not None else None),
+                "pending_ingests": B,
+            }
+            return
+
+        def _cat_cap(old_t: torch.Tensor | None, new_t: torch.Tensor | None, fill_val: Any = 0) -> torch.Tensor | None:
+            if old_t is None and new_t is None:
+                return None
+            if old_t is None:
+                assert new_t is not None
+                n_prev = int(part["z"].shape[0])
+                pad = torch.full((n_prev, *new_t.shape[1:]), fill_val, device=stage_dev, dtype=new_t.dtype)
+                return torch.cat([pad, new_t], dim=0)[-cap:]
+            if new_t is None:
+                pad = torch.full((B, *old_t.shape[1:]), fill_val, device=stage_dev, dtype=old_t.dtype)
+                return torch.cat([old_t.to(device=stage_dev), pad], dim=0)[-cap:]
+            return torch.cat([old_t.to(device=stage_dev), new_t], dim=0)[-cap:]
+
+        part["z"] = _cat_cap(part.get("z"), z_new, 0)
+        part["toks"] = _cat_cap(part.get("toks"), toks_new, -1)
+        if self.buf_h is not None:
+            part["h"] = _cat_cap(part.get("h"), h_new, 0)
+        part["has_h"] = _cat_cap(part.get("has_h"), has_h_new, False)
+        part["topk_ids"] = _cat_cap(part.get("topk_ids"), tk_ids_new, -1)
+        part["topk_lp"] = _cat_cap(part.get("topk_lp"), tk_lp_new, -20.0)
+        part["has_topk"] = _cat_cap(part.get("has_topk"), has_tk_new, False)
+        part["ctx_toks"] = _cat_cap(part.get("ctx_toks"), ctx_new, -1)
+        part["pending_ingests"] = int(part.get("pending_ingests", 0)) + B
+
+    @torch.no_grad()
+    def ingest_gpu_for_adapters(
+        self,
+        adapter_keys: Sequence[str | None],
+        z_steps: torch.Tensor,
+        target_toks: torch.Tensor,
+        h_raw: torch.Tensor | None = None,
+        topk_ids: torch.Tensor | None = None,
+        topk_lp: torch.Tensor | None = None,
+        ctx_toks: torch.Tensor | None = None,
+        ctx_ring: torch.Tensor | None = None,
+        ctx_len: torch.Tensor | None = None,
+    ) -> list[str]:
+        """Partition a mixed-LoRA batch by `adapter_key` so concurrent LoRAs ingest independently with 0 cross-pollution."""
+        B = int(z_steps.shape[0])
+        if B <= 0:
+            return []
+        groups: dict[str, list[int]] = {}
+        for i in range(min(B, len(adapter_keys))):
+            k = adapter_keys[i]
+            if k is not None:
+                groups.setdefault(str(k), []).append(i)
+        if not groups:
+            self.ingest_gpu(
+                z_steps=z_steps,
+                target_toks=target_toks,
+                h_raw=h_raw,
+                topk_ids=topk_ids,
+                topk_lp=topk_lp,
+                ctx_toks=ctx_toks,
+                ctx_ring=ctx_ring,
+                ctx_len=ctx_len,
+            )
+            return []
+
+        # Fast path: single adapter key across all rows -> switch once (if needed) and direct zero-sync GPU ingest!
+        if len(groups) == 1:
+            only_k, idxs = next(iter(groups.items()))
+            self.switch_adapter(only_k)
+            if len(idxs) == B:
+                self.ingest_gpu(
+                    z_steps=z_steps,
+                    target_toks=target_toks,
+                    h_raw=h_raw,
+                    topk_ids=topk_ids,
+                    topk_lp=topk_lp,
+                    ctx_toks=ctx_toks,
+                    ctx_ring=ctx_ring,
+                    ctx_len=ctx_len,
+                )
+            else:
+                idx_t = torch.tensor(idxs, device=z_steps.device, dtype=torch.long)
+                self.ingest_gpu(
+                    z_steps=z_steps.index_select(0, idx_t),
+                    target_toks=target_toks.index_select(0, idx_t),
+                    h_raw=(h_raw.index_select(0, idx_t) if h_raw is not None else None),
+                    topk_ids=(topk_ids.index_select(0, idx_t) if topk_ids is not None else None),
+                    topk_lp=(topk_lp.index_select(0, idx_t) if topk_lp is not None else None),
+                    ctx_toks=(ctx_toks.index_select(0, idx_t) if ctx_toks is not None else None),
+                    ctx_ring=(ctx_ring.index_select(0, idx_t) if ctx_ring is not None else None),
+                    ctx_len=(ctx_len.index_select(0, idx_t) if ctx_len is not None else None),
+                )
+            return [only_k]
+
+        # Multi-LoRA mixed batch: bind first key if none active, ingest active key directly into GPU ring,
+        # and stage every other LoRA's rows strictly into its own isolated replay partition!
+        if self._active_tenant_id is None or self._active_tenant_id not in groups:
+            first_k = next(iter(groups.keys()))
+            if self._active_tenant_id is None:
+                self.switch_adapter(first_k)
+
+        active_ingested = False
+        for k, idxs in groups.items():
+            idx_t = torch.tensor(idxs, device=z_steps.device, dtype=torch.long)
+            z_k = z_steps.index_select(0, idx_t)
+            toks_k = target_toks.index_select(0, idx_t)
+            h_k = h_raw.index_select(0, idx_t) if h_raw is not None else None
+            ti_k = topk_ids.index_select(0, idx_t) if topk_ids is not None else None
+            tlp_k = topk_lp.index_select(0, idx_t) if topk_lp is not None else None
+            ctx_k = ctx_toks.index_select(0, idx_t) if ctx_toks is not None else None
+            if k == self._active_tenant_id:
+                active_ingested = True
+                self.ingest_gpu(
+                    z_steps=z_k,
+                    target_toks=toks_k,
+                    h_raw=h_k,
+                    topk_ids=ti_k,
+                    topk_lp=tlp_k,
+                    ctx_toks=ctx_k,
+                    ctx_ring=(ctx_ring.index_select(0, idx_t) if ctx_ring is not None else None),
+                    ctx_len=(ctx_len.index_select(0, idx_t) if ctx_len is not None else None),
+                )
+            else:
+                self._stage_replay_for_inactive_adapter(
+                    k, z_k, toks_k, h_raw=h_k, topk_ids=ti_k, topk_lp=tlp_k, ctx_toks=ctx_k
+                )
+        if not active_ingested:
+            self._decode_steps_since_train += 1
+        return list(groups.keys())
+
+    @torch.no_grad()
+    def switch_adapter(self, adapter_key: str | None, *, preserve_replay: bool = True) -> None:
+        """LRU-bounded per-`lora_id` / `(tenant_id, lora_id)` adapter swap (in-place `copy_`, 0 CUDA graph recaptures)."""
+        key = str(adapter_key) if adapter_key is not None else None
+        if key == self._active_tenant_id:
+            if key is not None and key in self._adapter_bank:
+                self._adapter_bank.move_to_end(key)
+            return
+        self.wait_idle()
+        if self._active_tenant_id is not None:
+            cur_k = self._active_tenant_id
+            prev_entry = self._adapter_bank.get(cur_k) or {}
+            prev_entry["weights"] = self._clone_snapshot_to_device(self._snapshot_current_shadow(), "cpu")
+            prev_entry["train_steps_done"] = int(self._train_steps_done)
+            if preserve_replay:
+                prev_entry["replay"] = self._capture_active_replay_partition()
+            else:
+                prev_entry["replay"] = None
+            self._adapter_bank[cur_k] = prev_entry
+            self._adapter_bank.move_to_end(cur_k)
+            self._adapter_train_steps[cur_k] = int(self._train_steps_done)
+
+        # Zero optimizer momentum buffers in-place so LoRA A's AdamW/Muon direction NEVER bleeds into LoRA B!
+        self._reset_optimizer_states_inplace()
+
+        if key is not None and key in self._adapter_bank:
+            entry = self._adapter_bank[key]
+            self._adapter_bank.move_to_end(key)
+            w_raw = entry["weights"] if ("weights" in entry and isinstance(entry["weights"], dict)) else entry
+            snap_dev = self._clone_snapshot_to_device(w_raw, self.device)
+            self._apply_snapshot_to_shadow(snap_dev)
+            self._train_steps_done = int(entry.get("train_steps_done", self._adapter_train_steps.get(key, 0)))
+            if preserve_replay:
+                self._restore_replay_partition(entry.get("replay"))
+            else:
+                self.clear_replay_ring()
+        else:
+            self.clear_replay_ring()
+            self._apply_snapshot_to_shadow(self._cold_snapshot)
+            self._train_steps_done = 0
+            if key is not None:
+                self._adapter_bank[key] = {
+                    "weights": self._clone_snapshot_to_device(self._cold_snapshot, "cpu"),
+                    "train_steps_done": 0,
+                    "replay": None,
+                }
+                self._adapter_bank.move_to_end(key)
+
+        self._active_tenant_id = key
+        self._adapter_switches += 1
+        self._evict_lru_if_needed(protect_keys=({key} if key is not None else None))
+        self._capture_lkg_snapshot()
+        with self._lock:
+            self._swap_ready = True
+        self.maybe_swap_live_weights()
+
+    @torch.no_grad()
+    def switch_tenant(self, tenant_id: str | None) -> None:
+        """Tenant-keyed adapter isolation (`arXiv:2612.26615`): delegates to LRU `switch_adapter`."""
+        self.switch_adapter(tenant_id, preserve_replay=True)
+
+    @torch.no_grad()
+    def train_ready_adapters(self, *, force_sync: bool = False, batch_size: int = 1) -> list[str]:
+        """Round-robin train ready per-LoRA partitions so concurrent mixed-LoRA traffic adapts ALL LoRAs."""
+        if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            return []
+        trained_keys: list[str] = []
+        # 1. Try currently active adapter first
+        if self.maybe_trigger_train(force_sync=force_sync, batch_size=batch_size):
+            if self._active_tenant_id is not None:
+                self._adapter_train_steps[self._active_tenant_id] = int(self._train_steps_done)
+                trained_keys.append(self._active_tenant_id)
+            if not force_sync:
+                return trained_keys
+
+        # 2. Check inactive LoRA partitions that have accumulated enough replay samples
+        if not force_sync and (
+            self._sm_paused
+            or self._poison_cooldown_steps > 0
+            or self._training_active
+            or self._decode_steps_since_train < self.cfg.min_decode_steps_between_trains
+            or (self.cfg.max_train_batch > 0 and batch_size > self.cfg.max_train_batch)
+        ):
+            return trained_keys
+        cand_keys = [k for k in list(self._adapter_bank.keys()) if k != self._active_tenant_id]
+        if not cand_keys:
+            return trained_keys
+        n_c = len(cand_keys)
+        start = self._adapter_rr_cursor % n_c
+        ordered = cand_keys[start:] + cand_keys[:start]
+        orig_active = self._active_tenant_id
+        for k in ordered:
+            entry = self._adapter_bank.get(k)
+            if not entry:
+                continue
+            part = entry.get("replay")
+            if not part or part.get("z") is None:
+                continue
+            n_rows = int(part["z"].shape[0])
+            pending = int(part.get("pending_ingests", 0))
+            if n_rows < int(self.cfg.min_samples_to_train):
+                continue
+            if (not force_sync) and pending < int(self.cfg.train_every_ingests):
+                continue
+            if force_sync and pending <= 0:
+                continue
+            self.switch_adapter(k, preserve_replay=True)
+            did_tr = self.maybe_trigger_train(force_sync=force_sync, batch_size=batch_size)
+            if did_tr:
+                self._adapter_train_steps[k] = int(self._train_steps_done)
+                trained_keys.append(k)
+                self._adapter_rr_cursor = (self._adapter_rr_cursor + 1) % max(1, n_c)
+                if not force_sync:
+                    return trained_keys
+        if force_sync and orig_active is not None and orig_active != self._active_tenant_id and orig_active in self._adapter_bank:
+            self.switch_adapter(orig_active, preserve_replay=True)
+        return trained_keys
+
+    @torch.no_grad()
+    def get_adapter_weights_snapshot(self, adapter_key: str) -> dict[str, Any] | None:
+        """Read-only diagnostic snapshot of a cached or active adapter's weights (for audit & testing)."""
+        key = str(adapter_key)
+        if key == self._active_tenant_id:
+            return self._clone_snapshot_to_device(self._snapshot_current_shadow(), "cpu")
+        entry = self._adapter_bank.get(key)
+        if entry is None:
+            return None
+        w_raw = entry["weights"] if ("weights" in entry and isinstance(entry["weights"], dict)) else entry
+        return self._clone_snapshot_to_device(w_raw, "cpu")
+
+    def get_adapter_bank_stats(self) -> dict[str, Any]:
+        """Diagnostic summary of the LRU-bounded per-LoRA / per-tenant adapter bank."""
+        return {
+            "active_adapter_key": self._active_tenant_id,
+            "max_lora_adapters": int(self._effective_max_adapters()),
+            "cached_adapter_keys": list(self._adapter_bank.keys()),
+            "cached_adapter_count": len(self._adapter_bank),
+            "adapter_switches": int(self._adapter_switches),
+            "adapter_evictions": int(self._adapter_evictions),
+            "adapter_train_steps": dict(self._adapter_train_steps),
+        }
+
+    @torch.no_grad()
+    def reset_tenant(self, tenant_id: str) -> None:
+        """Cryptographically purge a tenant's cached adapter weights (including `(tenant_id, lora_id)` keys) + replay."""
+        tid = str(tenant_id)
+        prefix_m = f"tenant={tid}::"
+        to_remove = [k for k in list(self._adapter_bank.keys()) if k == tid or k.startswith(prefix_m)]
+        for k in to_remove:
+            self._adapter_bank.pop(k, None)
+            self._adapter_train_steps.pop(k, None)
+        if self._active_tenant_id is not None and (
+            self._active_tenant_id == tid or self._active_tenant_id.startswith(prefix_m)
+        ):
+            self.clear_replay_ring()
+            self._reset_optimizer_states_inplace()
+            self._apply_snapshot_to_shadow(self._cold_snapshot)
+            self._active_tenant_id = None
+            self._train_steps_done = 0
+            self._capture_lkg_snapshot()
+            with self._lock:
+                self._swap_ready = True
+            self.maybe_swap_live_weights()
+
+    @torch.no_grad()
+    def reset_lora(self, lora_id: Any) -> int:
+        """Purge all cached/active adapter states & replay partitions belonging to `lora_id`."""
+        lid = normalize_lora_id(lora_id) or "base"
+        exact_k = f"lora={lid}"
+        suffix_m = f"::lora={lid}"
+        to_remove = [k for k in list(self._adapter_bank.keys()) if k == exact_k or k.endswith(suffix_m)]
+        for k in to_remove:
+            self._adapter_bank.pop(k, None)
+            self._adapter_train_steps.pop(k, None)
+        if self._active_tenant_id is not None and (
+            self._active_tenant_id == exact_k or self._active_tenant_id.endswith(suffix_m)
+        ):
+            self.clear_replay_ring()
+            self._reset_optimizer_states_inplace()
+            self._apply_snapshot_to_shadow(self._cold_snapshot)
+            self._active_tenant_id = None
+            self._train_steps_done = 0
+            self._capture_lkg_snapshot()
+            with self._lock:
+                self._swap_ready = True
+            self.maybe_swap_live_weights()
+        return len(to_remove)
+
+    @torch.no_grad()
     def _check_shadow_finite(self) -> bool:
         """Check finite health of all shadow adapters (runs on background thread, never hot path)."""
         tensors: list[torch.Tensor] = [self.shadow_w_res, self.shadow_la.weight, self.shadow_lb.weight]
         if self.shadow_bridge is not None:
-            tensors.extend([self.shadow_bridge.fc1.weight, self.shadow_bridge.fc2.weight])
+            tensors.extend([
+                self.shadow_bridge.fc1.weight,
+                self.shadow_bridge.fc2.weight,
+                self.shadow_bridge.h_to_gru_in.weight,
+                self.shadow_bridge.rejected_h_proj.weight,
+            ])
         if self.shadow_ctx_bridge is not None:
             tensors.extend([
                 self.shadow_ctx_bridge.q_proj.weight,
+                self.shadow_ctx_bridge.k_proj.weight,
                 self.shadow_ctx_bridge.v_proj.weight,
                 self.shadow_ctx_bridge.o_proj.weight,
             ])
+        if self.shadow_parallel_head is not None:
+            tensors.extend(list(self.shadow_parallel_head.parameters()))
+        if self.shadow_hot_vocab is not None:
+            tensors.extend(list(self.shadow_hot_vocab.parameters()))
         if self._g2_trained:
             for l_i in range(self.n_layers):
                 tensors.append(self.shadow_w2_a[l_i].weight)
@@ -728,11 +1690,29 @@ class AsyncAdapterTrainer:
         return not bool(bad.item())
 
     @torch.no_grad()
-    def check_poisoning_watchdog(self, alpha_ema_val: float, day0_floor: float = 0.08) -> bool:
-        """Off-hot-path rollback if sustained adversarial traffic collapses acceptance below Day-0 floor."""
-        if self._swaps_applied >= 10 and alpha_ema_val < day0_floor:
+    def check_poisoning_watchdog(
+        self,
+        alpha_ema_val: float,
+        day0_floor: float | None = None,
+        *,
+        drop_delta: float | None = None,
+    ) -> bool:
+        """Live rollback if adversarial/poisoning traffic collapses acceptance below floor or baseline - delta."""
+        floor = float(self.cfg.poison_day0_floor if day0_floor is None else day0_floor)
+        delta = float(self.cfg.poison_drop_delta if drop_delta is None else drop_delta)
+        val = float(alpha_ema_val)
+        if self._alpha_baseline_ema is None:
+            self._alpha_baseline_ema = val
+        elif self._swaps_applied < 10 or val >= self._alpha_baseline_ema - 0.05:
+            self._alpha_baseline_ema = 0.95 * self._alpha_baseline_ema + 0.05 * val
+
+        eff_floor = max(floor, float(self._alpha_baseline_ema) - delta) if self._swaps_applied >= 20 else floor
+        if self._swaps_applied >= 10 and val < eff_floor:
             with self._lock:
-                self._restore_lkg_snapshot(f"alpha_ema={alpha_ema_val:.3f} < floor={day0_floor:.3f}")
+                self._restore_lkg_snapshot(
+                    f"alpha_ema={val:.3f} < floor={eff_floor:.3f} (baseline={self._alpha_baseline_ema:.3f})"
+                )
+                self._poison_cooldown_steps = max(1, int(getattr(self.cfg, "poison_cooldown_steps", 64)))
                 self._swap_ready = True
             self.maybe_swap_live_weights()
             return True
@@ -748,11 +1728,17 @@ class AsyncAdapterTrainer:
                 assert self._train_stream is not None
                 stream_ctx = torch.cuda.stream(self._train_stream) if self.device.type == "cuda" else torch.xpu.stream(self._train_stream)
                 with stream_ctx:
+                    # Enforce main-stream -> _train_stream ordering before reading replay buffers!
+                    if self._ingest_event is not None and self._ingest_event_recorded:
+                        self._train_stream.wait_event(self._ingest_event)
                     self._run_shadow_steps(self._pending_steps_per_job)
                     if not self._check_shadow_finite():
                         self._restore_lkg_snapshot("non-finite shadow weights")
                     elif self._swaps_applied > 0 and (self._swaps_applied % 10 == 0):
                         self._capture_lkg_snapshot()
+                    if self._poison_check_enabled and self._poison_alpha_ref is not None and self._swaps_applied >= 10:
+                        a_val = float(self._poison_alpha_ref.detach().float().reshape(-1)[0].item())
+                        self.check_poisoning_watchdog(a_val)
                     if self._ready_event is not None:
                         self._ready_event.record(self._train_stream)
                 with self._lock:
@@ -778,25 +1764,37 @@ class AsyncAdapterTrainer:
                 return False
             self._swap_ready = False
 
-        self.core.w_res.data.copy_(self.shadow_w_res.data)
-        self.core.byte_lora_a.weight.data.copy_(self.shadow_la.weight.data)
-        self.core.byte_lora_b.weight.data.copy_(self.shadow_lb.weight.data)
-        if self.core.bridge is not None and self.shadow_bridge is not None:
-            self.core.bridge.fc1.weight.data.copy_(self.shadow_bridge.fc1.weight.data)
-            self.core.bridge.fc2.weight.data.copy_(self.shadow_bridge.fc2.weight.data)
-        if self.core.ctx_bridge is not None and self.shadow_ctx_bridge is not None:
-            self.core.ctx_bridge.q_proj.weight.data.copy_(self.shadow_ctx_bridge.q_proj.weight.data)
-            self.core.ctx_bridge.v_proj.weight.data.copy_(self.shadow_ctx_bridge.v_proj.weight.data)
-            self.core.ctx_bridge.o_proj.weight.data.copy_(self.shadow_ctx_bridge.o_proj.weight.data)
-        if self._g2_swap_dirty:
-            self._g2_swap_dirty = False
-            for l_i, blk in enumerate(self.core.backbone.blocks):
-                delta = (self.g2_scale * (self.shadow_w2_b[l_i].weight @ self.shadow_w2_a[l_i].weight)).to(
-                    dtype=blk.w2.weight.dtype
-                )
-                blk.w2.weight.data.copy_(self.base_w2[l_i] + delta)
-            self.core._gear2_w2_dirty = True
-        self._swaps_applied += 1
+        with self._live_swap_lock:
+            self.core.w_res.data.copy_(self.shadow_w_res.data)
+            self.core.byte_lora_a.weight.data.copy_(self.shadow_la.weight.data)
+            self.core.byte_lora_b.weight.data.copy_(self.shadow_lb.weight.data)
+            if self.core.bridge is not None and self.shadow_bridge is not None:
+                self.core.bridge.fc1.weight.data.copy_(self.shadow_bridge.fc1.weight.data)
+                self.core.bridge.fc2.weight.data.copy_(self.shadow_bridge.fc2.weight.data)
+                self.core.bridge.h_to_gru_in.weight.data.copy_(self.shadow_bridge.h_to_gru_in.weight.data)
+                self.core.bridge.rejected_h_proj.weight.data.copy_(self.shadow_bridge.rejected_h_proj.weight.data)
+            if self.core.ctx_bridge is not None and self.shadow_ctx_bridge is not None:
+                self.core.ctx_bridge.q_proj.weight.data.copy_(self.shadow_ctx_bridge.q_proj.weight.data)
+                self.core.ctx_bridge.k_proj.weight.data.copy_(self.shadow_ctx_bridge.k_proj.weight.data)
+                self.core.ctx_bridge.v_proj.weight.data.copy_(self.shadow_ctx_bridge.v_proj.weight.data)
+                self.core.ctx_bridge.o_proj.weight.data.copy_(self.shadow_ctx_bridge.o_proj.weight.data)
+            if self.core.parallel_head is not None and self.shadow_parallel_head is not None:
+                for p_dst, p_src in zip(self.core.parallel_head.parameters(), self.shadow_parallel_head.parameters()):
+                    p_dst.data.copy_(p_src.data)
+            if self.core.hot_vocab is not None and self.shadow_hot_vocab is not None:
+                for p_dst, p_src in zip(self.core.hot_vocab.parameters(), self.shadow_hot_vocab.parameters()):
+                    p_dst.data.copy_(p_src.data)
+            if self._g2_swap_dirty:
+                self._g2_swap_dirty = False
+                for l_i, blk in enumerate(self.core.backbone.blocks):
+                    delta = (self.g2_scale * (self.shadow_w2_b[l_i].weight @ self.shadow_w2_a[l_i].weight)).to(
+                        dtype=blk.w2.weight.dtype
+                    )
+                    blk.w2.weight.data.copy_(self.base_w2[l_i] + delta)
+                    # Rebuild FP8 w2 cache on L2<110MB GPUs so Gear-2 updates are NEVER silently ignored!
+                    blk.rebuild_fp8_w2()
+                self.core._gear2_w2_dirty = True
+            self._swaps_applied += 1
         return True
 
     def wait_idle(self) -> None:
@@ -810,27 +1808,29 @@ class AsyncAdapterTrainer:
         self.wait_idle()
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        tensors: dict[str, torch.Tensor] = {
-            "w_res": self.core.w_res.detach().cpu().contiguous(),
-            "byte_lora_a": self.core.byte_lora_a.weight.detach().cpu().contiguous(),
-            "byte_lora_b": self.core.byte_lora_b.weight.detach().cpu().contiguous(),
-            "train_steps_done": torch.tensor([self._train_steps_done], dtype=torch.int64),
-        }
-        if self.core.bridge is not None:
-            tensors["bridge_fc1"] = self.core.bridge.fc1.weight.detach().cpu().contiguous()
-            tensors["bridge_fc2"] = self.core.bridge.fc2.weight.detach().cpu().contiguous()
-            tensors["bridge_ema_mu"] = self.core.bridge.ema_mu.detach().cpu().contiguous()
-            tensors["bridge_ema_var"] = self.core.bridge.ema_var.detach().cpu().contiguous()
-            tensors["bridge_ema_count"] = self.core.bridge.ema_count.detach().cpu().contiguous()
-        if self.core.ctx_bridge is not None:
-            tensors["ctx_bridge_q"] = self.core.ctx_bridge.q_proj.weight.detach().cpu().contiguous()
-            tensors["ctx_bridge_v"] = self.core.ctx_bridge.v_proj.weight.detach().cpu().contiguous()
-            tensors["ctx_bridge_o"] = self.core.ctx_bridge.o_proj.weight.detach().cpu().contiguous()
-        if self._g2_trained:
-            tensors["lora_w2_scale"] = torch.tensor([self.g2_scale], dtype=torch.float32)
-            for l_i in range(self.n_layers):
-                tensors[f"lora_w2_a_{l_i}"] = self.shadow_w2_a[l_i].weight.detach().cpu().to(self.dtype).contiguous()
-                tensors[f"lora_w2_b_{l_i}"] = self.shadow_w2_b[l_i].weight.detach().cpu().to(self.dtype).contiguous()
+        with self._live_swap_lock:
+            tensors: dict[str, torch.Tensor] = {
+                "w_res": self.core.w_res.detach().cpu().contiguous(),
+                "byte_lora_a": self.core.byte_lora_a.weight.detach().cpu().contiguous(),
+                "byte_lora_b": self.core.byte_lora_b.weight.detach().cpu().contiguous(),
+                "train_steps_done": torch.tensor([self._train_steps_done], dtype=torch.int64),
+            }
+            if self.core.bridge is not None:
+                tensors["bridge_fc1"] = self.core.bridge.fc1.weight.detach().cpu().contiguous()
+                tensors["bridge_fc2"] = self.core.bridge.fc2.weight.detach().cpu().contiguous()
+                tensors["bridge_ema_mu"] = self.core.bridge.ema_mu.detach().cpu().contiguous()
+                tensors["bridge_ema_var"] = self.core.bridge.ema_var.detach().cpu().contiguous()
+                tensors["bridge_ema_count"] = self.core.bridge.ema_count.detach().cpu().contiguous()
+            if self.core.ctx_bridge is not None:
+                tensors["ctx_bridge_q"] = self.core.ctx_bridge.q_proj.weight.detach().cpu().contiguous()
+                tensors["ctx_bridge_k"] = self.core.ctx_bridge.k_proj.weight.detach().cpu().contiguous()
+                tensors["ctx_bridge_v"] = self.core.ctx_bridge.v_proj.weight.detach().cpu().contiguous()
+                tensors["ctx_bridge_o"] = self.core.ctx_bridge.o_proj.weight.detach().cpu().contiguous()
+            if self._g2_trained:
+                tensors["lora_w2_scale"] = torch.tensor([self.g2_scale], dtype=torch.float32)
+                for l_i in range(self.n_layers):
+                    tensors[f"lora_w2_a_{l_i}"] = self.shadow_w2_a[l_i].weight.detach().cpu().to(self.dtype).contiguous()
+                    tensors[f"lora_w2_b_{l_i}"] = self.shadow_w2_b[l_i].weight.detach().cpu().to(self.dtype).contiguous()
         tmp_p = p.with_name(f".{p.name}.tmp.{os.getpid()}.{threading.get_ident()}")
         save_safetensors(tensors, str(tmp_p))
         with open(tmp_p, "rb") as f:
@@ -888,10 +1888,13 @@ class AsyncAdapterTrainer:
                 and sd["ctx_bridge_o"].shape == self.core.ctx_bridge.o_proj.weight.shape
             ):
                 self.core.ctx_bridge.q_proj.weight.data.copy_(sd["ctx_bridge_q"].to(device=self.device, dtype=self.dtype))
+                if "ctx_bridge_k" in sd and sd["ctx_bridge_k"].shape == self.core.ctx_bridge.k_proj.weight.shape:
+                    self.core.ctx_bridge.k_proj.weight.data.copy_(sd["ctx_bridge_k"].to(device=self.device, dtype=self.dtype))
                 self.core.ctx_bridge.v_proj.weight.data.copy_(sd["ctx_bridge_v"].to(device=self.device, dtype=self.dtype))
                 self.core.ctx_bridge.o_proj.weight.data.copy_(sd["ctx_bridge_o"].to(device=self.device, dtype=self.dtype))
                 if self.shadow_ctx_bridge is not None:
                     self.shadow_ctx_bridge.q_proj.weight.data.copy_(self.core.ctx_bridge.q_proj.weight.data)
+                    self.shadow_ctx_bridge.k_proj.weight.data.copy_(self.core.ctx_bridge.k_proj.weight.data)
                     self.shadow_ctx_bridge.v_proj.weight.data.copy_(self.core.ctx_bridge.v_proj.weight.data)
                     self.shadow_ctx_bridge.o_proj.weight.data.copy_(self.core.ctx_bridge.o_proj.weight.data)
 
@@ -910,6 +1913,7 @@ class AsyncAdapterTrainer:
                         self.shadow_w2_b[l_i].weight.data.copy_(b_w)
                     delta = (g2_scale * (b_w @ a_w)).to(dtype=blk.w2.weight.dtype)
                     blk.w2.weight.data.copy_(self.base_w2[l_i] + delta)
+                    blk.rebuild_fp8_w2()
             self._g2_trained = True
             self.core._gear2_w2_dirty = True
         self._capture_lkg_snapshot()
