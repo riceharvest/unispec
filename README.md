@@ -16,7 +16,7 @@
 
 ---
 
-UniSpec replaces per-model, multi-gigabyte, teacher-distilled draft heads (`Native MTP`, `DFlash2`, `DSpark`, `EAGLE`) with a single L2-resident **`unispec-v1` (`48 MB` weights, `~530 MB` runtime VRAM incl. CUDA buffers & online adapters vs. `~2.2 GB` for Native MTP)** universal prior that mounts blind onto any model architecture and adapts online at **`0.00 ms` extra draft latency**.
+UniSpec replaces per-model, multi-gigabyte, teacher-distilled draft heads (`Native MTP`, `DFlash2`, `DSpark`, `EAGLE`) with a single L2-resident **`unispec-v1` (`48 MB` weights; `~203 MB` active CUDA runtime VRAM in `v2` / `Core1DS2-Next` vs. `~530 MB` in `v1.1` and `~2.2 GB` for Native MTP)** universal prior that mounts blind onto any model architecture and adapts online at **`0.00 ms` extra draft latency**.
 
 > **Interactive Project Page:** [riceharvest.github.io/unispec](https://riceharvest.github.io/unispec/) · **60-Second Single-GPU Demo:** [`examples/quickstart_60s.py`](examples/quickstart_60s.py)
 
@@ -24,7 +24,14 @@ UniSpec replaces per-model, multi-gigabyte, teacher-distilled draft heads (`Nati
   <img src="docs/assets/unispec_live_hud_demo.gif" alt="UniSpec Live Self-Learning HUD vs Vanilla AR" width="96%" />
 </p>
 
-### What's New in `v1.1` (`60B` Multi-Horizon CPC Prior — Same `48 MB` Footprint)
+### What's New in `v2` (`Core1DS2-Next` — Parallel Long-Context Agents & Multi-LoRA Serving)
+
+- **`Core1DS2-Next` (`UNISPEC_PROFILE=agent-parallel`):** `~203 MB` active CUDA runtime VRAM (`0 MB` leaked on `close()`), `LEND` 1-reader far anchor, `FLASHLight` basis folding, narrow-margin `VECD-MoE` QSD weighting, `CompactGDN` tree rollback, and `<50 µs` zero-oracle high-batch (`B >= 32`) / KV-pressure bypass (`B=1: 2.25×, B=8: 2.57×, B=16: 1.29×, B=32: 1.026×`).
+- **Concurrent Multi-LoRA Online Adaptation:** LRU-bounded per-`lora_id` / `(tenant_id, lora_id)` adapter bank (`UNISPEC_MAX_LORA_ADAPTERS`, default `16`) with strict per-request tenant isolation by default and opt-in `UNISPEC_TRUSTED_TEAM_MODE=1` for local/small-team servers sharing same-LoRA adaptation without cross-LoRA bleed.
+- **Quantized & CPU-Offloaded `embed_tokens` CUDA-Graph Safety:** `runtime_v2` never calls target `embed_tokens` inside CUDA graphs; `StaticMultiLayerTapBuffer` resolves devices from tapped decoder layers, plus `inspect_target_embedding_safety(model)` diagnostics.
+- **`LICENSE-WEIGHTS` v1.1:** raised organization threshold to **`$50M+`** revenue/funding and carved out self-hosted local/small-team internal routers and open-source plugins.
+
+### `v1.1` (`60B` Multi-Horizon CPC Prior — Same `48 MB` Footprint)
 
 - **+0.23 to +0.74 τ Day-0 cold-start leap** across chat, code, and JSON (resumed `21B → 60B` unique tokens with `CPC t+2..t+4` lookahead + `5B` W8A16 STE cooldown; **beats `2.6 GB` Native MTP on `Qwen4-35B` JSON `τ` (`3.17` vs `3.05`) on Request #0 before online learning even starts**).
 - **64-slot native GPU state (`CUDA` & `Vulkan 1.1`):** flat `1.65 ms` (Blackwell CUDA) / `3.4 ms` (RTX 3060 Vulkan) across `slot 0..63` with bit-exact state isolation.
@@ -85,7 +92,12 @@ flowchart LR
 ### `vLLM V1` (Zero-Fork Plugin · `TP = 1..8`)
 
 ```bash
+# Prebuilt v1.0.0 wheel (multi-arch sm_80..120 CUDA 12/13, zero compiler):
 pip install https://github.com/riceharvest/unispec/releases/download/v1.0.0/unispec-1.0.0-cp311-abi3-manylinux_2_34_x86_64.whl
+
+# Or install from `main` for latest `v2` / `Core1DS2-Next` (multi-LoRA bank, agent-parallel):
+pip install -e .
+```
 
 # Option A: One-command CLI with live τ & tok/s sparkline HUD (auto-enables in TTY; pass `--no-hud` for logs, `--dry-run` to inspect)
 unispec serve RadixArk/Qwen4-35B-A3B-NVFP4 --engine vllm --k 5
