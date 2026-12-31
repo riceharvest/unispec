@@ -230,6 +230,141 @@ if _HAS_TRITON:
             h_m = tl.where(v, h_new, h0)
             tl.store(out_masked_ptr + base1 + offs, h_m.to(out_masked_ptr.dtype.element_ty), mask=m)
 
+    @triton.jit
+    def _bridge_row_finite_kernel(
+        h_ptr,
+        vm_ptr,
+        out_eff_ptr,
+        D: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        HAS_VM: tl.constexpr,
+    ):
+        """Check per-row finiteness of [N, D] hidden states and combine with optional valid_mask."""
+        row = tl.program_id(0)
+        any_bad = tl.full([], 0, dtype=tl.int32)
+        base = row * D
+        for d0 in range(0, D, BLOCK_D):
+            offs = d0 + tl.arange(0, BLOCK_D)
+            m = offs < D
+            val = tl.load(h_ptr + base + offs, mask=m, other=0.0).to(tl.float32)
+            fin = tl.abs(val) <= 3.4028234663852886e38
+            bad_cnt = tl.sum(tl.where(m & (~fin), 1, 0), axis=0)
+            any_bad = any_bad | (bad_cnt > 0).to(tl.int32)
+        is_fin = any_bad == 0
+        if HAS_VM != 0:
+            eff = is_fin & (tl.load(vm_ptr + row) != 0)
+        else:
+            eff = is_fin
+        tl.store(out_eff_ptr + row, eff.to(tl.int8))
+
+    @triton.jit
+    def _bridge_ema_col_update_kernel(
+        h_ptr,
+        eff_mask_ptr,
+        mu_ptr,
+        var_ptr,
+        cnt_ptr,
+        out_new_cnt_ptr,
+        ema_momentum,
+        N,
+        D: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Column-parallel in-place EMA mean/var update directly from bf16/fp16/fp32 h (0 fp32 temp copy)."""
+        pid = tl.program_id(0)
+        d_offs = pid * BLOCK_C + tl.arange(0, BLOCK_C)
+        dm = d_offs < D
+        sum_x = tl.zeros([BLOCK_C], dtype=tl.float32)
+        n_valid = tl.full([], 0, dtype=tl.int32)
+        for r in range(N):
+            em = tl.load(eff_mask_ptr + r) != 0
+            if em:
+                x = tl.load(h_ptr + r * D + d_offs, mask=dm, other=0.0).to(tl.float32)
+                x = tl.maximum(tl.minimum(x, 1.0e4), -1.0e4)
+                sum_x += x
+                n_valid += 1
+        n_f = n_valid.to(tl.float32)
+        has_any = n_valid > 0
+        denom = tl.maximum(n_f, 1.0)
+        b_mean = sum_x / denom
+        sum_v = tl.zeros([BLOCK_C], dtype=tl.float32)
+        if has_any:
+            for r in range(N):
+                em = tl.load(eff_mask_ptr + r) != 0
+                if em:
+                    x = tl.load(h_ptr + r * D + d_offs, mask=dm, other=0.0).to(tl.float32)
+                    x = tl.maximum(tl.minimum(x, 1.0e4), -1.0e4)
+                    dx = x - b_mean
+                    sum_v += dx * dx
+        b_var = sum_v / denom
+        cnt = tl.load(cnt_ptr)
+        c_f = cnt.to(tl.float32)
+        m_warm = tl.minimum(n_f / tl.maximum(c_f + n_f, 1.0), 1.0)
+        m = tl.where(cnt >= 50, ema_momentum, m_warm)
+        m = tl.where(has_any, m, 0.0)
+        old_mu = tl.load(mu_ptr + d_offs, mask=dm, other=0.0).to(tl.float32)
+        old_var = tl.load(var_ptr + d_offs, mask=dm, other=1.0).to(tl.float32)
+        new_mu = old_mu * (1.0 - m) + b_mean * m
+        diff = b_mean - new_mu
+        new_var = old_var * (1.0 - m) + (b_var + diff * diff) * m
+        tl.store(mu_ptr + d_offs, new_mu.to(mu_ptr.dtype.element_ty), mask=dm)
+        tl.store(var_ptr + d_offs, new_var.to(var_ptr.dtype.element_ty), mask=dm)
+        if pid == 0:
+            tl.store(out_new_cnt_ptr, cnt + n_valid.to(tl.int64))
+
+    @triton.jit
+    def _bridge_norm_and_salience_kernel(
+        h_ptr,
+        mu_ptr,
+        var_ptr,
+        eff_mask_ptr,
+        out_hn_ptr,
+        out_sal_ptr,
+        cnt_ptr,
+        new_cnt_ptr,
+        D: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        COMPUTE_SALIENCE: tl.constexpr,
+        UPDATE_CNT: tl.constexpr,
+    ):
+        """Fused nan_to_num + clamp + z-score + RMSNorm (+ cast to fc1 dtype) + L2 salience in 1 kernel."""
+        row = tl.program_id(0)
+        if (UPDATE_CNT != 0) & (row == 0):
+            tl.store(cnt_ptr, tl.load(new_cnt_ptr))
+        base = row * D
+        rms_sq = tl.zeros([], dtype=tl.float32)
+        sal_sq = tl.zeros([], dtype=tl.float32)
+        for d0 in range(0, D, BLOCK_D):
+            offs = d0 + tl.arange(0, BLOCK_D)
+            m = offs < D
+            raw = tl.load(h_ptr + base + offs, mask=m, other=0.0).to(tl.float32)
+            x = tl.where(raw == raw, raw, 0.0)
+            x = tl.maximum(tl.minimum(x, 1.0e4), -1.0e4)
+            mu = tl.load(mu_ptr + offs, mask=m, other=0.0).to(tl.float32)
+            var = tl.load(var_ptr + offs, mask=m, other=1.0).to(tl.float32)
+            diff = x - mu
+            if COMPUTE_SALIENCE != 0:
+                sal_sq += tl.sum(tl.where(m, diff * diff, 0.0), axis=0)
+            std = tl.sqrt(tl.maximum(var, 1.0e-6)) + 1.0e-4
+            h_std = diff / std
+            rms_sq += tl.sum(tl.where(m, h_std * h_std, 0.0), axis=0)
+        inv_rms = tl.rsqrt(rms_sq / float(D) + 1.1920928955078125e-07)
+        if COMPUTE_SALIENCE != 0:
+            em = tl.load(eff_mask_ptr + row) != 0
+            sal = tl.where(em, tl.sqrt(sal_sq), -1.0)
+            tl.store(out_sal_ptr + row, sal)
+        for d0 in range(0, D, BLOCK_D):
+            offs = d0 + tl.arange(0, BLOCK_D)
+            m = offs < D
+            raw = tl.load(h_ptr + base + offs, mask=m, other=0.0).to(tl.float32)
+            x = tl.where(raw == raw, raw, 0.0)
+            x = tl.maximum(tl.minimum(x, 1.0e4), -1.0e4)
+            mu = tl.load(mu_ptr + offs, mask=m, other=0.0).to(tl.float32)
+            var = tl.load(var_ptr + offs, mask=m, other=1.0).to(tl.float32)
+            std = tl.sqrt(tl.maximum(var, 1.0e-6)) + 1.0e-4
+            h_norm = ((x - mu) / std) * inv_rms
+            tl.store(out_hn_ptr + base + offs, h_norm.to(out_hn_ptr.dtype.element_ty), mask=m)
+
 
 def _fused_gru_step(
     gi: torch.Tensor,
@@ -662,14 +797,44 @@ class OpaqueFeatureBridge(nn.Module):
     @torch.inference_mode()
     def update_ema(self, h_raw: torch.Tensor, valid_mask: torch.Tensor | None = None) -> None:
         """100% zero-sync GPU in-place EMA update (masks non-finite rows, padded rows & multi-layer taps)."""
-        hf_raw = self.flatten_taps(h_raw.detach()).float()
-        if hf_raw.ndim == 1:
-            hf_raw = hf_raw.unsqueeze(0)
-        elif hf_raw.ndim > 2:
-            hf_raw = hf_raw.reshape(-1, self.target_dim)
-        n_rows = hf_raw.shape[0]
+        h_flat = self.flatten_taps(h_raw.detach())
+        if h_flat.ndim == 1:
+            h_flat = h_flat.unsqueeze(0)
+        elif h_flat.ndim > 2:
+            h_flat = h_flat.reshape(-1, self.target_dim)
+        n_rows = int(h_flat.shape[0])
         if n_rows == 0:
             return
+        if _HAS_TRITON and h_flat.is_cuda and n_rows <= 128 and h_flat.dtype in (torch.bfloat16, torch.float16, torch.float32):
+            h_c = h_flat.contiguous()
+            eff_buf = torch.empty((n_rows,), device=h_c.device, dtype=torch.int8)
+            if valid_mask is not None:
+                vm_i8 = valid_mask.to(device=h_c.device, dtype=torch.int8).reshape(n_rows).contiguous()
+                _bridge_row_finite_kernel[(n_rows,)](
+                    h_c, vm_i8, eff_buf, D=self.target_dim, BLOCK_D=1024, HAS_VM=1
+                )
+            else:
+                _bridge_row_finite_kernel[(n_rows,)](
+                    h_c, eff_buf, eff_buf, D=self.target_dim, BLOCK_D=1024, HAS_VM=0
+                )
+            new_cnt = torch.empty((1,), device=h_c.device, dtype=torch.int64)
+            BLOCK_C = 256
+            grid_c = ((self.target_dim + BLOCK_C - 1) // BLOCK_C,)
+            _bridge_ema_col_update_kernel[grid_c](
+                h_c,
+                eff_buf,
+                self.ema_mu,
+                self.ema_var,
+                self.ema_count,
+                new_cnt,
+                float(self.ema_momentum),
+                n_rows,
+                D=self.target_dim,
+                BLOCK_C=BLOCK_C,
+            )
+            self.ema_count.copy_(new_cnt)
+            return
+        hf_raw = h_flat.float()
         # Exclude any row containing NaN/Inf from EMA statistics so FP8/NVFP4 overflow never poisons ema_mu/ema_var!
         row_finite = torch.isfinite(hf_raw).all(dim=-1)
         hf = torch.where(row_finite.unsqueeze(-1), hf_raw.clamp(-1e4, 1e4), torch.zeros_like(hf_raw))
@@ -693,6 +858,90 @@ class OpaqueFeatureBridge(nn.Module):
         diff = batch_mean - self.ema_mu
         self.ema_var.mul_(1.0 - m).add_((batch_var + diff * diff) * m)
         self.ema_count.add_(n_l)
+
+    @torch.inference_mode()
+    def update_ema_and_project_ctx_with_salience(
+        self,
+        h_raw: torch.Tensor,
+        valid_mask: torch.Tensor | None = None,
+        *,
+        compute_salience: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Fused zero-sync `update_ema` + `project_ctx` + L2 salience (deduplicates fp32/isfinite/clamp passes)."""
+        h_flat = self.flatten_taps(h_raw.detach())
+        lead_shape = h_flat.shape[:-1]
+        h_2d = h_flat.reshape(-1, self.target_dim)
+        n_rows = int(h_2d.shape[0])
+        if (
+            _HAS_TRITON
+            and h_2d.is_cuda
+            and n_rows > 0
+            and n_rows <= 128
+            and h_2d.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        ):
+            h_c = h_2d.contiguous()
+            eff_buf = torch.empty((n_rows,), device=h_c.device, dtype=torch.int8)
+            if valid_mask is not None:
+                vm_i8 = valid_mask.to(device=h_c.device, dtype=torch.int8).reshape(n_rows).contiguous()
+                _bridge_row_finite_kernel[(n_rows,)](
+                    h_c, vm_i8, eff_buf, D=self.target_dim, BLOCK_D=1024, HAS_VM=1
+                )
+            else:
+                _bridge_row_finite_kernel[(n_rows,)](
+                    h_c, eff_buf, eff_buf, D=self.target_dim, BLOCK_D=1024, HAS_VM=0
+                )
+            new_cnt = torch.empty((1,), device=h_c.device, dtype=torch.int64)
+            BLOCK_C = 256
+            grid_c = ((self.target_dim + BLOCK_C - 1) // BLOCK_C,)
+            _bridge_ema_col_update_kernel[grid_c](
+                h_c,
+                eff_buf,
+                self.ema_mu,
+                self.ema_var,
+                self.ema_count,
+                new_cnt,
+                float(self.ema_momentum),
+                n_rows,
+                D=self.target_dim,
+                BLOCK_C=BLOCK_C,
+            )
+            h_norm = torch.empty((n_rows, self.target_dim), device=h_c.device, dtype=self.fc1.weight.dtype)
+            sal_out = torch.empty((n_rows,), device=h_c.device, dtype=torch.float32) if compute_salience else None
+            _bridge_norm_and_salience_kernel[(n_rows,)](
+                h_c,
+                self.ema_mu,
+                self.ema_var,
+                eff_buf,
+                h_norm,
+                sal_out if sal_out is not None else eff_buf,
+                self.ema_count,
+                new_cnt,
+                D=self.target_dim,
+                BLOCK_D=1024,
+                COMPUTE_SALIENCE=(1 if compute_salience else 0),
+                UPDATE_CNT=1,
+            )
+            u_flat = F.silu(self.fc1(h_norm))
+            u_out = u_flat.reshape(*lead_shape, self.bottleneck)
+            sal_res = sal_out.reshape(*lead_shape) if sal_out is not None else None
+            return u_out, sal_res
+
+        # Clean fallback (CPU or large N)
+        self.update_ema(h_raw, valid_mask=valid_mask)
+        u_out = self.project_ctx(h_raw)
+        if not compute_salience:
+            return u_out, None
+        hf_raw = h_flat.float()
+        finite_tok = torch.isfinite(hf_raw).all(dim=-1)
+        hf = torch.where(finite_tok.unsqueeze(-1), hf_raw.clamp(-1e4, 1e4), torch.zeros_like(hf_raw))
+        mu = self.ema_mu.view(*([1] * len(lead_shape)), -1)
+        sal = (hf - mu).norm(dim=-1)
+        if valid_mask is not None:
+            eff_v = valid_mask.to(device=hf.device, dtype=torch.bool).reshape(*lead_shape) & finite_tok
+        else:
+            eff_v = finite_tok
+        sal = torch.where(eff_v, sal, torch.full_like(sal, -1.0))
+        return u_out, sal
 
     def normalize(self, h_raw: torch.Tensor) -> torch.Tensor:
         hf = self.flatten_taps(h_raw).float()

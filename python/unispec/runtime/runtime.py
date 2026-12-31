@@ -20,6 +20,7 @@ Key Invariants:
 from __future__ import annotations
 
 import atexit
+from collections import OrderedDict
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -38,6 +39,386 @@ logger = logging.getLogger(__name__)
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except Exception:
+    _HAS_TRITON = False
+
+_MAX_CG_POOL_ENTRIES: int = 64
+
+
+if _HAS_TRITON:
+    @triton.jit
+    def _tier1_append_kernel(
+        slot_ids_ptr,
+        valid_slot_ptr,
+        toks_ptr,
+        hist_ptr,
+        lens_ptr,
+        toks_stride_b,
+        MAX_SLOTS: tl.constexpr,
+        W: tl.constexpr,
+        T: tl.constexpr,
+        BLOCK_W: tl.constexpr,
+        HAS_VS: tl.constexpr,
+    ):
+        """1-kernel zero-clobber Tier-1 shift-and-append over [B, W] (skips invalid/padded rows)."""
+        b = tl.program_id(0)
+        if HAS_VS != 0:
+            if tl.load(valid_slot_ptr + b) == 0:
+                return
+        sid = tl.load(slot_ids_ptr + b).to(tl.int64)
+        if (sid < 0) | (sid >= MAX_SLOTS):
+            return
+        t_offs = tl.arange(0, 16)
+        tm = t_offs < T
+        tv = tl.load(toks_ptr + b * toks_stride_b + t_offs, mask=tm, other=-1)
+        n_valid = tl.sum((tm & (tv >= 0)).to(tl.int32), axis=0)
+        if n_valid == 0:
+            return
+        row_base = sid * W
+        for off in range(0, W, BLOCK_W):
+            pos = off + tl.arange(0, BLOCK_W)
+            pm = pos < W
+            src_pos = pos + n_valid
+            in_old = pm & (src_pos < W)
+            old_v = tl.load(hist_ptr + row_base + tl.minimum(src_pos, W - 1), mask=in_old, other=-1)
+            new_idx = tl.maximum(tl.minimum(src_pos - W, T - 1), 0)
+            new_v = tl.load(toks_ptr + b * toks_stride_b + new_idx, mask=pm & (~in_old), other=-1)
+            tl.store(hist_ptr + row_base + pos, tl.where(in_old, old_v, new_v), mask=pm)
+        cur_len = tl.load(lens_ptr + sid)
+        tl.store(lens_ptr + sid, tl.minimum(cur_len + n_valid, W))
+
+    @triton.jit
+    def _tier1_propose_kernel(
+        slot_ids_ptr,
+        hist_ptr,
+        out_drafts_ptr,
+        out_mask_ptr,
+        out_mask_u8_ptr,
+        out_mlen_ptr,
+        MAX_SLOTS: tl.constexpr,
+        W: tl.constexpr,
+        K: tl.constexpr,
+        MAX_M: tl.constexpr,
+        START_POS: tl.constexpr,
+        SEARCH_END: tl.constexpr,
+        BLOCK_W: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        WRITE_U8: tl.constexpr,
+    ):
+        """1-kernel fused 2..8-gram suffix match + horizon cap + draft gather + uint8 mask."""
+        b = tl.program_id(0)
+        sid = tl.load(slot_ids_ptr + b).to(tl.int64)
+        k_offs = tl.arange(0, BLOCK_K)
+        km = k_offs < K
+        if (sid < 0) | (sid >= MAX_SLOTS):
+            tl.store(out_drafts_ptr + b * K + k_offs, tl.full([BLOCK_K], -1, dtype=tl.int32), mask=km)
+            tl.store(out_mask_ptr + b * K + k_offs, tl.zeros([BLOCK_K], dtype=tl.int8).to(out_mask_ptr.dtype.element_ty), mask=km)
+            if WRITE_U8 != 0:
+                tl.store(out_mask_u8_ptr + b * K + k_offs, tl.zeros([BLOCK_K], dtype=tl.uint8), mask=km)
+            tl.store(out_mlen_ptr + b, tl.full([], 0, dtype=tl.int32))
+            return
+
+        row_base = sid * W
+        t1 = tl.load(hist_ptr + row_base + (W - 1))
+        t2 = tl.load(hist_ptr + row_base + (W - 2))
+        if (t1 < 0) | (t2 < 0):
+            tl.store(out_drafts_ptr + b * K + k_offs, tl.full([BLOCK_K], -1, dtype=tl.int32), mask=km)
+            tl.store(out_mask_ptr + b * K + k_offs, tl.zeros([BLOCK_K], dtype=tl.int8).to(out_mask_ptr.dtype.element_ty), mask=km)
+            if WRITE_U8 != 0:
+                tl.store(out_mask_u8_ptr + b * K + k_offs, tl.zeros([BLOCK_K], dtype=tl.uint8), mask=km)
+            tl.store(out_mlen_ptr + b, tl.full([], 0, dtype=tl.int32))
+            return
+
+        t3 = tl.load(hist_ptr + row_base + (W - 3)) if MAX_M >= 3 else -1
+        t4 = tl.load(hist_ptr + row_base + (W - 4)) if MAX_M >= 4 else -1
+        t5 = tl.load(hist_ptr + row_base + (W - 5)) if MAX_M >= 5 else -1
+        t6 = tl.load(hist_ptr + row_base + (W - 6)) if MAX_M >= 6 else -1
+        t7 = tl.load(hist_ptr + row_base + (W - 7)) if MAX_M >= 7 else -1
+        t8 = tl.load(hist_ptr + row_base + (W - 8)) if MAX_M >= 8 else -1
+
+        best_score = tl.full([], -1, dtype=tl.int32)
+        for c0 in range(START_POS, SEARCH_END, BLOCK_W):
+            pos = c0 + tl.arange(0, BLOCK_W)
+            pm = pos < SEARCH_END
+            h0 = tl.load(hist_ptr + row_base + pos, mask=pm, other=-2)
+            h1 = tl.load(hist_ptr + row_base + (pos - 1), mask=pm, other=-2)
+            cur_m = pm & (h0 == t1) & (h1 == t2)
+            sc = tl.where(cur_m, pos + 200000, -1)
+            if MAX_M >= 3:
+                h_m = tl.load(hist_ptr + row_base + (pos - 2), mask=cur_m, other=-2)
+                cur_m = cur_m & (t3 >= 0) & (h_m == t3)
+                sc = tl.where(cur_m, pos + 300000, sc)
+            if MAX_M >= 4:
+                h_m = tl.load(hist_ptr + row_base + (pos - 3), mask=cur_m, other=-2)
+                cur_m = cur_m & (t4 >= 0) & (h_m == t4)
+                sc = tl.where(cur_m, pos + 400000, sc)
+            if MAX_M >= 5:
+                h_m = tl.load(hist_ptr + row_base + (pos - 4), mask=cur_m, other=-2)
+                cur_m = cur_m & (t5 >= 0) & (h_m == t5)
+                sc = tl.where(cur_m, pos + 500000, sc)
+            if MAX_M >= 6:
+                h_m = tl.load(hist_ptr + row_base + (pos - 5), mask=cur_m, other=-2)
+                cur_m = cur_m & (t6 >= 0) & (h_m == t6)
+                sc = tl.where(cur_m, pos + 600000, sc)
+            if MAX_M >= 7:
+                h_m = tl.load(hist_ptr + row_base + (pos - 6), mask=cur_m, other=-2)
+                cur_m = cur_m & (t7 >= 0) & (h_m == t7)
+                sc = tl.where(cur_m, pos + 700000, sc)
+            if MAX_M >= 8:
+                h_m = tl.load(hist_ptr + row_base + (pos - 7), mask=cur_m, other=-2)
+                cur_m = cur_m & (t8 >= 0) & (h_m == t8)
+                sc = tl.where(cur_m, pos + 800000, sc)
+            best_score = tl.maximum(best_score, tl.max(sc, axis=0))
+
+        has_hit = best_score >= 0
+        best_mlen = tl.where(has_hit, best_score // 100000, 0)
+        best_pos = tl.where(has_hit, best_score - best_mlen * 100000, 0)
+        cap_k3 = K if K < 9 else 9
+        cap_k2 = K if K < 2 else 2
+        cap_k = tl.where(best_mlen >= 4, K, tl.where(best_mlen == 3, cap_k3, tl.where(best_mlen == 2, cap_k2, 0)))
+
+        g_idx = tl.minimum(best_pos + 1 + k_offs, W - 1)
+        d_val = tl.load(hist_ptr + row_base + g_idx, mask=km, other=-1)
+        m_val = has_hit & ((k_offs + 1) <= cap_k) & (d_val >= 0)
+        d_out = tl.where(m_val, d_val, -1)
+        tl.store(out_drafts_ptr + b * K + k_offs, d_out, mask=km)
+        tl.store(out_mask_ptr + b * K + k_offs, m_val.to(out_mask_ptr.dtype.element_ty), mask=km)
+        if WRITE_U8 != 0:
+            tl.store(out_mask_u8_ptr + b * K + k_offs, m_val.to(tl.uint8), mask=km)
+        tl.store(out_mlen_ptr + b, best_mlen)
+
+    @triton.jit
+    def _observe_slot_update_kernel(
+        slots_ptr,
+        toks_ptr,
+        z_buf_ptr,
+        acc_ptr,
+        h_in_ptr,
+        h_rej_ptr,
+        has_rej_ptr,
+        cur_pos_ptr,
+        slot_has_rej_ptr,
+        slot_rej_h_ptr,
+        comm_z_ptr,
+        slot_alpha_ptr,
+        slot_last_h_ptr,
+        slot_has_h_ptr,
+        out_valid_slot_ptr,
+        out_toks_train_ptr,
+        out_seq_valid_ptr,
+        out_prev_h_ptr,
+        MAX_SLOTS: tl.constexpr,
+        T: tl.constexpr,
+        D_U: tl.constexpr,
+        BLOCK_DU: tl.constexpr,
+        D_H: tl.constexpr,
+        BLOCK_DH: tl.constexpr,
+        HAS_CUR_POS: tl.constexpr,
+        HAS_REJ_BUF: tl.constexpr,
+        HAS_REJ_IN: tl.constexpr,
+        HAS_REJ_MASK: tl.constexpr,
+        HAS_Z: tl.constexpr,
+        HAS_SLOT_ALPHA: tl.constexpr,
+        HAS_H: tl.constexpr,
+        H_IS_SEQ: tl.constexpr,
+        SAVE_PREV_H: tl.constexpr,
+    ):
+        """1-kernel per-slot state update + prev_h snapshot + seq_valid/toks_train (zero slot-0 clobber)."""
+        b = tl.program_id(0)
+        sid = tl.load(slots_ptr + b).to(tl.int64)
+        valid = (sid >= 0) & (sid < MAX_SLOTS)
+        tl.store(out_valid_slot_ptr + b, valid.to(out_valid_slot_ptr.dtype.element_ty))
+
+        t_offs = tl.arange(0, 16)
+        tm = t_offs < T
+        tv = tl.load(toks_ptr + b * T + t_offs, mask=tm, other=-1)
+        tok_ok = valid & tm & (tv >= 0)
+        tl.store(out_toks_train_ptr + b * T + t_offs, tl.where(valid, tv, -1), mask=tm)
+        tl.store(out_seq_valid_ptr + b * T + t_offs, tok_ok.to(out_seq_valid_ptr.dtype.element_ty), mask=tm)
+        if not valid:
+            return
+
+        n_val = tl.sum(tok_ok.to(tl.int32), axis=0)
+        if HAS_CUR_POS != 0:
+            tl.store(cur_pos_ptr + sid, tl.load(cur_pos_ptr + sid) + n_val.to(tl.int64))
+
+        if HAS_REJ_BUF != 0:
+            if HAS_REJ_IN != 0:
+                do_rej = tl.full([], 1, dtype=tl.int1) if HAS_REJ_MASK == 0 else (tl.load(has_rej_ptr + b) != 0)
+                tl.store(slot_has_rej_ptr + sid, do_rej.to(slot_has_rej_ptr.dtype.element_ty))
+                if do_rej:
+                    for d0 in range(0, D_H, BLOCK_DH):
+                        offs = d0 + tl.arange(0, BLOCK_DH)
+                        dm = offs < D_H
+                        rv = tl.load(h_rej_ptr + b * D_H + offs, mask=dm, other=0.0)
+                        tl.store(slot_rej_h_ptr + sid * D_H + offs, rv.to(slot_rej_h_ptr.dtype.element_ty), mask=dm)
+            else:
+                tl.store(slot_has_rej_ptr + sid, tl.full([], 0, dtype=tl.int8).to(slot_has_rej_ptr.dtype.element_ty))
+
+        if HAS_Z != 0:
+            if n_val > 0:
+                du_offs = tl.arange(0, BLOCK_DU)
+                dum = du_offs < D_U
+                zv = tl.load(z_buf_ptr + (b * T + (T - 1)) * D_U + du_offs, mask=dum, other=0.0)
+                tl.store(comm_z_ptr + sid * D_U + du_offs, zv.to(comm_z_ptr.dtype.element_ty), mask=dum)
+
+        if HAS_SLOT_ALPHA != 0:
+            av = tl.load(acc_ptr + b)
+            if av >= 0.0:
+                cur_sa = tl.load(slot_alpha_ptr + sid)
+                av_c = tl.maximum(tl.minimum(av, 1.0), 0.0)
+                tl.store(slot_alpha_ptr + sid, cur_sa * 0.75 + av_c * 0.25)
+
+        if (SAVE_PREV_H != 0) | (HAS_H != 0):
+            last_idx = tl.max(tl.where(tok_ok, t_offs, 0), axis=0)
+            if HAS_H != 0:
+                tl.store(slot_has_h_ptr + sid, tl.full([], 1, dtype=tl.int8).to(slot_has_h_ptr.dtype.element_ty))
+            h_src_base = (b * T + last_idx) * D_H if H_IS_SEQ != 0 else b * D_H
+            for d0 in range(0, D_H, BLOCK_DH):
+                offs = d0 + tl.arange(0, BLOCK_DH)
+                dm = offs < D_H
+                if SAVE_PREV_H != 0:
+                    old_h = tl.load(slot_last_h_ptr + sid * D_H + offs, mask=dm, other=0.0)
+                    tl.store(out_prev_h_ptr + b * D_H + offs, old_h, mask=dm)
+                if HAS_H != 0:
+                    new_h = tl.load(h_in_ptr + h_src_base + offs, mask=dm, other=0.0)
+                    tl.store(slot_last_h_ptr + sid * D_H + offs, new_h.to(slot_last_h_ptr.dtype.element_ty), mask=dm)
+
+    @triton.jit
+    def _ctx_ring_push_and_far_kernel(
+        slots_ptr,
+        u_all_ptr,
+        seq_valid_ptr,
+        sal_ptr,
+        ctx_ring_ptr,
+        ctx_ptr_ptr,
+        ctx_len_ptr,
+        far_ring_ptr,
+        far_len_ptr,
+        far_sal_ptr,
+        far_pos_ptr,
+        cur_pos_ptr,
+        u_stride_t,
+        MAX_SLOTS: tl.constexpr,
+        T_H: tl.constexpr,
+        W_CTX: tl.constexpr,
+        CTX_DIM: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        DO_FAR: tl.constexpr,
+        W_FAR: tl.constexpr,
+        BLOCK_F: tl.constexpr,
+        HAS_CUR_POS: tl.constexpr,
+    ):
+        """1-kernel vectorized near ctx_ring scatter + Two-Scale Salient-Far update (zero slot-0 clobber)."""
+        b = tl.program_id(0)
+        sid = tl.load(slots_ptr + b).to(tl.int64)
+        if (sid < 0) | (sid >= MAX_SLOTS):
+            return
+        ptr = tl.load(ctx_ptr_ptr + sid).to(tl.int64)
+        clen = tl.load(ctx_len_ptr + sid)
+        w_mask = W_CTX - 1
+        c_offs = tl.arange(0, BLOCK_C)
+        cm = c_offs < CTX_DIM
+
+        for t in tl.static_range(T_H):
+            vt = tl.load(seq_valid_ptr + b * T_H + t) != 0
+            if vt:
+                uv = tl.load(u_all_ptr + (b * T_H + t) * u_stride_t + c_offs, mask=cm, other=0.0)
+                tl.store(ctx_ring_ptr + (sid * W_CTX + ptr) * CTX_DIM + c_offs, uv.to(ctx_ring_ptr.dtype.element_ty), mask=cm)
+                ptr = (ptr + 1) & w_mask
+                clen = tl.minimum(clen + 1, W_CTX)
+        tl.store(ctx_ptr_ptr + sid, ptr.to(tl.int32))
+        tl.store(ctx_len_ptr + sid, clen)
+
+        if DO_FAR != 0:
+            best_sal = tl.full([], -1.0, dtype=tl.float32)
+            best_t = tl.full([], 0, dtype=tl.int32)
+            for t in tl.static_range(T_H):
+                sv = tl.load(sal_ptr + b * T_H + t)
+                better = sv > best_sal
+                best_sal = tl.where(better, sv, best_sal)
+                best_t = tl.where(better, t, best_t)
+            if best_sal >= 0.0:
+                cur_flen = tl.load(far_len_ptr + sid)
+                f_offs = tl.arange(0, BLOCK_F)
+                fm = f_offs < W_FAR
+                cur_sals = tl.load(far_sal_ptr + sid * W_FAR + f_offs, mask=fm, other=1.0e30)
+                min_sal = tl.min(cur_sals, axis=0)
+                min_idx = tl.argmin(cur_sals, axis=0)
+                not_full = cur_flen < W_FAR
+                do_write = not_full | (best_sal > min_sal)
+                if do_write:
+                    w_idx = tl.where(not_full, cur_flen, min_idx).to(tl.int64)
+                    w_idx = tl.maximum(tl.minimum(w_idx, W_FAR - 1), 0)
+                    u_best = tl.load(u_all_ptr + (b * T_H + best_t) * u_stride_t + c_offs, mask=cm, other=0.0)
+                    tl.store(
+                        far_ring_ptr + (sid * W_FAR + w_idx) * CTX_DIM + c_offs,
+                        u_best.to(far_ring_ptr.dtype.element_ty),
+                        mask=cm,
+                    )
+                    tl.store(far_sal_ptr + sid * W_FAR + w_idx, best_sal)
+                    if HAS_CUR_POS != 0:
+                        tl.store(far_pos_ptr + sid * W_FAR + w_idx, tl.load(cur_pos_ptr + sid))
+                    if not_full:
+                        tl.store(far_len_ptr + sid, tl.minimum(cur_flen + 1, W_FAR))
+
+    @triton.jit
+    def _propose_circuit_breaker_kernel(
+        out_in_ptr,
+        slots_ptr,
+        alpha_ema_ptr,
+        propose_steps_ptr,
+        out_ptr,
+        alpha_min,
+        probe_interval,
+        probe_k,
+        MAX_SLOTS: tl.constexpr,
+        K: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """1-kernel rolling-acceptance circuit breaker + valid_slot mask (avoids out.clone() + 10 PyTorch ops)."""
+        b = tl.program_id(0)
+        sid = tl.load(slots_ptr + b).to(tl.int64)
+        valid = (sid >= 0) & (sid < MAX_SLOTS)
+        low_alpha = tl.load(alpha_ema_ptr) < alpha_min
+        is_probe = (tl.load(propose_steps_ptr) % probe_interval) == 0
+        k_offs = tl.arange(0, BLOCK_K)
+        km = k_offs < K
+        allow = valid & ((~low_alpha) | (is_probe & (k_offs < probe_k)))
+        vals = tl.load(out_in_ptr + b * K + k_offs, mask=km, other=-1)
+        tl.store(out_ptr + b * K + k_offs, tl.where(allow, vals, -1), mask=km)
+
+    @triton.jit
+    def _observe_global_scalars_kernel(
+        acc_ptr,
+        alpha_ema_ptr,
+        alpha_cnt_ptr,
+        obs_steps_ptr,
+        B: tl.constexpr,
+        BLOCK_B: tl.constexpr,
+        HAS_CNT: tl.constexpr,
+    ):
+        """1-kernel global alpha_ema + alpha_ema_obs_count + observe_steps update (replaces 14 PyTorch ops)."""
+        b = tl.arange(0, BLOCK_B)
+        bm = b < B
+        av = tl.load(acc_ptr + b, mask=bm, other=-1.0)
+        valid = bm & (av >= 0.0)
+        denom = tl.sum(valid.to(tl.float32), axis=0)
+        has_any = denom > 0.0
+        if has_any:
+            acc_sum = tl.sum(tl.where(valid, av, 0.0), axis=0)
+            acc_rate = acc_sum / denom
+            cur_ema = tl.load(alpha_ema_ptr)
+            tl.store(alpha_ema_ptr, cur_ema * 0.95 + acc_rate * 0.05)
+            if HAS_CNT != 0:
+                tl.store(alpha_cnt_ptr, tl.load(alpha_cnt_ptr) + 1)
+        tl.store(obs_steps_ptr, tl.load(obs_steps_ptr) + 1)
 
 from .async_trainer import AsyncAdapterTrainer, ReplayConfig
 from .core_1d_s2 import (
@@ -1070,13 +1451,18 @@ class _GpuTier1SuffixRing:
         self.max_slots = int(max_slots)
         self.window = int(window)
         self.device = device
-        self.hist = torch.full((self.max_slots, self.window), -1, dtype=torch.int32, device=device)
-        self.lens = torch.zeros((self.max_slots,), dtype=torch.int32, device=device)
+        self._sink_slot = self.max_slots
+        self._sink_slot_t = torch.tensor(self._sink_slot, dtype=torch.long, device=device)
+        # +1 dedicated sink slot so invalid/padded rows NEVER collide with slot 0!
+        self.hist = torch.full((self.max_slots + 1, self.window), -1, dtype=torch.int32, device=device)
+        self.lens = torch.zeros((self.max_slots + 1,), dtype=torch.int32, device=device)
         self._w_arange = torch.arange(self.window, dtype=torch.long, device=device).unsqueeze(0)
 
     @torch.no_grad()
     def reset_slots(self, slot_ids: torch.Tensor) -> None:
-        s = slot_ids.to(device=self.device, dtype=torch.long)
+        s_raw = slot_ids.to(device=self.device, dtype=torch.long)
+        valid = (s_raw >= 0) & (s_raw < self.max_slots)
+        s = torch.where(valid, s_raw.clamp(0, self.max_slots - 1), self._sink_slot_t)
         self.hist[s] = -1
         self.lens[s] = 0
 
@@ -1088,30 +1474,53 @@ class _GpuTier1SuffixRing:
         valid_slot: torch.Tensor | None = None,
     ) -> None:
         """Append `[B, T]` tokens into `hist[slot_ids]` with zero host sync (shifts left if full)."""
-        s = slot_ids.to(device=self.device, dtype=torch.long)
         toks = token_ids.to(device=self.device, dtype=torch.int32)
         if toks.ndim == 1:
             toks = toks.unsqueeze(1)
         B, T = toks.shape
-        if T == 0:
+        if T == 0 or B == 0:
             return
-        vs = valid_slot.to(device=self.device, dtype=torch.bool) if valid_slot is not None else None
+        if _HAS_TRITON and self.device.type == "cuda" and T <= 16:
+            s_in = slot_ids.to(device=self.device)
+            if not s_in.is_contiguous():
+                s_in = s_in.contiguous()
+            toks_c = toks if toks.is_contiguous() else toks.contiguous()
+            if valid_slot is not None:
+                vs_i8 = valid_slot.to(device=self.device, dtype=torch.int8).contiguous()
+                has_vs = 1
+            else:
+                vs_i8 = toks_c
+                has_vs = 0
+            _tier1_append_kernel[(B,)](
+                s_in,
+                vs_i8,
+                toks_c,
+                self.hist,
+                self.lens,
+                int(toks_c.stride(0)),
+                MAX_SLOTS=self.max_slots,
+                W=self.window,
+                T=T,
+                BLOCK_W=512,
+                HAS_VS=has_vs,
+            )
+            return
+        s_raw = slot_ids.to(device=self.device, dtype=torch.long)
+        in_bounds = (s_raw >= 0) & (s_raw < self.max_slots)
+        vs = (valid_slot.to(device=self.device, dtype=torch.bool) & in_bounds) if valid_slot is not None else in_bounds
+        # Route invalid/padded rows to dedicated sink slot so they NEVER clobber slot 0!
+        s = torch.where(vs, s_raw.clamp(0, self.max_slots - 1), self._sink_slot_t)
         if T >= self.window:
             new_h = toks[:, -self.window :]
             new_l = torch.full((B,), self.window, dtype=torch.int32, device=self.device)
-            if vs is not None:
-                self.hist[s] = torch.where(vs.unsqueeze(1), new_h, self.hist[s])
-                self.lens[s] = torch.where(vs, new_l, self.lens[s])
-            else:
-                self.hist[s] = new_h
-                self.lens[s] = new_l
+            self.hist[s] = torch.where(vs.unsqueeze(1), new_h, self.hist[s])
+            self.lens[s] = torch.where(vs, new_l, self.lens[s])
             return
         if T <= 16:
             # Single-pass shift-and-scatter over [B, W] (zero torch.cat loop, 6x less bandwidth, CUDA-graphable)
             cur = self.hist[s]
             n_valid = (toks >= 0).sum(dim=1).to(torch.long)  # [B]
-            if vs is not None:
-                n_valid = torch.where(vs, n_valid, torch.zeros_like(n_valid))
+            n_valid = torch.where(vs, n_valid, torch.zeros_like(n_valid))
             base_idx = self._w_arange + n_valid.unsqueeze(1)  # [B, W]
             in_old = base_idx < self.window
             old_vals = cur.gather(1, base_idx.clamp(max=self.window - 1))
@@ -1124,17 +1533,13 @@ class _GpuTier1SuffixRing:
         cur = self.hist[s]  # [B, W]
         shifted = torch.cat([cur[:, T:], toks], dim=1)
         new_l = (self.lens[s] + T).clamp(max=self.window)
-        if vs is not None:
-            self.hist[s] = torch.where(vs.unsqueeze(1), shifted, cur)
-            self.lens[s] = torch.where(vs, new_l, self.lens[s])
-        else:
-            self.hist[s] = shifted
-            self.lens[s] = new_l
+        self.hist[s] = torch.where(vs.unsqueeze(1), shifted, cur)
+        self.lens[s] = torch.where(vs, new_l, self.lens[s])
 
     @torch.no_grad()
     def propose_batch_with_mlen(
-        self, slot_ids: torch.Tensor, K: int, *, max_ngram: int = 8
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        self, slot_ids: torch.Tensor, K: int, *, max_ngram: int = 8, return_mask_u8: bool = False
+    ) -> tuple[torch.Tensor, ...]:
         """Pure-GPU 2..8-gram exact suffix match with confidence-scaled horizon caps (zero sync).
 
         Longest match wins (`score = pos + m * 100_000`), most-recent wins ties:
@@ -1143,21 +1548,55 @@ class _GpuTier1SuffixRing:
           - `mlen == 2`: `min(K, 2)` (lets neural Core1DS2 finish remaining steps instead of
             overwriting with low-confidence 2-gram continuations)
         """
-        s = slot_ids.to(device=self.device, dtype=torch.long)
-        B = s.shape[0]
+        B = int(slot_ids.shape[0])
         W = self.window
         K = int(K)
-        h = self.hist[s]  # [B, W], most recent token is at W - 1
-
         max_m = max(2, min(int(max_ngram), 8, W - 2 - K))
         start_pos = max_m - 1
         search_end = W - 1 - K
-        if K <= 0 or search_end <= start_pos:
-            return (
-                torch.full((B, max(0, K)), -1, dtype=torch.int32, device=self.device),
-                torch.zeros((B, max(0, K)), dtype=torch.bool, device=self.device),
-                torch.zeros((B,), dtype=torch.int32, device=self.device),
+        if B == 0 or K <= 0 or search_end <= start_pos:
+            d0 = torch.full((B, max(0, K)), -1, dtype=torch.int32, device=self.device)
+            m0 = torch.zeros((B, max(0, K)), dtype=torch.bool, device=self.device)
+            ml0 = torch.zeros((B,), dtype=torch.int32, device=self.device)
+            if return_mask_u8:
+                return d0, m0, ml0, torch.zeros((B, max(0, K)), dtype=torch.uint8, device=self.device)
+            return d0, m0, ml0
+
+        if _HAS_TRITON and self.device.type == "cuda" and K <= 32:
+            s_in = slot_ids.to(device=self.device)
+            if not s_in.is_contiguous():
+                s_in = s_in.contiguous()
+            drafts = torch.empty((B, K), dtype=torch.int32, device=self.device)
+            mask = torch.empty((B, K), dtype=torch.bool, device=self.device)
+            mlen = torch.empty((B,), dtype=torch.int32, device=self.device)
+            mask_u8 = torch.empty((B, K), dtype=torch.uint8, device=self.device) if return_mask_u8 else None
+            BLOCK_K = max(16, 1 << (K - 1).bit_length())
+            _tier1_propose_kernel[(B,)](
+                s_in,
+                self.hist,
+                drafts,
+                mask,
+                mask_u8 if mask_u8 is not None else mask,
+                mlen,
+                MAX_SLOTS=self.max_slots,
+                W=W,
+                K=K,
+                MAX_M=max_m,
+                START_POS=start_pos,
+                SEARCH_END=search_end,
+                BLOCK_W=512,
+                BLOCK_K=BLOCK_K,
+                WRITE_U8=(1 if return_mask_u8 else 0),
             )
+            if return_mask_u8:
+                assert mask_u8 is not None
+                return drafts, mask, mlen, mask_u8
+            return drafts, mask, mlen
+
+        s_raw = slot_ids.to(device=self.device, dtype=torch.long)
+        valid = (s_raw >= 0) & (s_raw < self.max_slots)
+        s = torch.where(valid, s_raw.clamp(0, self.max_slots - 1), self._sink_slot_t)
+        h = self.hist[s]  # [B, W], most recent token is at W - 1
 
         # Match trailing m-grams (m = 2..max_m) across positions [start_pos .. search_end - 1]
         pos_idx = torch.arange(start_pos, search_end, device=self.device, dtype=torch.int32).unsqueeze(0)
@@ -1195,6 +1634,8 @@ class _GpuTier1SuffixRing:
         drafts = h.gather(1, gather_idx)  # [B, K]
         mask = has_hit.unsqueeze(1) & (k_offs <= cap_k.unsqueeze(1)) & (drafts >= 0)
         drafts = torch.where(mask, drafts, torch.full_like(drafts, -1))
+        if return_mask_u8:
+            return drafts, mask, best_mlen, mask.to(torch.uint8)
         return drafts, mask, best_mlen
 
     @torch.no_grad()
@@ -1418,6 +1859,11 @@ class UniSpecRuntime:
         self._cg_pool: dict[tuple[int, int], dict[str, Any]] = {}
         self._par_cg_pool: dict[tuple[int, int], dict[str, Any]] = {}
         self._obs_cg_pool: dict[tuple[int, int], dict[str, Any]] = {}
+        self._tier1_cg_pool: OrderedDict[tuple[int, int, int], dict[str, Any]] = OrderedDict()
+        self._native_obs_cg_pool: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+        self._slot_sink: int = int(self.cfg.max_slots)
+        self._slot_sink_t: torch.Tensor = torch.tensor(self._slot_sink, device=self.device, dtype=torch.long)
+        self._any_dynamic_burst_active: bool = bool(self.cfg.enable_dynamic_copy_ramp)
         self._cg_mem_pool: Any = None
         self.graph_capture_count: int = 0
         self.obs_graph_capture_count: int = 0
@@ -1508,6 +1954,8 @@ class UniSpecRuntime:
         self._cg_pool.clear()
         self._par_cg_pool.clear()
         self._obs_cg_pool.clear()
+        self._tier1_cg_pool.clear()
+        self._native_obs_cg_pool.clear()
         self._cg_mem_pool = torch.cuda.graphs.graph_pool_handle() if self.device.type == "cuda" else None
         self.graph_capture_count = 0
         self.obs_graph_capture_count = 0
@@ -1628,40 +2076,43 @@ class UniSpecRuntime:
                 self.core.bridge.ema_count.detach().clone(),
             )
 
+        self._slot_sink = int(self.cfg.max_slots)
+        self._slot_sink_t = torch.tensor(self._slot_sink, device=self.device, dtype=torch.long)
+        alloc_slots = self.cfg.max_slots + 1  # +1 dedicated sink slot prevents slot-0 clobber on B < B_bucket / slot -1!
         self.tier1 = _GpuTier1SuffixRing(self.cfg.max_slots, self.cfg.history_window, self.device)
         self.committed_state = torch.zeros(
-            (self.cfg.max_slots, self.cfg.core.n_layers, self.cfg.core.d_u),
+            (alloc_slots, self.cfg.core.n_layers, self.cfg.core.d_u),
             device=self.device,
             dtype=self.dtype,
         )
         self.committed_z = torch.zeros(
-            (self.cfg.max_slots, self.cfg.core.d_u),
+            (alloc_slots, self.cfg.core.d_u),
             device=self.device,
             dtype=self.dtype,
         )
         if eff_hidden_dim is not None and eff_hidden_dim > 0:
             # Store per-slot hidden states in runtime dtype (BF16 on CUDA = 2x VRAM savings + zero-copy native BF16!)
             h_slot_dtype = self.dtype
-            self.slot_last_h = torch.zeros((self.cfg.max_slots, eff_hidden_dim), device=self.device, dtype=h_slot_dtype)
-            self.slot_rejected_h = torch.zeros((self.cfg.max_slots, eff_hidden_dim), device=self.device, dtype=h_slot_dtype)
-            self.slot_has_rejected_h = torch.zeros((self.cfg.max_slots,), device=self.device, dtype=torch.bool)
+            self.slot_last_h = torch.zeros((alloc_slots, eff_hidden_dim), device=self.device, dtype=h_slot_dtype)
+            self.slot_rejected_h = torch.zeros((alloc_slots, eff_hidden_dim), device=self.device, dtype=h_slot_dtype)
+            self.slot_has_rejected_h = torch.zeros((alloc_slots,), device=self.device, dtype=torch.bool)
             ctx_w = int(self.core.ctx_bridge.window) if self.core.ctx_bridge is not None else 32
             far_w = int(self.core.ctx_bridge.far_window) if self.core.ctx_bridge is not None else 64
             ctx_d = int(self.core.ctx_bridge.ctx_dim) if self.core.ctx_bridge is not None else 256
             self.slot_ctx_ring: torch.Tensor | None = torch.zeros(
-                (self.cfg.max_slots, ctx_w, ctx_d), device=self.device, dtype=self.dtype
+                (alloc_slots, ctx_w, ctx_d), device=self.device, dtype=self.dtype
             )
-            self.slot_ctx_ptr: torch.Tensor | None = torch.zeros((self.cfg.max_slots,), device=self.device, dtype=torch.int32)
-            self.slot_ctx_len: torch.Tensor | None = torch.zeros((self.cfg.max_slots,), device=self.device, dtype=torch.int32)
+            self.slot_ctx_ptr: torch.Tensor | None = torch.zeros((alloc_slots,), device=self.device, dtype=torch.int32)
+            self.slot_ctx_len: torch.Tensor | None = torch.zeros((alloc_slots,), device=self.device, dtype=torch.int32)
             self.slot_far_ring = torch.zeros(
-                (self.cfg.max_slots, far_w, ctx_d), device=self.device, dtype=self.dtype
+                (alloc_slots, far_w, ctx_d), device=self.device, dtype=self.dtype
             )
-            self.slot_far_len = torch.zeros((self.cfg.max_slots,), device=self.device, dtype=torch.int32)
+            self.slot_far_len = torch.zeros((alloc_slots,), device=self.device, dtype=torch.int32)
             self.slot_far_positions = torch.zeros(
-                (self.cfg.max_slots, far_w), device=self.device, dtype=torch.int64
+                (alloc_slots, far_w), device=self.device, dtype=torch.int64
             )
             self.slot_far_salience = torch.full(
-                (self.cfg.max_slots, far_w), -1.0, device=self.device, dtype=torch.float32
+                (alloc_slots, far_w), -1.0, device=self.device, dtype=torch.float32
             )
         else:
             self.slot_last_h = None
@@ -1674,20 +2125,20 @@ class UniSpecRuntime:
             self.slot_far_len = None
             self.slot_far_positions = None
             self.slot_far_salience = None
-        self.slot_cur_pos = torch.zeros((self.cfg.max_slots,), device=self.device, dtype=torch.int64)
-        self.slot_has_h = torch.zeros((self.cfg.max_slots,), device=self.device, dtype=torch.bool)
-        self.pending_neural_toks = torch.full((self.cfg.max_slots, 32), -1, device=self.device, dtype=torch.int32)
-        self.pending_neural_len = torch.zeros((self.cfg.max_slots,), device=self.device, dtype=torch.int32)
+        self.slot_cur_pos = torch.zeros((alloc_slots,), device=self.device, dtype=torch.int64)
+        self.slot_has_h = torch.zeros((alloc_slots,), device=self.device, dtype=torch.bool)
+        self.pending_neural_toks = torch.full((alloc_slots, 32), -1, device=self.device, dtype=torch.int32)
+        self.pending_neural_len = torch.zeros((alloc_slots,), device=self.device, dtype=torch.int32)
         self._pending_arange = torch.arange(32, device=self.device, dtype=torch.long).unsqueeze(0)
 
         self.alpha_ema = torch.ones(1, device=self.device, dtype=torch.float32)
         self.alpha_ema_obs_count = torch.zeros(1, device=self.device, dtype=torch.int64)
-        self.slot_alpha_ema = torch.full((self.cfg.max_slots,), 0.65, device=self.device, dtype=torch.float32)
-        self.slot_last_entropy = torch.full((self.cfg.max_slots,), -1.0, device=self.device, dtype=torch.float32)
-        self.slot_last_margin = torch.full((self.cfg.max_slots,), -1.0, device=self.device, dtype=torch.float32)
-        self.slot_lookup_level = torch.zeros((self.cfg.max_slots,), device=self.device, dtype=torch.int32)
-        self.slot_last_n_block = torch.zeros((self.cfg.max_slots,), device=self.device, dtype=torch.int32)
-        self.slot_last_n_more = torch.zeros((self.cfg.max_slots,), device=self.device, dtype=torch.int32)
+        self.slot_alpha_ema = torch.full((alloc_slots,), 0.65, device=self.device, dtype=torch.float32)
+        self.slot_last_entropy = torch.full((alloc_slots,), -1.0, device=self.device, dtype=torch.float32)
+        self.slot_last_margin = torch.full((alloc_slots,), -1.0, device=self.device, dtype=torch.float32)
+        self.slot_lookup_level = torch.zeros((alloc_slots,), device=self.device, dtype=torch.int32)
+        self.slot_last_n_block = torch.zeros((alloc_slots,), device=self.device, dtype=torch.int32)
+        self.slot_last_n_more = torch.zeros((alloc_slots,), device=self.device, dtype=torch.int32)
         l_steps = tuple(int(x) for x in self.cfg.lookup_steps) if self.cfg.lookup_steps else LOOKUP_STEPS
         self._lookup_steps_lut = torch.tensor(l_steps, device=self.device, dtype=torch.int32)
         self.observe_steps = torch.zeros(1, device=self.device, dtype=torch.long)
@@ -1962,7 +2413,7 @@ class UniSpecRuntime:
             m_t = mask.to(device=self.device, dtype=torch.bool).reshape(-1)
             if m_t.shape[0] == valid.shape[0]:
                 valid = valid & m_t
-        s = s_raw.clamp(0, self.cfg.max_slots - 1)
+        s = torch.where(valid, s_raw.clamp(0, self.cfg.max_slots - 1), self._slot_sink_t)
         hr = h_rejected.to(device=self.device, dtype=self.slot_rejected_h.dtype).reshape(s.shape[0], -1)
         if hr.shape[-1] != self.slot_rejected_h.shape[-1]:
             return
@@ -2403,7 +2854,7 @@ class UniSpecRuntime:
         B, T = toks.shape
         s_raw = slot_ids.to(device=self.device, dtype=torch.long)
         valid_slot = (s_raw >= 0) & (s_raw < self.cfg.max_slots)  # [B] bool
-        s = s_raw.clamp(0, self.cfg.max_slots - 1)
+        s = torch.where(valid_slot, s_raw.clamp(0, self.cfg.max_slots - 1), self._slot_sink_t)
 
         prev_z0 = self.committed_z[s]  # [B, d_u]
         prev_h = self.slot_last_h[s].clone() if (self.slot_last_h is not None) else None
@@ -2614,13 +3065,16 @@ class UniSpecRuntime:
     @torch.no_grad()
     def _push_hidden_seq_to_ctx_ring(
         self,
-        s_idx: torch.Tensor,        # [B] long
+        s_idx: torch.Tensor,        # [B] long (invalid rows mapped to _slot_sink or out of [0, max_slots))
         h_seq: torch.Tensor | None, # [B, T_h, eff_D]
         seq_valid: torch.Tensor | None,  # [B, T_h] bool
+        *,
+        u_all_pre: torch.Tensor | None = None,
+        sal_pre: torch.Tensor | None = None,
     ) -> None:
         """Push all `T_h` valid accepted hidden states chronologically into `slot_ctx_ring` (zero sync)."""
         if (
-            h_seq is None
+            (h_seq is None and u_all_pre is None)
             or seq_valid is None
             or self.core is None
             or self.core.bridge is None
@@ -2629,13 +3083,74 @@ class UniSpecRuntime:
             or self.slot_ctx_len is None
         ):
             return
-        B, T_h, _ = h_seq.shape
+        if u_all_pre is not None:
+            u_all = u_all_pre.to(dtype=self.dtype)
+        else:
+            assert h_seq is not None
+            u_all = self.core.bridge.project_ctx(h_seq).to(dtype=self.dtype)  # [B, T_h, ctx_dim]
+        B, T_h, ctx_dim = int(u_all.shape[0]), int(u_all.shape[1]), int(u_all.shape[2])
         W_ctx = int(self.slot_ctx_ring.shape[1])
+        do_far = bool(
+            self.cfg.enable_two_scale_ctx
+            and self.slot_far_ring is not None
+            and self.slot_far_len is not None
+            and self.slot_far_salience is not None
+            and self.slot_far_positions is not None
+        )
+
+        if _HAS_TRITON and self.device.type == "cuda" and T_h <= 16:
+            if do_far:
+                if sal_pre is not None:
+                    sal_t = sal_pre.to(device=self.device, dtype=torch.float32).contiguous()
+                else:
+                    assert h_seq is not None
+                    hf_raw = h_seq.detach().float()
+                    finite_tok = torch.isfinite(hf_raw).all(dim=-1)
+                    hf = torch.where(finite_tok.unsqueeze(-1), hf_raw.clamp(-1e4, 1e4), torch.zeros_like(hf_raw))
+                    mu = self.core.bridge.ema_mu.view(1, 1, -1)
+                    sal_t = (hf - mu).norm(dim=-1)
+                    sal_t = torch.where(seq_valid.to(torch.bool) & finite_tok, sal_t, torch.full_like(sal_t, -1.0)).contiguous()
+            else:
+                sal_t = u_all
+            u_c = u_all if u_all.is_contiguous() else u_all.contiguous()
+            s_in = s_idx if s_idx.is_contiguous() else s_idx.contiguous()
+            sv_i8 = seq_valid.to(device=self.device, dtype=torch.int8).contiguous()
+            W_far = int(self.slot_far_ring.shape[1]) if (do_far and self.slot_far_ring is not None) else 1
+            BLOCK_C = max(16, 1 << (ctx_dim - 1).bit_length())
+            BLOCK_F = max(16, 1 << (W_far - 1).bit_length())
+            _ctx_ring_push_and_far_kernel[(B,)](
+                s_in,
+                u_c,
+                sv_i8,
+                sal_t,
+                self.slot_ctx_ring,
+                self.slot_ctx_ptr,
+                self.slot_ctx_len,
+                self.slot_far_ring if self.slot_far_ring is not None else self.slot_ctx_ring,
+                self.slot_far_len if self.slot_far_len is not None else self.slot_ctx_len,
+                self.slot_far_salience if self.slot_far_salience is not None else sal_t,
+                self.slot_far_positions if self.slot_far_positions is not None else s_in,
+                self.slot_cur_pos if self.slot_cur_pos is not None else s_in,
+                int(u_c.stride(1)),
+                MAX_SLOTS=self.cfg.max_slots,
+                T_H=T_h,
+                W_CTX=W_ctx,
+                CTX_DIM=ctx_dim,
+                BLOCK_C=BLOCK_C,
+                DO_FAR=(1 if do_far else 0),
+                W_FAR=W_far,
+                BLOCK_F=BLOCK_F,
+                HAS_CUR_POS=(1 if self.slot_cur_pos is not None else 0),
+            )
+            if do_far:
+                self._any_far_anchors_cpu = True
+                self._far_ctx_updates += 1
+            return
+
         w_mask = W_ctx - 1
-        # Project all [B, T_h, eff_D] in one batched matmul!
-        u_all = self.core.bridge.project_ctx(h_seq).to(dtype=self.dtype)  # [B, T_h, ctx_dim]
+        sv_bool = seq_valid.to(device=self.device, dtype=torch.bool)
         for t in range(T_h):
-            vt = seq_valid[:, t]
+            vt = sv_bool[:, t]
             ptrs = self.slot_ctx_ptr[s_idx].long()
             cur_ring = self.slot_ctx_ring[s_idx, ptrs]
             self.slot_ctx_ring[s_idx, ptrs] = torch.where(vt.view(B, 1), u_all[:, t, :], cur_ring)
@@ -2644,19 +3159,19 @@ class UniSpecRuntime:
                 vt, (self.slot_ctx_len[s_idx] + 1).clamp(max=W_ctx), self.slot_ctx_len[s_idx]
             )
         # Two-Scale Salient-Far live retention across 100+ turns (100% pure-GPU, zero sync, safe up to pos=1M+!)
-        if (
-            self.cfg.enable_two_scale_ctx
-            and self.slot_far_ring is not None
-            and self.slot_far_len is not None
-            and self.slot_far_salience is not None
-            and self.slot_far_positions is not None
-        ):
-            hf_raw = h_seq.detach().float()
-            finite_tok = torch.isfinite(hf_raw).all(dim=-1)  # [B, T_h] — reject NaN/Inf tokens from far-anchor promotion!
-            hf = torch.where(finite_tok.unsqueeze(-1), hf_raw.clamp(-1e4, 1e4), torch.zeros_like(hf_raw))
-            mu = self.core.bridge.ema_mu.view(1, 1, -1)
-            sal = (hf - mu).norm(dim=-1)  # [B, T_h]
-            sal = torch.where(seq_valid & finite_tok, sal, torch.full_like(sal, -1.0))
+        if do_far:
+            assert self.slot_far_ring is not None and self.slot_far_len is not None
+            assert self.slot_far_salience is not None and self.slot_far_positions is not None
+            if sal_pre is not None:
+                sal = sal_pre.to(device=self.device, dtype=torch.float32)
+            else:
+                assert h_seq is not None
+                hf_raw = h_seq.detach().float()
+                finite_tok = torch.isfinite(hf_raw).all(dim=-1)  # [B, T_h] — reject NaN/Inf tokens from far-anchor promotion!
+                hf = torch.where(finite_tok.unsqueeze(-1), hf_raw.clamp(-1e4, 1e4), torch.zeros_like(hf_raw))
+                mu = self.core.bridge.ema_mu.view(1, 1, -1)
+                sal = (hf - mu).norm(dim=-1)  # [B, T_h]
+                sal = torch.where(sv_bool & finite_tok, sal, torch.full_like(sal, -1.0))
             best_sal, best_t = sal.max(dim=1)  # [B]
             b_ar = torch.arange(B, device=self.device, dtype=torch.long)
             best_u = u_all[b_ar, best_t, :]  # [B, ctx_dim]
@@ -2703,7 +3218,8 @@ class UniSpecRuntime:
                 self.slot_last_margin[s_idx] = torch.where(upd_m, margin, self.slot_last_margin[s_idx])
 
         if (
-            self.slot_lookup_level is not None
+            self._any_dynamic_burst_active
+            and self.slot_lookup_level is not None
             and self.slot_last_n_block is not None
             and self.slot_last_n_more is not None
         ):
@@ -2769,21 +3285,14 @@ class UniSpecRuntime:
         assert self.tier1 is not None and self.trainer is not None and self.slot_has_h is not None
         assert self.alpha_ema is not None and self.observe_steps is not None
 
-        toks = token_ids.to(device=self.device, dtype=torch.int32)
-        if toks.ndim == 1:
-            toks = toks.unsqueeze(1)  # [B, 1]
-        if self.vocab is not None:
-            # Gate #5: mask out phantom padded vocab IDs (>= len(tokenizer)) before state/Tier-1/replay
-            toks = torch.where(toks < len(self.vocab.vocab_bytes), toks, torch.full_like(toks, -1))
-        B, T = toks.shape
+        toks_raw = token_ids.unsqueeze(1) if token_ids.ndim == 1 else token_ids
+        B, T = int(toks_raw.shape[0]), int(toks_raw.shape[1])
         if B == 0 or T == 0:
             return
+        vocab_n = len(self.vocab.vocab_bytes) if self.vocab is not None else 0
 
         is_capturing = self.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
         self._hud_observe_steps_cpu += 1
-        s_raw_all = slot_ids.to(device=self.device, dtype=torch.long)
-        valid_slot_all = (s_raw_all >= 0) & (s_raw_all < self.cfg.max_slots)
-        s_idx_all = s_raw_all.clamp(0, self.cfg.max_slots - 1)
 
         # Multi-tenant & concurrent-LoRA online adapter routing (`arXiv:2612.26615`):
         # - Concurrent LoRAs NEVER freeze: rows are partitioned strictly by `(tenant_id, lora_id)`
@@ -2843,6 +3352,236 @@ class UniSpecRuntime:
                 elif len(reg_keys) > 1 and not self.cfg.trusted_team_mode:
                     allow_online_this_step = False
                     self._mixed_tenant_batch_blocked += 1
+
+        # Fast bucketed CUDA-graph path for native CUDA observe + all PyTorch state updates + trainer.ingest_gpu
+        # Eliminates ~130 tiny eager PyTorch kernel launches per step (~3.8 ms -> ~0.2 ms) with 0 host syncs!
+        if (
+            self._native is not None
+            and self.cfg.enable_cuda_graphs
+            and self.device.type == "cuda"
+            and not is_capturing
+            and not self._lazy_flush_enabled()
+            and not self._any_dynamic_burst_active
+            and B <= self._native.max_b
+            and B <= self.cfg.max_draft_batch
+            and T <= self._native.max_t
+            and T <= 16
+        ):
+            # Only use single-graph ingest when batch has 0 or 1 uniform adapter key (mixed multi-LoRA stays eager)
+            single_or_base_adapter = True
+            active_keys_for_train: list[str] | None = None
+            if row_adapter_keys is not None and any(k is not None for k in row_adapter_keys):
+                uniq_ak = [k for k in dict.fromkeys(row_adapter_keys) if k is not None]
+                if len(uniq_ak) == 1 and all(k == uniq_ak[0] for k in row_adapter_keys):
+                    active_keys_for_train = uniq_ak
+                else:
+                    single_or_base_adapter = False
+
+            # Normalize optional hidden/rejected/topk shapes without GPU sync to check graph-key eligibility
+            h_staged: torch.Tensor | None = None
+            h_is_seq = False
+            h_cg_ok = True
+            if hidden is not None and self.slot_last_h is not None:
+                eff_d = int(self.slot_last_h.shape[1])
+                h_v = hidden.detach()
+                if h_v.ndim == 4 and h_v.shape[0] == B and h_v.shape[-2] * h_v.shape[-1] == eff_d:
+                    h_v = h_v.reshape(B, h_v.shape[1], eff_d)
+                elif (
+                    h_v.ndim == 3
+                    and h_v.shape[0] == B
+                    and h_v.shape[-2] * h_v.shape[-1] == eff_d
+                    and (
+                        h_v.shape[1] != T
+                        or (self.core.bridge is not None and self.core.bridge.num_taps == h_v.shape[1] and h_v.shape[2] != eff_d)
+                    )
+                ):
+                    h_v = h_v.reshape(B, eff_d)
+                elif h_v.ndim == 1 and eff_d == h_v.shape[0] and B == 1:
+                    h_v = h_v.unsqueeze(0)
+                if h_v.ndim == 2 and h_v.shape == (B, eff_d):
+                    h_staged = h_v
+                    h_is_seq = False
+                elif h_v.ndim == 3 and h_v.shape == (B, T, eff_d):
+                    h_staged = h_v
+                    h_is_seq = True
+                else:
+                    h_cg_ok = False
+
+            rej_staged: torch.Tensor | None = None
+            if (
+                self.cfg.enable_dash_carry
+                and rejected_hidden is not None
+                and self.slot_rejected_h is not None
+                and self.slot_has_rejected_h is not None
+            ):
+                eff_d_r = int(self.slot_rejected_h.shape[1])
+                hr_v = rejected_hidden.detach().reshape(B, -1)
+                if hr_v.shape == (B, eff_d_r):
+                    rej_staged = hr_v
+                else:
+                    h_cg_ok = False
+
+            topk_ok = True
+            has_topk_cg = False
+            ti_staged: torch.Tensor | None = None
+            tlp_staged: torch.Tensor | None = None
+            if target_topk_ids is not None and target_topk_logprobs is not None:
+                ti_v = target_topk_ids.unsqueeze(1) if target_topk_ids.ndim == 2 else target_topk_ids
+                tlp_v = target_topk_logprobs.unsqueeze(1) if target_topk_logprobs.ndim == 2 else target_topk_logprobs
+                if (
+                    ti_v.ndim == 3
+                    and tlp_v.ndim == 3
+                    and ti_v.shape[0] == B
+                    and tlp_v.shape[0] == B
+                    and ti_v.shape[1] == T
+                    and tlp_v.shape[1] == T
+                    and ti_v.shape[2] == self.trainer.k_soft
+                    and tlp_v.shape[2] == self.trainer.k_soft
+                ):
+                    has_topk_cg = True
+                    ti_staged = ti_v
+                    tlp_staged = tlp_v
+                else:
+                    topk_ok = False
+            elif target_topk_logprobs is not None:
+                topk_ok = False
+
+            if single_or_base_adapter and h_cg_ok and topk_ok:
+                B_bucket = self._select_bucket(B)
+                has_h_cg = h_staged is not None
+                has_rej_cg = rej_staged is not None
+                entry = self._get_or_capture_native_observe_post_graph(
+                    B_bucket,
+                    T,
+                    has_h=has_h_cg,
+                    h_is_seq=h_is_seq,
+                    h_dtype=(h_staged.dtype if h_staged is not None else None),
+                    has_rej=has_rej_cg,
+                    has_topk=has_topk_cg,
+                    allow_online=allow_online_this_step,
+                )
+                # Stage slot_ids + toks into graph input buffers (in-place vocab mask avoids extra toks/full_like alloc!)
+                entry["slots"][:B].copy_(slot_ids)
+                entry["toks"][:B].copy_(toks_raw)
+                if vocab_n > 0:
+                    entry["toks"][:B].masked_fill_(entry["toks"][:B] >= vocab_n, -1)
+                if B < B_bucket:
+                    entry["slots"][B:].fill_(-1)
+                    entry["toks"][B:].fill_(-1)
+
+                # Keep tenant_suffix_cache in sync if enabled (exact same logic as eager path)
+                if self.tenant_suffix_cache is not None and (self._slot_tenants or self._slot_loras or self.cfg.trusted_team_mode):
+                    sids_obs_cpu: Sequence[int] | None = (
+                        active_sids_cpu
+                        if active_sids_cpu is not None
+                        else (slot_ids.tolist() if slot_ids.device.type == "cpu" else None)
+                    )
+                    sync_allowed = int(torch.cuda.get_sync_debug_mode()) == 0
+                    if sids_obs_cpu is None and sync_allowed:
+                        sids_obs_cpu = slot_ids.detach().cpu().tolist()
+                    toks_rows_cpu: Sequence[Sequence[int]] | None = None
+                    if committed_tokens_cpu is not None:
+                        toks_rows_cpu = committed_tokens_cpu
+                    elif toks_raw.device.type == "cpu":
+                        toks_rows_cpu = [
+                            [(-1 if (vocab_n > 0 and int(v) >= vocab_n) else int(v)) for v in row]
+                            for row in toks_raw.tolist()
+                        ]
+                    elif sync_allowed:
+                        toks_rows_cpu = entry["toks"][:B].detach().cpu().tolist()
+                    if sids_obs_cpu is not None and toks_rows_cpu is not None:
+                        for b_i, raw_s in enumerate(sids_obs_cpu):
+                            if b_i >= len(toks_rows_cpu) or raw_s < 0 or raw_s >= self.cfg.max_slots:
+                                continue
+                            raw_row = toks_rows_cpu[b_i]
+                            row_toks = [int(x) for x in (raw_row if isinstance(raw_row, (list, tuple)) else [raw_row]) if int(x) >= 0]
+                            if row_toks:
+                                prev_t = self._slot_tail_cpu.get(int(raw_s), [])
+                                merged_t = (prev_t + row_toks)[-8:]
+                                self._slot_tail_cpu[int(raw_s)] = merged_t
+                                tid_b = self.resolve_slot_suffix_key(int(raw_s))
+                                if tid_b is not None and len(merged_t) >= 2:
+                                    self.tenant_suffix_cache.ingest(tid_b, merged_t)
+                    elif sids_obs_cpu is not None:
+                        for raw_s in sids_obs_cpu:
+                            self._slot_tail_cpu.pop(int(raw_s), None)
+                    else:
+                        self._slot_tail_cpu.clear()
+
+                # Step 1: Native CUDA observe graph writes directly into entry["z_buf"][:B] (0 extra copies!)
+                self._native_observe_calls += 1
+                z_out_view = entry["z_buf"][:B] if entry["z_buf"] is not None else None
+                self._native.observe_dev(entry["slots"][:B], entry["toks"][:B], z_out_view)
+
+                # Stage remaining graph inputs
+                if accepted_mask is not None and accepted_mask.numel() > 0:
+                    am_in = accepted_mask.to(device=self.device, dtype=torch.float32)
+                    if am_in.ndim > 1:
+                        am_in = am_in.mean(dim=-1)
+                    n_am = min(B, int(am_in.numel()))
+                    entry["acc"][:n_am].copy_(am_in.reshape(-1)[:n_am])
+                    if n_am < B_bucket:
+                        entry["acc"][n_am:].fill_(-1.0)
+                else:
+                    entry["acc"].fill_(-1.0)
+                if has_h_cg and entry["h"] is not None and h_staged is not None:
+                    entry["h"][:B].copy_(h_staged)
+                if has_rej_cg and entry["h_rej"] is not None and entry["has_rej"] is not None and rej_staged is not None:
+                    entry["h_rej"][:B].copy_(rej_staged)
+                    if has_rejected is not None and has_rejected.numel() >= B:
+                        entry["has_rej"][:B].copy_(has_rejected.reshape(-1)[:B].to(device=self.device, dtype=torch.bool))
+                    else:
+                        entry["has_rej"][:B].fill_(True)
+                    if B < B_bucket:
+                        entry["has_rej"][B:].fill_(False)
+                if has_topk_cg and entry["topk_ids"] is not None and entry["topk_lp"] is not None:
+                    entry["topk_ids"][:B].copy_(ti_staged)
+                    entry["topk_lp"][:B].copy_(tlp_staged)
+                if allow_online_this_step and entry["do_res"] is not None:
+                    entry["do_res"].fill_(self.trainer._total_ingested_cpu % 4 == 0)
+
+                # Step 2: Single CUDA graph replay for all ~130 PyTorch observe + ctx-ring + trainer.ingest_gpu ops!
+                entry["graph"].replay()
+
+                # Lightweight host bookkeeping (zero GPU sync)
+                if has_h_cg:
+                    self._observe_hidden_rows_cpu += int(B)
+                    if self.core.bridge is not None:
+                        self._native_ema_sync_ctr = int(getattr(self, "_native_ema_sync_ctr", 0)) + 1
+                        if (self._native_ema_sync_ctr & 15) == 0:
+                            self._native_ema_dirty = True
+                        if (
+                            self.cfg.enable_two_scale_ctx
+                            and self.slot_far_ring is not None
+                            and self.slot_far_len is not None
+                            and self.slot_far_salience is not None
+                            and self.slot_far_positions is not None
+                        ):
+                            self._any_far_anchors_cpu = True
+                            self._far_ctx_updates += 1
+                if has_rej_cg:
+                    self._dash_carry_calls += 1
+                    self._any_rejected_h_cpu = True
+                if allow_online_this_step:
+                    self.trainer.record_ingest_bookkeeping(
+                        B,
+                        has_topk=has_topk_cg,
+                        has_ctx=bool(self.cfg.replay.enable_gear2_w2_lora),
+                    )
+                    if not self.cfg.replay.train_only_on_finish:
+                        if active_keys_for_train is not None:
+                            self.trainer.train_ready_adapters(batch_size=B, active_keys=active_keys_for_train)
+                        else:
+                            self.trainer.maybe_trigger_train(batch_size=B)
+                return
+
+        toks = toks_raw.to(device=self.device, dtype=torch.int32)
+        if vocab_n > 0:
+            # Gate #5: mask out phantom padded vocab IDs (>= len(tokenizer)) before state/Tier-1/replay
+            toks = torch.where(toks < vocab_n, toks, torch.full_like(toks, -1))
+        s_raw_all = slot_ids.to(device=self.device, dtype=torch.long)
+        valid_slot_all = (s_raw_all >= 0) & (s_raw_all < self.cfg.max_slots)
+        s_idx_all = torch.where(valid_slot_all, s_raw_all.clamp(0, self.cfg.max_slots - 1), self._slot_sink_t)
 
         # Clear any stale DASH rejected-h carry once new verified tokens are observed,
         # then immediately stash any new rejected-position h_t from this verify step!
@@ -3002,7 +3741,7 @@ class UniSpecRuntime:
 
             s_raw = s_i32.to(torch.long)
             valid_slot = (s_raw >= 0) & (s_raw < self.cfg.max_slots)
-            s_idx = s_raw.clamp(0, self.cfg.max_slots - 1)
+            s_idx = torch.where(valid_slot, s_raw.clamp(0, self.cfg.max_slots - 1), self._slot_sink_t)
             # Keep PyTorch committed_z mirror warm for T>0 DSpruce fallback (zero host sync!)
             if z_buf is not None and self.committed_z is not None:
                 upd_z = valid_slot & (toks_c >= 0).any(dim=1)
@@ -3070,6 +3809,7 @@ class UniSpecRuntime:
                         ctx_toks=ctx_toks_snap,
                         ctx_ring=prev_ctx_ring,
                         ctx_len=prev_ctx_len,
+                        valid_mask=valid_slot,
                     )
                     if not self.cfg.replay.train_only_on_finish:
                         self.trainer.maybe_trigger_train(batch_size=B)
@@ -3118,7 +3858,9 @@ class UniSpecRuntime:
                 slot_ids, toks, acc_in, h_f, None
             )
 
-        s_idx_cg = slot_ids.to(device=self.device, dtype=torch.long).clamp(0, self.cfg.max_slots - 1)
+        s_raw_cg = slot_ids.to(device=self.device, dtype=torch.long)
+        valid_slot_cg = (s_raw_cg >= 0) & (s_raw_cg < self.cfg.max_slots)
+        s_idx_cg = torch.where(valid_slot_cg, s_raw_cg.clamp(0, self.cfg.max_slots - 1), self._slot_sink_t)
         prev_ctx_ring_cg = self.slot_ctx_ring[s_idx_cg].clone() if (self.cfg.enable_online_training and self.slot_ctx_ring is not None) else None
         prev_ctx_len_cg = self.slot_ctx_len[s_idx_cg].clone() if (self.cfg.enable_online_training and self.slot_ctx_len is not None) else None
         if h_f is not None:
@@ -3149,6 +3891,7 @@ class UniSpecRuntime:
                     ctx_toks=ctx_toks_snap_cg,
                     ctx_ring=prev_ctx_ring_cg,
                     ctx_len=prev_ctx_len_cg,
+                    valid_mask=valid_slot_cg,
                 )
                 if not self.cfg.replay.train_only_on_finish:
                     self.trainer.maybe_trigger_train(batch_size=B)
@@ -3163,6 +3906,380 @@ class UniSpecRuntime:
             if B <= b:
                 return int(b)
         return int(self.cfg.max_draft_batch)
+
+    def _get_or_capture_tier1_propose_graph(self, B_bucket: int, K: int, max_ngram: int) -> dict[str, Any]:
+        """Capture bucketed Tier-1 suffix match + uint8 mask conversion into a single CUDA graph."""
+        key = (int(B_bucket), int(K), int(max_ngram))
+        entry = self._tier1_cg_pool.get(key)
+        if entry is not None:
+            self._tier1_cg_pool.move_to_end(key)
+            return entry
+        assert self.tier1 is not None
+        if self.trainer is not None:
+            self.trainer.wait_idle()
+        dev = self.device
+        with torch.inference_mode(False):
+            with torch.no_grad():
+                cg_s = torch.full((B_bucket,), -1, device=dev, dtype=torch.int32)
+                _ = self.tier1.propose_batch_with_mlen(cg_s, K, max_ngram=max_ngram, return_mask_u8=True)
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, pool=self._cg_mem_pool):
+                    cg_d, cg_m, cg_ml, cg_m_u8 = self.tier1.propose_batch_with_mlen(
+                        cg_s, K, max_ngram=max_ngram, return_mask_u8=True
+                    )
+        entry = {
+            "graph": g,
+            "s": cg_s,
+            "drafts": cg_d,
+            "mask": cg_m,
+            "mlen": cg_ml,
+            "mask_u8": cg_m_u8,
+        }
+        if len(self._tier1_cg_pool) >= _MAX_CG_POOL_ENTRIES:
+            self._tier1_cg_pool.popitem(last=False)
+        self._tier1_cg_pool[key] = entry
+        return entry
+
+    def _native_observe_post_body(
+        self,
+        cg_slots: torch.Tensor,
+        cg_toks: torch.Tensor,
+        cg_z_buf: torch.Tensor | None,
+        cg_acc: torch.Tensor,
+        cg_h: torch.Tensor | None,
+        cg_h_rej: torch.Tensor | None,
+        cg_has_rej: torch.Tensor | None,
+        cg_topk_ids: torch.Tensor | None,
+        cg_topk_lp: torch.Tensor | None,
+        cg_do_res: torch.Tensor | None,
+        *,
+        allow_online: bool,
+    ) -> None:
+        """Pure-GPU, zero-sync, CUDA-graphable post-native observe body + `trainer.ingest_gpu`."""
+        assert self.core is not None and self.tier1 is not None and self.trainer is not None
+        assert self.observe_steps is not None
+        B, T = int(cg_toks.shape[0]), int(cg_toks.shape[1])
+        # Snapshot pre-update replay inputs WITHOUT redundant `.clone()` (fancy indexing already allocates!)
+        need_s_idx = bool(
+            allow_online
+            or (cg_topk_lp is not None and self.slot_last_entropy is not None and self.slot_last_margin is not None)
+            or not (_HAS_TRITON and self.device.type == "cuda" and T <= 16)
+        )
+        if need_s_idx:
+            s_raw = cg_slots.to(dtype=torch.long)
+            valid_slot = (s_raw >= 0) & (s_raw < self.cfg.max_slots)
+            s_idx = torch.where(valid_slot, s_raw.clamp(0, self.cfg.max_slots - 1), self._slot_sink_t)
+        else:
+            valid_slot = None
+            s_idx = None
+
+        ctx_toks_snap = (
+            self.tier1.hist[s_idx, -self.cfg.replay.gear2_ctx_len :]
+            if (allow_online and self.cfg.replay.enable_gear2_w2_lora and s_idx is not None)
+            else None
+        )
+        prev_ctx_ring = self.slot_ctx_ring[s_idx] if (allow_online and self.slot_ctx_ring is not None and s_idx is not None) else None
+        prev_ctx_len = self.slot_ctx_len[s_idx] if (allow_online and self.slot_ctx_len is not None and s_idx is not None) else None
+
+        if _HAS_TRITON and self.device.type == "cuda" and T <= 16:
+            has_h_in = cg_h is not None and self.slot_last_h is not None
+            h_is_seq = bool(has_h_in and cg_h.ndim == 3)
+            eff_d = int(self.slot_last_h.shape[1]) if self.slot_last_h is not None else 1
+            save_prev_h = bool(allow_online and self.slot_last_h is not None)
+            has_rej_in = bool(
+                self.cfg.enable_dash_carry
+                and cg_h_rej is not None
+                and self.slot_rejected_h is not None
+                and self.slot_has_rejected_h is not None
+            )
+            valid_slot_out = torch.empty((B,), device=self.device, dtype=torch.bool)
+            toks_for_train = torch.empty((B, T), device=self.device, dtype=torch.int32)
+            seq_valid_out = torch.empty((B, T), device=self.device, dtype=torch.bool)
+            prev_h = (
+                torch.empty((B, eff_d), device=self.device, dtype=self.slot_last_h.dtype)
+                if (save_prev_h and self.slot_last_h is not None)
+                else None
+            )
+            BLOCK_DU = 1 << (self.cfg.core.d_u - 1).bit_length()
+            dummy = cg_slots
+            _observe_slot_update_kernel[(B,)](
+                cg_slots,
+                cg_toks,
+                cg_z_buf if cg_z_buf is not None else dummy,
+                cg_acc,
+                cg_h if has_h_in else dummy,
+                cg_h_rej if has_rej_in else dummy,
+                cg_has_rej if (has_rej_in and cg_has_rej is not None) else dummy,
+                self.slot_cur_pos if self.slot_cur_pos is not None else dummy,
+                self.slot_has_rejected_h if self.slot_has_rejected_h is not None else dummy,
+                self.slot_rejected_h if self.slot_rejected_h is not None else dummy,
+                self.committed_z if self.committed_z is not None else dummy,
+                self.slot_alpha_ema if self.slot_alpha_ema is not None else dummy,
+                self.slot_last_h if self.slot_last_h is not None else dummy,
+                self.slot_has_h if self.slot_has_h is not None else dummy,
+                valid_slot_out,
+                toks_for_train,
+                seq_valid_out,
+                prev_h if prev_h is not None else dummy,
+                MAX_SLOTS=self.cfg.max_slots,
+                T=T,
+                D_U=self.cfg.core.d_u,
+                BLOCK_DU=BLOCK_DU,
+                D_H=eff_d,
+                BLOCK_DH=1024,
+                HAS_CUR_POS=(1 if self.slot_cur_pos is not None else 0),
+                HAS_REJ_BUF=(1 if self.slot_has_rejected_h is not None else 0),
+                HAS_REJ_IN=(1 if has_rej_in else 0),
+                HAS_REJ_MASK=(1 if (has_rej_in and cg_has_rej is not None) else 0),
+                HAS_Z=(1 if (cg_z_buf is not None and self.committed_z is not None) else 0),
+                HAS_SLOT_ALPHA=(1 if self.slot_alpha_ema is not None else 0),
+                HAS_H=(1 if has_h_in else 0),
+                H_IS_SEQ=(1 if h_is_seq else 0),
+                SAVE_PREV_H=(1 if save_prev_h else 0),
+            )
+
+            if cg_topk_lp is not None and self.slot_last_entropy is not None and self.slot_last_margin is not None:
+                ent, margin = compute_frontier_entropy_and_margin(cg_topk_lp)
+                upd_e = valid_slot_out & (ent >= 0.0)
+                self.slot_last_entropy[s_idx] = torch.where(upd_e, ent, self.slot_last_entropy[s_idx])
+                upd_m = valid_slot_out & (margin >= 0.0)
+                self.slot_last_margin[s_idx] = torch.where(upd_m, margin, self.slot_last_margin[s_idx])
+
+            self.tier1.append_tokens(cg_slots, cg_toks)
+
+            BLOCK_B_SC = max(16, 1 << (B - 1).bit_length())
+            assert self.alpha_ema is not None
+            _observe_global_scalars_kernel[(1,)](
+                cg_acc,
+                self.alpha_ema,
+                self.alpha_ema_obs_count if self.alpha_ema_obs_count is not None else self.observe_steps,
+                self.observe_steps,
+                B=B,
+                BLOCK_B=BLOCK_B_SC,
+                HAS_CNT=(1 if self.alpha_ema_obs_count is not None else 0),
+            )
+
+            if has_h_in and self.core.bridge is not None:
+                assert cg_h is not None
+                h_seq_in = cg_h if h_is_seq else cg_h.unsqueeze(1)
+                seq_v_in = seq_valid_out if h_is_seq else valid_slot_out.unsqueeze(1)
+                do_far = bool(
+                    self.cfg.enable_two_scale_ctx
+                    and self.slot_far_ring is not None
+                    and self.slot_far_len is not None
+                    and self.slot_far_salience is not None
+                    and self.slot_far_positions is not None
+                )
+                if self.slot_ctx_ring is not None:
+                    u_all, sal_all = self.core.bridge.update_ema_and_project_ctx_with_salience(
+                        h_seq_in, valid_mask=seq_v_in, compute_salience=do_far
+                    )
+                    self._push_hidden_seq_to_ctx_ring(
+                        cg_slots, None, seq_v_in, u_all_pre=u_all, sal_pre=sal_all
+                    )
+                else:
+                    self.core.bridge.update_ema(h_seq_in, valid_mask=seq_v_in)
+
+            if allow_online and cg_z_buf is not None:
+                self.trainer.ingest_gpu(
+                    z_steps=cg_z_buf,
+                    target_toks=toks_for_train,
+                    h_raw=prev_h,
+                    topk_ids=cg_topk_ids,
+                    topk_lp=cg_topk_lp,
+                    ctx_toks=ctx_toks_snap,
+                    ctx_ring=prev_ctx_ring,
+                    ctx_len=prev_ctx_len,
+                    valid_mask=valid_slot_out,
+                    do_reservoir_t=cg_do_res,
+                    skip_host_bookkeeping=True,
+                )
+            return
+
+        if self.slot_has_rejected_h is not None:
+            self.slot_has_rejected_h[s_idx] = torch.where(
+                valid_slot, torch.zeros_like(valid_slot), self.slot_has_rejected_h[s_idx]
+            )
+        if self.cfg.enable_dash_carry and cg_h_rej is not None and self.slot_rejected_h is not None and self.slot_has_rejected_h is not None:
+            rej_valid = valid_slot & cg_has_rej if cg_has_rej is not None else valid_slot
+            self.slot_rejected_h[s_idx] = torch.where(
+                rej_valid.view(B, 1), cg_h_rej.to(dtype=self.slot_rejected_h.dtype), self.slot_rejected_h[s_idx]
+            )
+            self.slot_has_rejected_h[s_idx] = torch.where(
+                rej_valid, torch.ones_like(rej_valid), self.slot_has_rejected_h[s_idx]
+            )
+
+        if self.slot_cur_pos is not None:
+            n_val_toks = (cg_toks >= 0).sum(dim=1).to(dtype=torch.int64)
+            self.slot_cur_pos[s_idx] = torch.where(
+                valid_slot, self.slot_cur_pos[s_idx] + n_val_toks, self.slot_cur_pos[s_idx]
+            )
+
+        h_f, h_seq, h_seq_valid = self._unpack_observe_hidden(cg_h, cg_toks, valid_slot)
+        if cg_topk_lp is not None and self.slot_last_entropy is not None and self.slot_last_margin is not None:
+            ent, margin = compute_frontier_entropy_and_margin(cg_topk_lp)
+            upd_e = valid_slot & (ent >= 0.0)
+            self.slot_last_entropy[s_idx] = torch.where(upd_e, ent, self.slot_last_entropy[s_idx])
+            upd_m = valid_slot & (margin >= 0.0)
+            self.slot_last_margin[s_idx] = torch.where(upd_m, margin, self.slot_last_margin[s_idx])
+
+        self.tier1.append_tokens(s_idx, cg_toks, valid_slot=valid_slot)
+
+        if cg_z_buf is not None and self.committed_z is not None:
+            upd_z = valid_slot & (cg_toks >= 0).any(dim=1)
+            self.committed_z[s_idx] = torch.where(
+                upd_z.view(B, 1), cg_z_buf[:, -1, :].to(dtype=self.committed_z.dtype), self.committed_z[s_idx]
+            )
+
+        valid_am = cg_acc >= 0.0
+        denom = valid_am.sum()
+        has_any = denom > 0
+        acc_rate = torch.where(valid_am, cg_acc, torch.zeros_like(cg_acc)).sum() / denom.clamp(min=1.0)
+        self._update_alpha_ema_gpu(acc_rate, has_any)
+        if self.slot_alpha_ema is not None:
+            upd_sa = valid_slot & valid_am
+            cur_sa = self.slot_alpha_ema[s_idx]
+            self.slot_alpha_ema[s_idx] = torch.where(upd_sa, cur_sa * 0.75 + cg_acc.clamp(0.0, 1.0) * 0.25, cur_sa)
+        self.observe_steps.add_(1)
+
+        prev_h = self.slot_last_h[s_idx] if (allow_online and self.slot_last_h is not None) else None
+
+        if h_f is not None and self.slot_last_h is not None:
+            self.slot_last_h[s_idx] = torch.where(
+                valid_slot.view(B, 1), h_f.to(dtype=self.slot_last_h.dtype), self.slot_last_h[s_idx]
+            )
+            self.slot_has_h[s_idx] = torch.where(valid_slot, torch.ones_like(valid_slot), self.slot_has_h[s_idx])
+            if self.core.bridge is not None:
+                if h_seq is not None and h_seq_valid is not None:
+                    self.core.bridge.update_ema(h_seq, valid_mask=h_seq_valid)
+                else:
+                    self.core.bridge.update_ema(h_f, valid_mask=valid_slot)
+                self._push_hidden_seq_to_ctx_ring(s_idx, h_seq, h_seq_valid)
+
+        if allow_online and cg_z_buf is not None:
+            toks_for_train = torch.where(valid_slot.view(B, 1), cg_toks, torch.full_like(cg_toks, -1))
+            self.trainer.ingest_gpu(
+                z_steps=cg_z_buf.to(dtype=self.dtype),
+                target_toks=toks_for_train,
+                h_raw=prev_h,
+                topk_ids=cg_topk_ids,
+                topk_lp=cg_topk_lp,
+                ctx_toks=ctx_toks_snap,
+                ctx_ring=prev_ctx_ring,
+                ctx_len=prev_ctx_len,
+                valid_mask=valid_slot,
+                do_reservoir_t=cg_do_res,
+                skip_host_bookkeeping=True,
+            )
+
+    def _get_or_capture_native_observe_post_graph(
+        self,
+        B_bucket: int,
+        T: int,
+        *,
+        has_h: bool,
+        h_is_seq: bool,
+        h_dtype: torch.dtype | None = None,
+        has_rej: bool,
+        has_topk: bool,
+        allow_online: bool,
+    ) -> dict[str, Any]:
+        """Capture post-native observe PyTorch body + `trainer.ingest_gpu` into a single CUDA graph."""
+        eff_h_dtype = h_dtype if (has_h and h_dtype is not None) else (self.dtype if has_h else None)
+        key = (
+            int(B_bucket),
+            int(T),
+            bool(has_h),
+            bool(h_is_seq),
+            eff_h_dtype,
+            bool(has_rej),
+            bool(has_topk),
+            bool(allow_online),
+        )
+        entry = self._native_obs_cg_pool.get(key)
+        if entry is not None:
+            self._native_obs_cg_pool.move_to_end(key)
+            return entry
+
+        assert self.core is not None and self.observe_steps is not None and self.trainer is not None
+        if self.trainer is not None:
+            self.trainer.wait_idle()
+        dev = self.device
+        want_z_buf = bool(allow_online) or (self.core.hot_vocab is not None)
+        eff_d = int(self.slot_last_h.shape[1]) if self.slot_last_h is not None else 0
+
+        with torch.inference_mode(False):
+            with torch.no_grad():
+                cg_slots = torch.full((B_bucket,), -1, device=dev, dtype=torch.int32)
+                cg_toks = torch.full((B_bucket, T), -1, device=dev, dtype=torch.int32)
+                cg_z_buf = (
+                    torch.zeros((B_bucket, T, self.cfg.core.d_u), device=dev, dtype=torch.float16)
+                    if want_z_buf
+                    else None
+                )
+                cg_acc = torch.full((B_bucket,), -1.0, device=dev, dtype=torch.float32)
+                cg_h: torch.Tensor | None = None
+                if has_h and eff_d > 0:
+                    h_shape = (B_bucket, T, eff_d) if h_is_seq else (B_bucket, eff_d)
+                    cg_h = torch.zeros(h_shape, device=dev, dtype=(eff_h_dtype or self.dtype))
+                cg_h_rej = (
+                    torch.zeros((B_bucket, eff_d), device=dev, dtype=self.dtype)
+                    if (has_rej and eff_d > 0 and self.cfg.enable_dash_carry)
+                    else None
+                )
+                cg_has_rej = (
+                    torch.zeros((B_bucket,), device=dev, dtype=torch.bool)
+                    if cg_h_rej is not None
+                    else None
+                )
+                cg_topk_ids = (
+                    torch.full((B_bucket, T, self.trainer.k_soft), -1, device=dev, dtype=torch.int32)
+                    if has_topk
+                    else None
+                )
+                cg_topk_lp = (
+                    torch.full((B_bucket, T, self.trainer.k_soft), -20.0, device=dev, dtype=torch.bfloat16)
+                    if has_topk
+                    else None
+                )
+                cg_do_res = torch.zeros((1,), device=dev, dtype=torch.bool) if allow_online else None
+
+                # Warmup + capture with slots=-1 & do_res=False so ZERO live state mutates (save/restore observe_steps)
+                saved_obs_steps = self.observe_steps.clone()
+                saved_far_flag = self._any_far_anchors_cpu
+                saved_far_cnt = self._far_ctx_updates
+                self._native_observe_post_body(
+                    cg_slots, cg_toks, cg_z_buf, cg_acc, cg_h, cg_h_rej, cg_has_rej,
+                    cg_topk_ids, cg_topk_lp, cg_do_res, allow_online=allow_online,
+                )
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, pool=self._cg_mem_pool):
+                    self._native_observe_post_body(
+                        cg_slots, cg_toks, cg_z_buf, cg_acc, cg_h, cg_h_rej, cg_has_rej,
+                        cg_topk_ids, cg_topk_lp, cg_do_res, allow_online=allow_online,
+                    )
+                self.observe_steps.copy_(saved_obs_steps)
+                self._any_far_anchors_cpu = saved_far_flag
+                self._far_ctx_updates = saved_far_cnt
+
+        self.obs_graph_capture_count += 1
+        entry = {
+            "graph": g,
+            "slots": cg_slots,
+            "toks": cg_toks,
+            "z_buf": cg_z_buf,
+            "acc": cg_acc,
+            "h": cg_h,
+            "h_rej": cg_h_rej,
+            "has_rej": cg_has_rej,
+            "topk_ids": cg_topk_ids,
+            "topk_lp": cg_topk_lp,
+            "do_res": cg_do_res,
+        }
+        if len(self._native_obs_cg_pool) >= _MAX_CG_POOL_ENTRIES:
+            self._native_obs_cg_pool.popitem(last=False)
+        self._native_obs_cg_pool[key] = entry
+        return entry
 
     def _get_or_capture_graph(self, B_bucket: int, K: int) -> dict[str, Any]:
         key = (int(B_bucket), int(K))
@@ -3575,11 +4692,35 @@ class UniSpecRuntime:
         valid_slot = (s_raw >= 0) & (s_raw < self.cfg.max_slots)
         s = s_raw.clamp(0, self.cfg.max_slots - 1)
 
-        # Tier-1 GPU 2..8-gram suffix consensus lookup across all B requests (0.02 ms, zero sync)
+        # Tier-1 GPU 2..8-gram suffix consensus lookup across all B requests (CUDA-graphed 1-kernel Triton -> ~8 us!)
+        t1_mask_u8_cached: torch.Tensor | None = None
+        is_capturing = self.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
         if self.cfg.enable_tier1:
-            t1_drafts, t1_mask, t1_mlen = self.tier1.propose_batch_with_mlen(
-                s, K, max_ngram=self.cfg.tier1_max_ngram
-            )
+            if (
+                self.cfg.enable_cuda_graphs
+                and self.device.type == "cuda"
+                and not is_capturing
+                and B <= self.cfg.max_draft_batch
+                and K > 0
+            ):
+                B_t1 = self._select_bucket(B)
+                t1_entry = self._get_or_capture_tier1_propose_graph(B_t1, K, int(self.cfg.tier1_max_ngram))
+                t1_entry["s"][:B].copy_(slot_ids.to(device=self.device, dtype=torch.int32))
+                if B < B_t1:
+                    t1_entry["s"][B:].fill_(-1)
+                t1_entry["graph"].replay()
+                t1_drafts = t1_entry["drafts"][:B]
+                t1_mask = t1_entry["mask"][:B]
+                t1_mlen = t1_entry["mlen"][:B]
+                t1_mask_u8_cached = t1_entry["mask_u8"][:B]
+            elif _HAS_TRITON and self.device.type == "cuda" and K > 0 and K <= 32:
+                t1_drafts, t1_mask, t1_mlen, t1_mask_u8_cached = self.tier1.propose_batch_with_mlen(
+                    slot_ids, K, max_ngram=self.cfg.tier1_max_ngram, return_mask_u8=True
+                )
+            else:
+                t1_drafts, t1_mask, t1_mlen = self.tier1.propose_batch_with_mlen(
+                    s, K, max_ngram=self.cfg.tier1_max_ngram
+                )
             # Same-session per-tenant / per-LoRA suffix cache lookup (single batched H2D transfer on CUDA, zero per-slot sync!)
             sids_for_tsc: Sequence[int] | None = None
             if self.tenant_suffix_cache is not None and (self._slot_tenants or self._slot_loras or self.cfg.trusted_team_mode):
@@ -3619,6 +4760,11 @@ class UniSpecRuntime:
                         if mlen_t >= 4 and B < int(self.cfg.fast_bypass_max_batch):
                             self.parallel_guard.mark_suffix_burst(tid_b, ttl_steps=1)
                 if hit_rows:
+                    if t1_mask_u8_cached is not None:
+                        t1_drafts = t1_drafts.clone()
+                        t1_mask = t1_mask.clone()
+                        t1_mlen = t1_mlen.clone()
+                        t1_mask_u8_cached = None
                     hr_t = torch.tensor(hit_rows, dtype=torch.long, device=self.device)
                     hd_t = torch.tensor(hit_drafts, dtype=torch.int32, device=self.device)
                     hm_t = torch.tensor(hit_masks, dtype=torch.bool, device=self.device)
@@ -3633,7 +4779,6 @@ class UniSpecRuntime:
             t1_mask = torch.zeros((B, K), dtype=torch.bool, device=self.device)
             t1_mlen = torch.zeros((B,), dtype=torch.int32, device=self.device)
 
-        is_capturing = self.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
         use_cg = (
             self.cfg.enable_cuda_graphs
             and self.device.type == "cuda"
@@ -3721,12 +4866,17 @@ class UniSpecRuntime:
                 ctx_r_in = self.slot_ctx_ring[sel_s] if self.slot_ctx_ring is not None else None
                 ctx_l_in = self.slot_ctx_len[sel_s] if self.slot_ctx_len is not None else None
                 out_buf = self._native_out_scratch.view(-1)[: n_sel * k_neural].view(n_sel, k_neural)
+                t1_u8_arg = (
+                    t1_mask_u8_cached
+                    if (t1_mask_u8_cached is not None and full_batch and n_sel == B and k_neural == K)
+                    else sub_t1_m.to(torch.uint8).contiguous()
+                )
                 self._native.propose_dev(
                     s_i32,
                     k_neural,
                     h_in,
-                    sub_t1_d.contiguous(),
-                    sub_t1_m.to(torch.uint8).contiguous(),
+                    sub_t1_d if sub_t1_d.is_contiguous() else sub_t1_d.contiguous(),
+                    t1_u8_arg if t1_u8_arg.is_contiguous() else t1_u8_arg.contiguous(),
                     out_buf,
                     ctx_ring_f16=ctx_r_in,
                     ctx_len_i32=ctx_l_in,
@@ -3735,7 +4885,10 @@ class UniSpecRuntime:
                 self._cuda_graph_replays += 1
                 if full_batch and n_sel == B and k_neural == K:
                     used_native_propose_full_batch = True
-                neural_out = out_buf.clone()
+                    # Avoid extra out_buf.clone() when Triton circuit-breaker immediately writes a fresh output!
+                    neural_out = out_buf if (_HAS_TRITON and self.device.type == "cuda" and K <= 32 and not self.cfg.enable_draft_bridge_chain) else out_buf.clone()
+                else:
+                    neural_out = out_buf.clone()
             elif self.cfg.enable_parallel_readout or self.core.parallel_head is not None:
                 self._parallel_readout_calls += 1
                 if use_cg and not use_lend_this_step:
@@ -3953,11 +5106,34 @@ class UniSpecRuntime:
             out = torch.cat([out[:, :n_pref], torch.where(db_use, db_cont, out[:, n_pref:])], dim=1)
 
         # Pure-GPU rolling-acceptance circuit breaker with 32-step K=2 probe un-latching (zero sync!)
-        low_alpha = self.alpha_ema < self.cfg.alpha_min
-        is_probe = (self.propose_steps % max(1, self.cfg.probe_interval)) == 0
-        k_cols = torch.arange(K, device=self.device, dtype=torch.long).unsqueeze(0)  # [1, K]
-        allow_col = ((~low_alpha) | (is_probe & (k_cols < self.cfg.probe_k))) & valid_slot.unsqueeze(1)
-        out = torch.where(allow_col, out, torch.full_like(out, -1))
+        if _HAS_TRITON and self.device.type == "cuda" and K <= 32:
+            out_in = out if out.is_contiguous() else out.contiguous()
+            s_cb = slot_ids.to(device=self.device)
+            if not s_cb.is_contiguous():
+                s_cb = s_cb.contiguous()
+            out_masked = torch.empty((B, K), dtype=torch.int32, device=self.device)
+            BLOCK_K_CB = max(16, 1 << (K - 1).bit_length())
+            _propose_circuit_breaker_kernel[(B,)](
+                out_in,
+                s_cb,
+                self.alpha_ema,
+                self.propose_steps,
+                out_masked,
+                float(self.cfg.alpha_min),
+                int(max(1, self.cfg.probe_interval)),
+                int(self.cfg.probe_k),
+                MAX_SLOTS=self.cfg.max_slots,
+                K=K,
+                BLOCK_K=BLOCK_K_CB,
+            )
+            out = out_masked
+            k_cols = None
+        else:
+            low_alpha = self.alpha_ema < self.cfg.alpha_min
+            is_probe = (self.propose_steps % max(1, self.cfg.probe_interval)) == 0
+            k_cols = torch.arange(K, device=self.device, dtype=torch.long).unsqueeze(0)  # [1, K]
+            allow_col = ((~low_alpha) | (is_probe & (k_cols < self.cfg.probe_k))) & valid_slot.unsqueeze(1)
+            out = torch.where(allow_col, out, torch.full_like(out, -1))
 
         # Enterprise Batch-Wide / MoE Knapsack Token Budgeting (zero sync, <50 us parallel CUDA kernel!)
         if self.cfg.enable_knapsack and B >= 2:
@@ -4036,6 +5212,8 @@ class UniSpecRuntime:
                     n_prefill_chunk=n_prefill_chunk,
                     min_marginal_gain=self.cfg.knapsack_min_marginal_gain,
                 )
+                if k_cols is None:
+                    k_cols = torch.arange(K, device=self.device, dtype=torch.long).unsqueeze(0)
                 out = torch.where(k_cols < k_per_req.unsqueeze(1), out, torch.full_like(out, -1))
                 self._moe_knapsack_calls += 1
 
@@ -4165,6 +5343,7 @@ class UniSpecRuntime:
         Returns `(drafts: int32[B, L_max], k_eff: int32[B], n_lookup: int32[B])` (zero host sync).
         """
         B = int(slot_ids.shape[0])
+        self._any_dynamic_burst_active = True
         k_n = max(1, int(k_neural))
         cap_burst = max(k_n, int(max_burst))
         lookup_cap = 0 if self.parallel_guard.kv_demotion_active else min(int(self.cfg.copy_lookup_max), max(0, cap_burst - k_n))
@@ -4387,7 +5566,7 @@ class UniSpecRuntime:
         assert self.tier1 is not None and self.slot_has_h is not None
         s_raw = slot_ids.to(device=self.device, dtype=torch.long)
         valid = (s_raw >= 0) & (s_raw < self.cfg.max_slots)
-        s = s_raw.clamp(0, self.cfg.max_slots - 1)
+        s = torch.where(valid, s_raw.clamp(0, self.cfg.max_slots - 1), self._slot_sink_t)
         B = s.shape[0]
         if self._native is not None:
             self._native.reset_slots_dev(slot_ids.to(device=self.device, dtype=torch.int32).contiguous())
@@ -4651,6 +5830,8 @@ class UniSpecRuntime:
         self._cg_pool.clear()
         self._par_cg_pool.clear()
         self._obs_cg_pool.clear()
+        self._tier1_cg_pool.clear()
+        self._native_obs_cg_pool.clear()
         self._native = None
 
     def save_adapter(self, path: str | Path) -> Path | None:

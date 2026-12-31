@@ -41,7 +41,273 @@ from safetensors.torch import save_file as save_safetensors
 from .core_1d_s2 import Core1DS2, OpaqueContextBridge, OpaqueFeatureBridge
 from .supercharge import normalize_lora_id
 
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except Exception:
+    _HAS_TRITON = False
+
 logger = logging.getLogger(__name__)
+
+
+if _HAS_TRITON:
+    @triton.jit
+    def _ingest_dedup_and_plan_kernel(
+        ctx_toks_ptr,
+        toks_ptr,
+        vm_ptr,
+        dedup_table_ptr,
+        unique_ptr,
+        fifo_ptr_ptr,
+        res_ptr_ptr,
+        do_res_in_ptr,
+        out_fifo_idx_ptr,
+        out_c_idx_ptr,
+        out_res_plan_ptr,
+        ctx_stride,
+        ctx_off,
+        toks_stride,
+        B: tl.constexpr,
+        BLOCK_B: tl.constexpr,
+        HAS_VM: tl.constexpr,
+        ENABLE_DEDUP: tl.constexpr,
+        N_C4: tl.constexpr,
+        N_T4: tl.constexpr,
+        DEDUP_MASK: tl.constexpr,
+        FIFO_CAP: tl.constexpr,
+        RES_CAP: tl.constexpr,
+        SINK_IDX: tl.constexpr,
+        CTX_CAP_MASK: tl.constexpr,
+        CTX_SINK_IDX: tl.constexpr,
+        DO_RES_MODE: tl.constexpr,
+    ):
+        """1-kernel burst-hash dedup + FIFO/ctx/reservoir index planner (bit-exact with PyTorch)."""
+        b = tl.arange(0, BLOCK_B)
+        bm = b < B
+        if HAS_VM != 0:
+            valid_b = bm & (tl.load(vm_ptr + b, mask=bm, other=0) != 0)
+        else:
+            valid_b = bm
+
+        if ENABLE_DEDUP != 0:
+            h = tl.full([BLOCK_B], 0x243F6A8885A308D, dtype=tl.int64)
+            mul = tl.full([BLOCK_B], 6364136223846793005, dtype=tl.int64)
+            for j in tl.static_range(N_C4):
+                cv = tl.load(ctx_toks_ptr + b * ctx_stride + ctx_off + j, mask=bm, other=0).to(tl.int64)
+                h = (h * mul) ^ (cv + 0x9E3779B97F4A7C1)
+            for j in tl.static_range(N_T4):
+                tv = tl.load(toks_ptr + b * toks_stride + j, mask=bm, other=0).to(tl.int64)
+                h = (h * mul) ^ (tv + 0x517CC1B727220A9)
+            h = tl.where(h == -1, tl.zeros([BLOCK_B], dtype=tl.int64), h)
+            h_slot = h & DEDUP_MASK
+            old_h = tl.load(dedup_table_ptr + h_slot, mask=bm, other=-1)
+            is_new = valid_b & (old_h != h)
+            tl.store(dedup_table_ptr + h_slot, h, mask=valid_b)
+        else:
+            is_new = valid_b
+
+        is_new_i64 = is_new.to(tl.int64)
+        n_new = tl.sum(is_new_i64, axis=0)
+        new_offs = tl.maximum(tl.cumsum(is_new_i64, axis=0) - 1, 0)
+        cur_fifo = tl.load(fifo_ptr_ptr)
+        raw_fifo = (cur_fifo + new_offs) % FIFO_CAP
+        fifo_idx = tl.where(is_new, raw_fifo, SINK_IDX)
+        c_idx = tl.where(is_new, raw_fifo & CTX_CAP_MASK, CTX_SINK_IDX)
+        tl.store(out_fifo_idx_ptr + b, fifo_idx, mask=bm)
+        tl.store(out_c_idx_ptr + b, c_idx, mask=bm)
+
+        cur_u = tl.load(unique_ptr)
+        tl.store(unique_ptr, cur_u + n_new)
+        tl.store(fifo_ptr_ptr, cur_fifo + n_new)
+
+        any_new = n_new > 0
+        if DO_RES_MODE == 0:
+            do_res = tl.full([], 0, dtype=tl.int1)
+        elif DO_RES_MODE == 1:
+            do_res = any_new
+        else:
+            do_res = any_new & (tl.load(do_res_in_ptr) != 0)
+
+        cur_res = tl.load(res_ptr_ptr)
+        res_src = cur_fifo % FIFO_CAP
+        res_dst = FIFO_CAP + (cur_res % RES_CAP)
+        tl.store(res_ptr_ptr, cur_res + do_res.to(tl.int64))
+        tl.store(out_res_plan_ptr + 0, do_res.to(tl.int64))
+        tl.store(out_res_plan_ptr + 1, res_src)
+        tl.store(out_res_plan_ptr + 2, res_dst)
+
+    @triton.jit
+    def _ingest_scatter_small_kernel(
+        fifo_idx_ptr,
+        z_in_ptr,
+        toks_in_ptr,
+        ctx_toks_in_ptr,
+        buf_z_ptr,
+        buf_toks_ptr,
+        buf_ctx_toks_ptr,
+        buf_has_topk_ptr,
+        z_stride_b,
+        z_stride_k,
+        toks_stride_b,
+        ctx_stride_b,
+        K_IN: tl.constexpr,
+        K_MAX: tl.constexpr,
+        D_U: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        L_CTX_IN: tl.constexpr,
+        L_CTX_MAX: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        BLOCK_L: tl.constexpr,
+        SINK_IDX: tl.constexpr,
+        HAS_CTX_TOKS: tl.constexpr,
+        CLEAR_TOPK: tl.constexpr,
+    ):
+        """Scatter buf_z, buf_toks, buf_ctx_toks (+ clear buf_has_topk) in 1 kernel, skipping sink rows."""
+        b = tl.program_id(0)
+        f_idx = tl.load(fifo_idx_ptr + b)
+        if f_idx == SINK_IDX:
+            return
+        d_offs = tl.arange(0, BLOCK_D)
+        dm = d_offs < D_U
+        for k in tl.static_range(K_IN):
+            zv = tl.load(z_in_ptr + b * z_stride_b + k * z_stride_k + d_offs, mask=dm, other=0.0)
+            tl.store(
+                buf_z_ptr + (f_idx * K_MAX + k) * D_U + d_offs,
+                zv.to(buf_z_ptr.dtype.element_ty),
+                mask=dm,
+            )
+        k_offs = tl.arange(0, BLOCK_K)
+        km = k_offs < K_MAX
+        tk_in = tl.load(toks_in_ptr + b * toks_stride_b + tl.minimum(k_offs, K_IN - 1), mask=k_offs < K_IN, other=-1)
+        tk_out = tl.where(k_offs < K_IN, tk_in.to(tl.int32), -1)
+        tl.store(buf_toks_ptr + f_idx * K_MAX + k_offs, tk_out, mask=km)
+
+        l_offs = tl.arange(0, BLOCK_L)
+        lm = l_offs < L_CTX_MAX
+        if HAS_CTX_TOKS != 0:
+            pad_left = L_CTX_MAX - L_CTX_IN
+            in_range = (l_offs >= pad_left) & lm
+            src_col = tl.maximum(l_offs - pad_left, 0)
+            cv = tl.load(ctx_toks_in_ptr + b * ctx_stride_b + src_col, mask=in_range, other=-1)
+            cv_out = tl.where(in_range, cv.to(tl.int32), -1)
+            tl.store(buf_ctx_toks_ptr + f_idx * L_CTX_MAX + l_offs, cv_out, mask=lm)
+        else:
+            tl.store(buf_ctx_toks_ptr + f_idx * L_CTX_MAX + l_offs, tl.full([BLOCK_L], -1, dtype=tl.int32), mask=lm)
+
+        if CLEAR_TOPK != 0:
+            tl.store(buf_has_topk_ptr + f_idx, tl.full([], 0, dtype=tl.int8).to(buf_has_topk_ptr.dtype.element_ty))
+
+    @triton.jit
+    def _ingest_buf_h_safe_kernel(
+        fifo_idx_ptr,
+        h_in_ptr,
+        buf_h_ptr,
+        buf_has_h_ptr,
+        h_stride_b,
+        H_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        SINK_IDX: tl.constexpr,
+    ):
+        """1-kernel finite check + safe copy of prev_h directly into buf_h[fifo_idx] (0 fp32 temp tensor)."""
+        b = tl.program_id(0)
+        f_idx = tl.load(fifo_idx_ptr + b)
+        if f_idx == SINK_IDX:
+            return
+        any_bad = tl.full([], 0, dtype=tl.int32)
+        src_base = b * h_stride_b
+        dst_base = f_idx * H_DIM
+        for d0 in range(0, H_DIM, BLOCK_D):
+            offs = d0 + tl.arange(0, BLOCK_D)
+            m = offs < H_DIM
+            val = tl.load(h_in_ptr + src_base + offs, mask=m, other=0.0).to(tl.float32)
+            fin = tl.abs(val) <= 3.4028234663852886e38
+            bad_cnt = tl.sum(tl.where(m & (~fin), 1, 0), axis=0)
+            any_bad = any_bad | (bad_cnt > 0).to(tl.int32)
+        is_fin = any_bad == 0
+        tl.store(buf_has_h_ptr + f_idx, is_fin.to(buf_has_h_ptr.dtype.element_ty))
+        for d0 in range(0, H_DIM, BLOCK_D):
+            offs = d0 + tl.arange(0, BLOCK_D)
+            m = offs < H_DIM
+            if is_fin:
+                val = tl.load(h_in_ptr + src_base + offs, mask=m, other=0.0)
+                tl.store(buf_h_ptr + dst_base + offs, val.to(buf_h_ptr.dtype.element_ty), mask=m)
+            else:
+                tl.store(
+                    buf_h_ptr + dst_base + offs,
+                    tl.zeros([BLOCK_D], dtype=tl.float32).to(buf_h_ptr.dtype.element_ty),
+                    mask=m,
+                )
+
+    @triton.jit
+    def _ingest_reservoir_copy_kernel(
+        res_plan_ptr,
+        buf_z_ptr,
+        buf_toks_ptr,
+        buf_ctx_toks_ptr,
+        buf_h_ptr,
+        buf_has_h_ptr,
+        buf_topk_ids_ptr,
+        buf_topk_lp_ptr,
+        buf_has_topk_ptr,
+        Z_ELEMS: tl.constexpr,
+        K_MAX: tl.constexpr,
+        L_CTX_MAX: tl.constexpr,
+        H_DIM: tl.constexpr,
+        TOPK_ELEMS: tl.constexpr,
+        HAS_BUF_H: tl.constexpr,
+        BLOCK_CP: tl.constexpr,
+    ):
+        """Conditional 1-kernel reservoir copy: returns immediately (~0.5 us) when do_res == 0."""
+        do_res = tl.load(res_plan_ptr + 0)
+        if do_res == 0:
+            return
+        src = tl.load(res_plan_ptr + 1)
+        dst = tl.load(res_plan_ptr + 2)
+
+        for off in range(0, Z_ELEMS, BLOCK_CP):
+            i = off + tl.arange(0, BLOCK_CP)
+            m = i < Z_ELEMS
+            v = tl.load(buf_z_ptr + src * Z_ELEMS + i, mask=m, other=0.0)
+            tl.store(buf_z_ptr + dst * Z_ELEMS + i, v, mask=m)
+
+        k_i = tl.arange(0, 32)
+        km = k_i < K_MAX
+        tl.store(buf_toks_ptr + dst * K_MAX + k_i, tl.load(buf_toks_ptr + src * K_MAX + k_i, mask=km, other=-1), mask=km)
+
+        for off in range(0, L_CTX_MAX, 64):
+            i = off + tl.arange(0, 64)
+            m = i < L_CTX_MAX
+            tl.store(
+                buf_ctx_toks_ptr + dst * L_CTX_MAX + i,
+                tl.load(buf_ctx_toks_ptr + src * L_CTX_MAX + i, mask=m, other=-1),
+                mask=m,
+            )
+
+        if HAS_BUF_H != 0:
+            for off in range(0, H_DIM, BLOCK_CP):
+                i = off + tl.arange(0, BLOCK_CP)
+                m = i < H_DIM
+                v = tl.load(buf_h_ptr + src * H_DIM + i, mask=m, other=0.0)
+                tl.store(buf_h_ptr + dst * H_DIM + i, v, mask=m)
+
+        tl.store(buf_has_h_ptr + dst, tl.load(buf_has_h_ptr + src))
+        tl.store(buf_has_topk_ptr + dst, tl.load(buf_has_topk_ptr + src))
+
+        for off in range(0, TOPK_ELEMS, 256):
+            i = off + tl.arange(0, 256)
+            m = i < TOPK_ELEMS
+            tl.store(
+                buf_topk_ids_ptr + dst * TOPK_ELEMS + i,
+                tl.load(buf_topk_ids_ptr + src * TOPK_ELEMS + i, mask=m, other=-1),
+                mask=m,
+            )
+            tl.store(
+                buf_topk_lp_ptr + dst * TOPK_ELEMS + i,
+                tl.load(buf_topk_lp_ptr + src * TOPK_ELEMS + i, mask=m, other=-20.0),
+                mask=m,
+            )
 
 
 @dataclass
@@ -299,10 +565,11 @@ class AsyncAdapterTrainer:
         )
         self._sink_idx_t = torch.tensor(self._sink_idx, device=self.device, dtype=torch.long)
         self._ctx_sink_idx_t = torch.tensor(self._ctx_sink_idx, device=self.device, dtype=torch.long)
-        # Pre-allocated 4096-entry burst-hash ring for zero-sync GPU replay deduplication
+        # Pre-allocated 4096-entry burst-hash ring (+1 dedicated sink slot for padded/invalid CUDA-graph rows)
         self._dedup_cap: int = max(64, int(self.cfg.burst_dedup_cap))
         self._dedup_mask: int = self._dedup_cap - 1
-        self._dedup_table = torch.full((self._dedup_cap,), -1, device=self.device, dtype=torch.int64)
+        self._dedup_table = torch.full((self._dedup_cap + 1,), -1, device=self.device, dtype=torch.int64)
+        self._dedup_sink_t = torch.tensor(self._dedup_cap, device=self.device, dtype=torch.long)
         self._unique_bursts_gpu = torch.zeros(1, device=self.device, dtype=torch.int64)
         self._unique_bursts_cpu: int = 0
 
@@ -505,6 +772,10 @@ class AsyncAdapterTrainer:
         ctx_toks: torch.Tensor | None = None,       # [B, L_ctx] int32 (-1 padded)
         ctx_ring: torch.Tensor | None = None,       # [B, W_h, ctx_dim]
         ctx_len: torch.Tensor | None = None,        # [B] int32
+        *,
+        valid_mask: torch.Tensor | None = None,     # [B] bool (False for padded CUDA-graph rows -> sink only)
+        do_reservoir_t: torch.Tensor | None = None, # [1] bool tensor for CUDA-graphable reservoir cadence
+        skip_host_bookkeeping: bool = False,
     ) -> None:
         """100% zero-sync GPU ingestion into `1536 FIFO + 512 Reservoir` replay buffers."""
         B = int(z_steps.shape[0])
@@ -512,6 +783,197 @@ class AsyncAdapterTrainer:
             return
         K_in = min(int(z_steps.shape[1]), self.K)
         dev = self.device
+        vm_b = valid_mask.to(device=dev, dtype=torch.bool).reshape(B) if valid_mask is not None else None
+
+        # Fast fused Triton path on CUDA (replaces ~45 tiny eager ops + unconditional reservoir copy -> 4 kernels!)
+        if (
+            _HAS_TRITON
+            and dev.type == "cuda"
+            and B <= 128
+            and K_in >= 1
+            and self.K <= 32
+            and self.buf_h_mode != "projected"
+        ):
+            BLOCK_B = max(16, 1 << (B - 1).bit_length())
+            z_c = z_steps.to(device=dev)
+            if not z_c.is_contiguous():
+                z_c = z_c.contiguous()
+            toks_c = target_toks.to(device=dev, dtype=torch.int32)
+            if not toks_c.is_contiguous():
+                toks_c = toks_c.contiguous()
+            has_ctx = ctx_toks is not None and ctx_toks.numel() > 0
+            if has_ctx:
+                assert ctx_toks is not None
+                ctx_c = ctx_toks.to(device=dev, dtype=torch.int32)
+                if not ctx_c.is_contiguous():
+                    ctx_c = ctx_c.contiguous()
+                l_ctx_full = int(ctx_c.shape[1])
+                n_c4 = min(4, l_ctx_full)
+                ctx_off = max(0, l_ctx_full - n_c4)
+                ctx_stride = int(ctx_c.stride(0))
+            else:
+                ctx_c = toks_c
+                l_ctx_full = 0
+                n_c4 = 0
+                ctx_off = 0
+                ctx_stride = 0
+            n_t4 = min(4, K_in)
+            if vm_b is not None:
+                vm_i8 = vm_b.to(torch.int8).contiguous()
+                has_vm = 1
+            else:
+                vm_i8 = toks_c
+                has_vm = 0
+
+            if self.cfg.reservoir_cap <= 0:
+                do_res_mode = 0
+                do_res_in = toks_c
+            elif do_reservoir_t is not None:
+                do_res_mode = 2
+                do_res_in = do_reservoir_t.to(device=dev, dtype=torch.int8).contiguous()
+            elif self._total_ingested_cpu % 4 == 0:
+                do_res_mode = 1
+                do_res_in = toks_c
+            else:
+                do_res_mode = 0
+                do_res_in = toks_c
+
+            fifo_idx = torch.empty((B,), device=dev, dtype=torch.long)
+            c_idx = torch.empty((B,), device=dev, dtype=torch.long)
+            res_plan = torch.empty((3,), device=dev, dtype=torch.long)
+            _ingest_dedup_and_plan_kernel[(1,)](
+                ctx_c,
+                toks_c,
+                vm_i8,
+                self._dedup_table,
+                self._unique_bursts_gpu,
+                self._fifo_ptr,
+                self._res_ptr,
+                do_res_in,
+                fifo_idx,
+                c_idx,
+                res_plan,
+                ctx_stride,
+                ctx_off,
+                int(toks_c.stride(0)),
+                B=B,
+                BLOCK_B=BLOCK_B,
+                HAS_VM=has_vm,
+                ENABLE_DEDUP=(1 if self.cfg.enable_burst_dedup else 0),
+                N_C4=n_c4,
+                N_T4=n_t4,
+                DEDUP_MASK=self._dedup_mask,
+                FIFO_CAP=self.cfg.fifo_cap,
+                RES_CAP=max(1, self.cfg.reservoir_cap),
+                SINK_IDX=self._sink_idx,
+                CTX_CAP_MASK=self.ctx_replay_cap - 1,
+                CTX_SINK_IDX=self._ctx_sink_idx,
+                DO_RES_MODE=do_res_mode,
+            )
+
+            has_topk_in = topk_ids is not None and topk_lp is not None
+            lc_use = min(l_ctx_full, self.gear2_ctx_len) if has_ctx else 0
+            ctx_tail = ctx_c[:, -lc_use:].contiguous() if has_ctx else toks_c
+            BLOCK_D = 1 << (self.d_u - 1).bit_length()
+            BLOCK_K = max(16, 1 << (self.K - 1).bit_length())
+            BLOCK_L = max(16, 1 << (self.gear2_ctx_len - 1).bit_length())
+            _ingest_scatter_small_kernel[(B,)](
+                fifo_idx,
+                z_c,
+                toks_c,
+                ctx_tail,
+                self.buf_z,
+                self.buf_toks,
+                self.buf_ctx_toks,
+                self.buf_has_topk,
+                int(z_c.stride(0)),
+                int(z_c.stride(1)),
+                int(toks_c.stride(0)),
+                int(ctx_tail.stride(0)) if has_ctx else 0,
+                K_IN=K_in,
+                K_MAX=self.K,
+                D_U=self.d_u,
+                BLOCK_D=BLOCK_D,
+                L_CTX_IN=max(1, lc_use),
+                L_CTX_MAX=self.gear2_ctx_len,
+                BLOCK_K=BLOCK_K,
+                BLOCK_L=BLOCK_L,
+                SINK_IDX=self._sink_idx,
+                HAS_CTX_TOKS=(1 if has_ctx else 0),
+                CLEAR_TOPK=(0 if has_topk_in else 1),
+            )
+            if has_ctx and not skip_host_bookkeeping:
+                self._any_ctx_cpu = True
+
+            if self.buf_h is not None and h_raw is not None:
+                h_c = h_raw.to(device=dev)
+                if not h_c.is_contiguous():
+                    h_c = h_c.contiguous()
+                _ingest_buf_h_safe_kernel[(B,)](
+                    fifo_idx,
+                    h_c,
+                    self.buf_h,
+                    self.buf_has_h,
+                    int(h_c.stride(0)),
+                    H_DIM=self._buf_h_dim,
+                    BLOCK_D=1024,
+                    SINK_IDX=self._sink_idx,
+                )
+            else:
+                self.buf_has_h[fifo_idx] = False
+
+            if has_topk_in:
+                assert topk_ids is not None and topk_lp is not None
+                if topk_ids.ndim == 2:
+                    topk_ids = topk_ids.unsqueeze(1)
+                if topk_lp.ndim == 2:
+                    topk_lp = topk_lp.unsqueeze(1)
+                k_tk = min(int(topk_ids.shape[1]), K_in)
+                ks = min(int(topk_ids.shape[-1]), self.k_soft)
+                tk_ids_pad = torch.full((B, self.K, self.k_soft), -1, device=dev, dtype=torch.int32)
+                tk_lp_pad = torch.full((B, self.K, self.k_soft), -20.0, device=dev, dtype=torch.bfloat16)
+                tk_ids_pad[:, :k_tk, :ks] = topk_ids[:, :k_tk, :ks].to(device=dev, dtype=torch.int32)
+                tk_lp_pad[:, :k_tk, :ks] = topk_lp[:, :k_tk, :ks].to(device=dev, dtype=torch.bfloat16)
+                self.buf_topk_ids[fifo_idx] = tk_ids_pad
+                self.buf_topk_lp[fifo_idx] = tk_lp_pad
+                self.buf_has_topk[fifo_idx] = topk_ids[:, 0, 0].to(device=dev) >= 0
+                if not skip_host_bookkeeping:
+                    self._any_topk_cpu = True
+
+            if (
+                self.buf_ctx_ring is not None
+                and self.buf_ctx_len is not None
+                and self.buf_ctx_gen is not None
+                and ctx_ring is not None
+                and ctx_len is not None
+            ):
+                self.buf_ctx_ring[c_idx] = ctx_ring[:, : self.ctx_window, : self.ctx_dim].to(device=dev, dtype=self.dtype)
+                self.buf_ctx_len[c_idx] = ctx_len.to(device=dev, dtype=torch.int32)
+                self.buf_ctx_gen[c_idx] = fifo_idx
+
+            if do_res_mode != 0:
+                _ingest_reservoir_copy_kernel[(1,)](
+                    res_plan,
+                    self.buf_z,
+                    self.buf_toks,
+                    self.buf_ctx_toks,
+                    self.buf_h if self.buf_h is not None else self.buf_z,
+                    self.buf_has_h,
+                    self.buf_topk_ids,
+                    self.buf_topk_lp,
+                    self.buf_has_topk,
+                    Z_ELEMS=self.K * self.d_u,
+                    K_MAX=self.K,
+                    L_CTX_MAX=self.gear2_ctx_len,
+                    H_DIM=max(1, self._buf_h_dim),
+                    TOPK_ELEMS=self.K * self.k_soft,
+                    HAS_BUF_H=(1 if self.buf_h is not None else 0),
+                    BLOCK_CP=1024,
+                )
+
+            if not skip_host_bookkeeping:
+                self.record_ingest_bookkeeping(B)
+            return
 
         # 4096-entry burst-hash dedup filter (ctx_4gram, target_4gram): 100% zero-sync GPU
         if self.cfg.enable_burst_dedup:
@@ -526,14 +988,27 @@ class AsyncAdapterTrainer:
                 h = (h * mul) ^ (t4[:, j] + 0x517CC1B727220A9)
             h = torch.where(h == -1, torch.zeros_like(h), h)
             h_slot = h & self._dedup_mask
-            is_new = self._dedup_table[h_slot] != h
-            self._dedup_table[h_slot] = h
+            if vm_b is not None:
+                is_new = (self._dedup_table[h_slot] != h) & vm_b
+                h_slot_w = torch.where(vm_b, h_slot, self._dedup_sink_t.expand(B))
+                self._dedup_table[h_slot_w] = h
+            else:
+                is_new = self._dedup_table[h_slot] != h
+                self._dedup_table[h_slot] = h
             n_new = is_new.to(torch.int64).sum()
             self._unique_bursts_gpu.add_(n_new)
             new_offs = (is_new.to(torch.long).cumsum(0) - 1).clamp_min(0)
             raw_fifo_idx = (self._fifo_ptr + new_offs) % self.cfg.fifo_cap
             # Route duplicate (`~is_new`) rows to the dedicated sink row so they NEVER collide with index 0
             # or overwrite live unique replay entries in ANY buffer (`z`, `toks`, `h`, `topk`, `ctx`).
+            fifo_idx = torch.where(is_new, raw_fifo_idx, self._sink_idx_t.expand(B))
+            self._fifo_ptr.add_(n_new.to(torch.long))
+        elif vm_b is not None:
+            is_new = vm_b
+            n_new = is_new.to(torch.int64).sum()
+            self._unique_bursts_gpu.add_(n_new)
+            new_offs = (is_new.to(torch.long).cumsum(0) - 1).clamp_min(0)
+            raw_fifo_idx = (self._fifo_ptr + new_offs) % self.cfg.fifo_cap
             fifo_idx = torch.where(is_new, raw_fifo_idx, self._sink_idx_t.expand(B))
             self._fifo_ptr.add_(n_new.to(torch.long))
         else:
@@ -578,7 +1053,8 @@ class AsyncAdapterTrainer:
             self.buf_topk_ids[fifo_idx] = tk_ids_pad
             self.buf_topk_lp[fifo_idx] = tk_lp_pad
             self.buf_has_topk[fifo_idx] = topk_ids[:, 0, 0].to(device=dev) >= 0
-            self._any_topk_cpu = True
+            if not skip_host_bookkeeping:
+                self._any_topk_cpu = True
         else:
             self.buf_has_topk[fifo_idx] = False
 
@@ -590,7 +1066,8 @@ class AsyncAdapterTrainer:
                 new_ctx = torch.full((B, self.gear2_ctx_len), -1, device=dev, dtype=torch.int32)
                 new_ctx[:, -lc:] = ctx_toks[:, -lc:].to(device=dev, dtype=torch.int32)
                 self.buf_ctx_toks[fifo_idx] = new_ctx
-            self._any_ctx_cpu = True
+            if not skip_host_bookkeeping:
+                self._any_ctx_cpu = True
         else:
             self.buf_ctx_toks[fifo_idx] = -1
 
@@ -607,14 +1084,17 @@ class AsyncAdapterTrainer:
             self.buf_ctx_len[c_idx] = ctx_len.to(device=dev, dtype=torch.int32)
             self.buf_ctx_gen[c_idx] = fifo_idx
 
-        # Every 4th ingest batch, copy the first UNIQUE (`is_new`) row into the reservoir (zero sync!)
-        if self.cfg.reservoir_cap > 0 and (self._total_ingested_cpu % 4 == 0):
+        # Every 4th ingest batch, copy the first UNIQUE (`is_new`) row into the reservoir (100% zero sync!)
+        if self.cfg.reservoir_cap > 0 and (do_reservoir_t is not None or (self._total_ingested_cpu % 4 == 0)):
             any_new = is_new.any()
+            if do_reservoir_t is not None:
+                any_new = any_new & do_reservoir_t[0]
             first_new_pos = is_new.to(torch.int8).argmax()
             raw_res_idx = self.cfg.fifo_cap + (self._res_ptr % self.cfg.reservoir_cap)
             res_idx = torch.where(any_new, raw_res_idx, self._sink_idx_t.view(1))
             self._res_ptr.add_(any_new.to(torch.long))
-            src = fifo_idx[first_new_pos : first_new_pos + 1]
+            # Zero-sync index_select (slice indexing with a 0-D CUDA tensor triggers D2H sync!)
+            src = fifo_idx.index_select(0, first_new_pos.view(1))
             self.buf_z[res_idx] = self.buf_z[src]
             self.buf_toks[res_idx] = self.buf_toks[src]
             self.buf_ctx_toks[res_idx] = self.buf_ctx_toks[src]
@@ -625,7 +1105,21 @@ class AsyncAdapterTrainer:
             self.buf_topk_lp[res_idx] = self.buf_topk_lp[src]
             self.buf_has_topk[res_idx] = self.buf_has_topk[src]
 
-        # Record inter-stream event on main stream so `_train_stream` waits before reading replay buffers!
+        if not skip_host_bookkeeping:
+            self.record_ingest_bookkeeping(B)
+
+    def record_ingest_bookkeeping(
+        self,
+        batch_rows: int,
+        *,
+        has_topk: bool = False,
+        has_ctx: bool = False,
+    ) -> None:
+        """Record inter-stream event + host counters after eager or CUDA-graphed `ingest_gpu()`."""
+        if has_topk:
+            self._any_topk_cpu = True
+        if has_ctx:
+            self._any_ctx_cpu = True
         if self._ingest_event is not None:
             if self.device.type == "cuda" and not torch.cuda.is_current_stream_capturing():
                 self._ingest_event.record(torch.cuda.current_stream(self.device))
@@ -634,8 +1128,8 @@ class AsyncAdapterTrainer:
                 self._ingest_event.record(torch.xpu.current_stream(self.device))
                 self._ingest_event_recorded = True
 
-        self._total_ingested_cpu += B
-        self._ingests_since_train += B
+        self._total_ingested_cpu += int(batch_rows)
+        self._ingests_since_train += int(batch_rows)
         self._decode_steps_since_train += 1
         if self._poison_cooldown_steps > 0:
             self._poison_cooldown_steps -= 1

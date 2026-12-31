@@ -21,6 +21,24 @@ logger = logging.getLogger(__name__)
 
 _LIB_CACHE: ctypes.CDLL | None = None
 _LIB_TRIED: bool = False
+_DEFERRED_DESTROY: list[tuple[ctypes.CDLL, int]] = []
+
+
+def _drain_deferred_destroy() -> None:
+    if not _DEFERRED_DESTROY:
+        return
+    try:
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return
+    except Exception:
+        return
+    pending = _DEFERRED_DESTROY[:]
+    _DEFERRED_DESTROY.clear()
+    for lib, ctx_ptr in pending:
+        try:
+            lib.unispec_batch_destroy(ctx_ptr)
+        except Exception:
+            pass
 
 
 def _ensure_cuda_libs_global() -> None:
@@ -76,7 +94,20 @@ def load_native_batch_lib() -> ctypes.CDLL | None:
                 lib.unispec_batch_create_ex.restype = ctypes.c_void_p
             if hasattr(lib, "unispec_batch_get_limits"):
                 lib.unispec_batch_get_limits.restype = None
+            lib.unispec_batch_sync_adapter_dev.argtypes = [ctypes.c_void_p] * 10
             lib.unispec_batch_sync_adapter_dev.restype = None
+            if hasattr(lib, "unispec_batch_sync_ctx_bridge_dev"):
+                lib.unispec_batch_sync_ctx_bridge_dev.argtypes = [ctypes.c_void_p] * 5
+                lib.unispec_batch_sync_ctx_bridge_dev.restype = None
+            if hasattr(lib, "unispec_batch_set_ctx_ring_dev"):
+                lib.unispec_batch_set_ctx_ring_dev.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                ]
+                lib.unispec_batch_set_ctx_ring_dev.restype = None
             lib.unispec_batch_sync_backbone_w2_dev.argtypes = [
                 ctypes.c_void_p,
                 ctypes.c_int,
@@ -84,19 +115,123 @@ def load_native_batch_lib() -> ctypes.CDLL | None:
                 ctypes.c_void_p,
             ]
             lib.unispec_batch_sync_backbone_w2_dev.restype = None
+            lib.unispec_batch_observe_dev.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
             lib.unispec_batch_observe_dev.restype = None
+            lib.unispec_batch_propose_dev.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
             lib.unispec_batch_propose_dev.restype = None
             if hasattr(lib, "unispec_batch_propose_bf16_dev"):
+                lib.unispec_batch_propose_bf16_dev.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                ]
                 lib.unispec_batch_propose_bf16_dev.restype = None
+            if hasattr(lib, "unispec_batch_propose_full_dev"):
+                lib.unispec_batch_propose_full_dev.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                ]
+                lib.unispec_batch_propose_full_dev.restype = None
             if hasattr(lib, "unispec_batch_propose_tree_dev"):
+                lib.unispec_batch_propose_tree_dev.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_float,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                ]
                 lib.unispec_batch_propose_tree_dev.restype = None
             if hasattr(lib, "unispec_batch_fused_trie_walk_dev"):
+                lib.unispec_batch_fused_trie_walk_dev.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                ]
                 lib.unispec_batch_fused_trie_walk_dev.restype = None
+            lib.unispec_batch_moe_knapsack_dev.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_float,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
             lib.unispec_batch_moe_knapsack_dev.restype = None
             if hasattr(lib, "unispec_batch_moe_knapsack_ex_dev"):
+                lib.unispec_batch_moe_knapsack_ex_dev.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_float,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_float,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                ]
                 lib.unispec_batch_moe_knapsack_ex_dev.restype = None
+            lib.unispec_batch_reset_slots_dev.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
             lib.unispec_batch_reset_slots_dev.restype = None
+            lib.unispec_batch_reset_all.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
             lib.unispec_batch_reset_all.restype = None
+            lib.unispec_batch_destroy.argtypes = [ctypes.c_void_p]
             lib.unispec_batch_destroy.restype = None
             _LIB_CACHE = lib
             return lib
@@ -123,7 +258,8 @@ class NativeCudaBatchEngine:
         ctx_win: int = 32,
     ) -> None:
         self.lib = lib
-        self.ctx = ctypes.c_void_p(ctx)
+        self._ctx_ptr: int = int(ctx)
+        self.ctx = ctypes.c_void_p(self._ctx_ptr)
         self.d_u = int(d_u)
         self.hidden_dim = int(hidden_dim)
         self.max_slots = int(max_slots)
@@ -147,10 +283,28 @@ class NativeCudaBatchEngine:
             lib, "unispec_batch_set_ctx_ring_dev"
         )
         self._has_bf16_h_abi: bool = hasattr(lib, "unispec_batch_propose_bf16_dev")
+        self._has_propose_full_abi: bool = hasattr(lib, "unispec_batch_propose_full_dev")
         self._has_knapsack_ex_abi: bool = hasattr(lib, "unispec_batch_moe_knapsack_ex_dev")
         self._has_tree_abi: bool = hasattr(lib, "unispec_batch_propose_tree_dev")
         self._has_fused_trie_abi: bool = hasattr(lib, "unispec_batch_fused_trie_walk_dev")
         self._w2_f16_stage: torch.Tensor | None = None
+
+        # Cached C-ABI function bindings & stream helper (avoid per-call attr lookup & ctypes boxing)
+        self._current_stream = torch.cuda.current_stream
+        self._fn_observe = lib.unispec_batch_observe_dev
+        self._fn_propose = lib.unispec_batch_propose_dev
+        self._fn_propose_bf16 = lib.unispec_batch_propose_bf16_dev if self._has_bf16_h_abi else None
+        self._fn_propose_full = lib.unispec_batch_propose_full_dev if self._has_propose_full_abi else None
+        self._fn_set_ctx_ring = lib.unispec_batch_set_ctx_ring_dev if self._has_ctx_bridge_abi else None
+        self._fn_sync_adapter = lib.unispec_batch_sync_adapter_dev
+        self._fn_sync_ctx_bridge = lib.unispec_batch_sync_ctx_bridge_dev if self._has_ctx_bridge_abi else None
+        self._fn_sync_backbone_w2 = lib.unispec_batch_sync_backbone_w2_dev
+        self._fn_propose_tree = lib.unispec_batch_propose_tree_dev if self._has_tree_abi else None
+        self._fn_fused_trie = lib.unispec_batch_fused_trie_walk_dev if self._has_fused_trie_abi else None
+        self._fn_knapsack = lib.unispec_batch_moe_knapsack_dev
+        self._fn_knapsack_ex = lib.unispec_batch_moe_knapsack_ex_dev if self._has_knapsack_ex_abi else None
+        self._fn_reset_slots = lib.unispec_batch_reset_slots_dev
+        self._fn_reset_all = lib.unispec_batch_reset_all
 
     @classmethod
     def from_core(
@@ -169,6 +323,14 @@ class NativeCudaBatchEngine:
             return None
 
         cfg = core.cfg
+        # Guard fixed C-ABI dimensions in unispec_cuda_batch.cu (BATCH_LORA_RANK=32, BATCH_BRIDGE_MID=256)
+        if int(core.byte_lora_a.weight.shape[0]) != 32:
+            return None
+        if core.bridge is not None and int(core.bridge.fc1.weight.shape[0]) != 256:
+            return None
+        ctx_bridge = getattr(core, "ctx_bridge", None)
+        if ctx_bridge is not None and int(ctx_bridge.q_proj.weight.shape[0]) != 256:
+            return None
         d_u = int(cfg.d_u)
         n_layers = int(cfg.n_layers)
         mlp_inter = int(core.backbone.blocks[0].w2.in_features)
@@ -259,6 +421,7 @@ class NativeCudaBatchEngine:
         )
         # Release unused blocks held by PyTorch's caching allocator before native raw
         # `cudaMalloc` inside `unispec_batch_create_ex` (prevents spurious OOM on tight cards).
+        _drain_deferred_destroy()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         if hasattr(lib, "unispec_batch_create_ex"):
@@ -298,82 +461,78 @@ class NativeCudaBatchEngine:
             max_k=int(c_mk.value),
             ctx_win=int(c_cw.value),
         )
+        if core.backbone.blocks:
+            w2_0 = core.backbone.blocks[0].w2.weight.detach()
+            if not (w2_0.dtype == torch.float16 and w2_0.is_contiguous()):
+                with torch.inference_mode():
+                    eng._w2_f16_stage = torch.empty(w2_0.shape, device=w2_0.device, dtype=torch.float16)
         eng.sync_adapter_from_core(core)
         return eng
 
     @torch.inference_mode()
     def sync_adapter_from_core(self, core: Any, stream: torch.cuda.Stream | None = None) -> None:
-        if not self.ctx:
+        ctx_ptr = self._ctx_ptr
+        if not ctx_ptr:
             return
-        st = stream if stream is not None else torch.cuda.current_stream()
-        s_ptr = ctypes.c_void_p(int(st.cuda_stream))
+        st = stream if stream is not None else self._current_stream()
+        s_ptr = int(st.cuda_stream)
 
-        if self._w_res_f16 is None:
-            self._w_res_f16 = torch.empty_like(core.w_res, dtype=torch.float16)
-            self._la_f16 = torch.empty_like(core.byte_lora_a.weight, dtype=torch.float16)
-            self._lb_f16 = torch.empty_like(core.byte_lora_b.weight, dtype=torch.float16)
-            if core.backbone.blocks:
-                w2_0 = core.backbone.blocks[0].w2.weight.detach()
-                self._w2_f16_stage = torch.empty(w2_0.shape, device=w2_0.device, dtype=torch.float16)
-            if core.bridge is not None:
-                self._fc1_f16 = torch.empty_like(core.bridge.fc1.weight, dtype=torch.float16)
-                self._fc2_f16 = torch.empty_like(core.bridge.fc2.weight, dtype=torch.float16)
-                self._ema_mu_f32 = torch.empty_like(core.bridge.ema_mu, dtype=torch.float32)
-                self._ema_var_f32 = torch.empty_like(core.bridge.ema_var, dtype=torch.float32)
+        # Zero-copy fast path: pass source .data_ptr() directly whenever dtype & contiguity already match!
+        def _stage_f16(src: torch.Tensor, attr: str) -> int:
+            if src.dtype == torch.float16 and src.is_contiguous():
+                return src.data_ptr()
+            buf = getattr(self, attr)
+            if buf is None or buf.shape != src.shape or buf.device != src.device:
+                buf = torch.empty(src.shape, device=src.device, dtype=torch.float16)
+                setattr(self, attr, buf)
+            buf.copy_(src)
+            return buf.data_ptr()
 
-        self._w_res_f16.copy_(core.w_res)
-        self._la_f16.copy_(core.byte_lora_a.weight)
-        self._lb_f16.copy_(core.byte_lora_b.weight)
+        def _stage_f32(src: torch.Tensor, attr: str) -> int:
+            if src.dtype == torch.float32 and src.is_contiguous():
+                return src.data_ptr()
+            buf = getattr(self, attr)
+            if buf is None or buf.shape != src.shape or buf.device != src.device:
+                buf = torch.empty(src.shape, device=src.device, dtype=torch.float32)
+                setattr(self, attr, buf)
+            buf.copy_(src)
+            return buf.data_ptr()
 
-        fc1_p = fc2_p = mu_p = var_p = cnt_p = ctypes.c_void_p(0)
-        if core.bridge is not None and self._fc1_f16 is not None and self._fc2_f16 is not None:
-            self._fc1_f16.copy_(core.bridge.fc1.weight)
-            self._fc2_f16.copy_(core.bridge.fc2.weight)
-            self._ema_mu_f32.copy_(core.bridge.ema_mu)
-            self._ema_var_f32.copy_(core.bridge.ema_var)
-            fc1_p = ctypes.c_void_p(self._fc1_f16.data_ptr())
-            fc2_p = ctypes.c_void_p(self._fc2_f16.data_ptr())
-            mu_p = ctypes.c_void_p(self._ema_mu_f32.data_ptr())
-            var_p = ctypes.c_void_p(self._ema_var_f32.data_ptr())
-            cnt_p = ctypes.c_void_p(core.bridge.ema_count.data_ptr())
+        w_res_p = _stage_f16(core.w_res, "_w_res_f16")
+        la_p = _stage_f16(core.byte_lora_a.weight, "_la_f16")
+        lb_p = _stage_f16(core.byte_lora_b.weight, "_lb_f16")
 
-        self.lib.unispec_batch_sync_adapter_dev(
-            self.ctx,
-            ctypes.c_void_p(self._w_res_f16.data_ptr()),
-            ctypes.c_void_p(self._la_f16.data_ptr()),
-            ctypes.c_void_p(self._lb_f16.data_ptr()),
-            fc1_p, fc2_p, mu_p, var_p, cnt_p,
-            s_ptr,
-        )
-        if getattr(core, "ctx_bridge", None) is not None and self._has_ctx_bridge_abi:
-            if self._ctx_q_f16 is None:
-                self._ctx_q_f16 = torch.empty_like(core.ctx_bridge.q_proj.weight, dtype=torch.float16)
-                self._ctx_v_f16 = torch.empty_like(core.ctx_bridge.v_proj.weight, dtype=torch.float16)
-                self._ctx_o_f16 = torch.empty_like(core.ctx_bridge.o_proj.weight, dtype=torch.float16)
-            self._ctx_q_f16.copy_(core.ctx_bridge.q_proj.weight)
-            self._ctx_v_f16.copy_(core.ctx_bridge.v_proj.weight)
-            self._ctx_o_f16.copy_(core.ctx_bridge.o_proj.weight)
-            self.lib.unispec_batch_sync_ctx_bridge_dev(
-                self.ctx,
-                ctypes.c_void_p(self._ctx_q_f16.data_ptr()),
-                ctypes.c_void_p(self._ctx_v_f16.data_ptr()),
-                ctypes.c_void_p(self._ctx_o_f16.data_ptr()),
-                s_ptr,
-            )
+        fc1_p = fc2_p = mu_p = var_p = cnt_p = 0
+        bridge = core.bridge
+        if bridge is not None:
+            fc1_p = _stage_f16(bridge.fc1.weight, "_fc1_f16")
+            fc2_p = _stage_f16(bridge.fc2.weight, "_fc2_f16")
+            mu_p = _stage_f32(bridge.ema_mu, "_ema_mu_f32")
+            var_p = _stage_f32(bridge.ema_var, "_ema_var_f32")
+            cnt_p = bridge.ema_count.data_ptr()
+
+        self._fn_sync_adapter(ctx_ptr, w_res_p, la_p, lb_p, fc1_p, fc2_p, mu_p, var_p, cnt_p, s_ptr)
+
+        ctx_bridge = getattr(core, "ctx_bridge", None)
+        if ctx_bridge is not None and self._fn_sync_ctx_bridge is not None:
+            q_p = _stage_f16(ctx_bridge.q_proj.weight, "_ctx_q_f16")
+            v_p = _stage_f16(ctx_bridge.v_proj.weight, "_ctx_v_f16")
+            o_p = _stage_f16(ctx_bridge.o_proj.weight, "_ctx_o_f16")
+            self._fn_sync_ctx_bridge(ctx_ptr, q_p, v_p, o_p, s_ptr)
+
         if getattr(core, "_gear2_w2_dirty", False):
             for l_i, blk in enumerate(core.backbone.blocks):
                 w2_src = blk.w2.weight.detach()
-                if self._w2_f16_stage is None or self._w2_f16_stage.shape != w2_src.shape:
-                    self._w2_f16_stage = torch.empty(w2_src.shape, device=w2_src.device, dtype=torch.float16)
-                self._w2_f16_stage.copy_(w2_src)
-                if stream is not None:
-                    self._w2_f16_stage.record_stream(st)
-                self.lib.unispec_batch_sync_backbone_w2_dev(
-                    self.ctx,
-                    ctypes.c_int(l_i),
-                    ctypes.c_void_p(self._w2_f16_stage.data_ptr()),
-                    s_ptr,
-                )
+                if w2_src.dtype == torch.float16 and w2_src.is_contiguous():
+                    w2_p = w2_src.data_ptr()
+                else:
+                    if self._w2_f16_stage is None or self._w2_f16_stage.shape != w2_src.shape:
+                        self._w2_f16_stage = torch.empty(w2_src.shape, device=w2_src.device, dtype=torch.float16)
+                    self._w2_f16_stage.copy_(w2_src)
+                    if stream is not None:
+                        self._w2_f16_stage.record_stream(st)
+                    w2_p = self._w2_f16_stage.data_ptr()
+                self._fn_sync_backbone_w2(ctx_ptr, l_i, w2_p, s_ptr)
             core._gear2_w2_dirty = False
 
     @torch.no_grad()
@@ -383,33 +542,28 @@ class NativeCudaBatchEngine:
         tokens_i32: torch.Tensor,            # [B, T] int32 contiguous on CUDA
         out_z_steps_f16: torch.Tensor | None = None,  # [B, T, d_u] fp16 contiguous on CUDA
     ) -> None:
-        if not self.ctx or tokens_i32.ndim != 2:
+        ctx_ptr = self._ctx_ptr
+        if not ctx_ptr or tokens_i32.ndim != 2:
             return
-        B, T = int(tokens_i32.shape[0]), int(tokens_i32.shape[1])
+        B = tokens_i32.shape[0]
+        T = tokens_i32.shape[1]
         if B <= 0 or B > self.max_b or T <= 0 or T > self.max_t:
             return
         if not slot_ids_i32.is_cuda or not tokens_i32.is_cuda or slot_ids_i32.numel() < B:
             return
         s_c = slot_ids_i32 if (slot_ids_i32.dtype == torch.int32 and slot_ids_i32.is_contiguous()) else slot_ids_i32.to(dtype=torch.int32).contiguous()
         t_c = tokens_i32 if (tokens_i32.dtype == torch.int32 and tokens_i32.is_contiguous()) else tokens_i32.to(dtype=torch.int32).contiguous()
-        z_ok = (
+        z_ptr = 0
+        if (
             out_z_steps_f16 is not None
             and out_z_steps_f16.is_cuda
             and out_z_steps_f16.dtype == torch.float16
             and out_z_steps_f16.is_contiguous()
             and out_z_steps_f16.numel() >= B * T * self.d_u
-        )
-        s_ptr = ctypes.c_void_p(int(torch.cuda.current_stream().cuda_stream))
-        z_ptr = ctypes.c_void_p(out_z_steps_f16.data_ptr()) if z_ok and out_z_steps_f16 is not None else ctypes.c_void_p(0)
-        self.lib.unispec_batch_observe_dev(
-            self.ctx,
-            ctypes.c_int(B),
-            ctypes.c_int(T),
-            ctypes.c_void_p(s_c.data_ptr()),
-            ctypes.c_void_p(t_c.data_ptr()),
-            z_ptr,
-            s_ptr,
-        )
+        ):
+            z_ptr = out_z_steps_f16.data_ptr()
+        s_ptr = int(self._current_stream().cuda_stream)
+        self._fn_observe(ctx_ptr, B, T, s_c.data_ptr(), t_c.data_ptr(), z_ptr, s_ptr)
 
     @torch.no_grad()
     def propose_dev(
@@ -423,55 +577,63 @@ class NativeCudaBatchEngine:
         ctx_ring_f16: torch.Tensor | None = None,  # [B, ctx_win, 256] fp16/bf16 or None
         ctx_len_i32: torch.Tensor | None = None,   # [B] int32 or None
     ) -> None:
-        B = int(slot_ids_i32.shape[0])
+        ctx_ptr = self._ctx_ptr
+        B = slot_ids_i32.shape[0]
         K_i = int(K)
-        if not self.ctx or B <= 0 or B > self.max_b or K_i <= 0 or K_i > self.max_k:
+        if not ctx_ptr or B <= 0 or B > self.max_b or K_i <= 0 or K_i > self.max_k:
             return
         if (
             not slot_ids_i32.is_cuda
             or not out_drafts_i32.is_cuda
             or out_drafts_i32.dtype != torch.int32
             or not out_drafts_i32.is_contiguous()
-            or tuple(out_drafts_i32.shape) != (B, K_i)
+            or out_drafts_i32.ndim != 2
+            or out_drafts_i32.shape[0] != B
+            or out_drafts_i32.shape[1] != K_i
         ):
             raise ValueError(
                 f"propose_dev invalid out_drafts_i32: device={out_drafts_i32.device}, "
                 f"dtype={out_drafts_i32.dtype}, shape={tuple(out_drafts_i32.shape)}, expected=({B}, {K_i})"
             )
         s_c = slot_ids_i32 if (slot_ids_i32.dtype == torch.int32 and slot_ids_i32.is_contiguous()) else slot_ids_i32.to(dtype=torch.int32).contiguous()
-        s_ptr = ctypes.c_void_p(int(torch.cuda.current_stream().cuda_stream))
+        s_ptr = int(self._current_stream().cuda_stream)
+
         cr: torch.Tensor | None = None
         cl: torch.Tensor | None = None
-        if self._has_ctx_bridge_abi:
-            ctx_ok = (
-                self.ctx_win > 0
-                and ctx_ring_f16 is not None
-                and ctx_len_i32 is not None
-                and ctx_ring_f16.is_cuda
-                and ctx_len_i32.is_cuda
-                and ctx_ring_f16.ndim == 3
-                and tuple(ctx_ring_f16.shape) == (B, self.ctx_win, 256)
-                and ctx_len_i32.numel() >= B
-            )
-            if ctx_ok and ctx_ring_f16 is not None and ctx_len_i32 is not None:
-                cr = ctx_ring_f16 if (ctx_ring_f16.dtype == torch.float16 and ctx_ring_f16.is_contiguous()) else ctx_ring_f16.to(dtype=torch.float16).contiguous()
-                cl = ctx_len_i32 if (ctx_len_i32.dtype == torch.int32 and ctx_len_i32.is_contiguous()) else ctx_len_i32.to(dtype=torch.int32).contiguous()
-                self.lib.unispec_batch_set_ctx_ring_dev(
-                    self.ctx, ctypes.c_int(B), ctypes.c_void_p(cr.data_ptr()), ctypes.c_void_p(cl.data_ptr()), s_ptr
-                )
-            else:
-                self.lib.unispec_batch_set_ctx_ring_dev(
-                    self.ctx, ctypes.c_int(B), ctypes.c_void_p(0), ctypes.c_void_p(0), s_ptr
-                )
+        cr_p = 0
+        cl_p = 0
+        if (
+            self.ctx_win > 0
+            and ctx_ring_f16 is not None
+            and ctx_len_i32 is not None
+            and ctx_ring_f16.is_cuda
+            and ctx_len_i32.is_cuda
+            and ctx_ring_f16.ndim == 3
+            and ctx_ring_f16.shape[0] == B
+            and ctx_ring_f16.shape[1] == self.ctx_win
+            and ctx_ring_f16.shape[2] == 256
+            and ctx_len_i32.numel() >= B
+        ):
+            cr = ctx_ring_f16 if (ctx_ring_f16.dtype == torch.float16 and ctx_ring_f16.is_contiguous()) else ctx_ring_f16.to(dtype=torch.float16).contiguous()
+            cl = ctx_len_i32 if (ctx_len_i32.dtype == torch.int32 and ctx_len_i32.is_contiguous()) else ctx_len_i32.to(dtype=torch.int32).contiguous()
+            cr_p = cr.data_ptr()
+            cl_p = cl.data_ptr()
+
         t1_d_c: torch.Tensor | None = None
         t1_m_c: torch.Tensor | None = None
+        t1_d_p = 0
+        t1_m_p = 0
         if (
             t1_drafts_i32 is not None
             and t1_mask_u8 is not None
             and t1_drafts_i32.is_cuda
             and t1_mask_u8.is_cuda
-            and tuple(t1_drafts_i32.shape) == (B, K_i)
-            and tuple(t1_mask_u8.shape) == (B, K_i)
+            and t1_drafts_i32.ndim == 2
+            and t1_mask_u8.ndim == 2
+            and t1_drafts_i32.shape[0] == B
+            and t1_drafts_i32.shape[1] == K_i
+            and t1_mask_u8.shape[0] == B
+            and t1_mask_u8.shape[1] == K_i
         ):
             t1_d_c = t1_drafts_i32 if (t1_drafts_i32.dtype == torch.int32 and t1_drafts_i32.is_contiguous()) else t1_drafts_i32.to(dtype=torch.int32).contiguous()
             if t1_mask_u8.is_contiguous() and t1_mask_u8.dtype == torch.uint8:
@@ -480,43 +642,40 @@ class NativeCudaBatchEngine:
                 t1_m_c = t1_mask_u8.view(torch.uint8)
             else:
                 t1_m_c = t1_mask_u8.to(dtype=torch.uint8).contiguous()
-        t1_d_p = ctypes.c_void_p(t1_d_c.data_ptr()) if t1_d_c is not None else ctypes.c_void_p(0)
-        t1_m_p = ctypes.c_void_p(t1_m_c.data_ptr()) if t1_m_c is not None else ctypes.c_void_p(0)
-        h_valid = (
+            t1_d_p = t1_d_c.data_ptr()
+            t1_m_p = t1_m_c.data_ptr()
+
+        h_buf: torch.Tensor | None = None
+        h_p = 0
+        h_is_bf16 = 0
+        if (
             self.hidden_dim > 0
             and h_raw_f32 is not None
             and h_raw_f32.is_cuda
             and h_raw_f32.ndim == 2
-            and tuple(h_raw_f32.shape) == (B, self.hidden_dim)
-        )
-        if h_valid and h_raw_f32 is not None and h_raw_f32.dtype == torch.bfloat16 and self._has_bf16_h_abi:
-            h_c = h_raw_f32.contiguous()
-            self.lib.unispec_batch_propose_bf16_dev(
-                self.ctx,
-                ctypes.c_int(B),
-                ctypes.c_int(K_i),
-                ctypes.c_void_p(s_c.data_ptr()),
-                ctypes.c_void_p(h_c.data_ptr()),
-                t1_d_p,
-                t1_m_p,
-                ctypes.c_void_p(out_drafts_i32.data_ptr()),
-                s_ptr,
-            )
+            and h_raw_f32.shape[0] == B
+            and h_raw_f32.shape[1] == self.hidden_dim
+        ):
+            if h_raw_f32.dtype == torch.bfloat16 and self._has_bf16_h_abi:
+                h_buf = h_raw_f32 if h_raw_f32.is_contiguous() else h_raw_f32.contiguous()
+                h_is_bf16 = 1
+            else:
+                h_buf = h_raw_f32 if (h_raw_f32.dtype == torch.float32 and h_raw_f32.is_contiguous()) else h_raw_f32.float().contiguous()
+            h_p = h_buf.data_ptr()
+
+        # Single-call C-ABI fast path (stages ctx_ring + ctx_len + h_raw + t1 in 1 kernel launch!)
+        fn_full = self._fn_propose_full
+        if fn_full is not None:
+            fn_full(ctx_ptr, B, K_i, s_c.data_ptr(), h_p, h_is_bf16, t1_d_p, t1_m_p, cr_p, cl_p, out_drafts_i32.data_ptr(), s_ptr)
             return
-        h_f32 = None
-        if h_valid and h_raw_f32 is not None:
-            h_f32 = h_raw_f32 if (h_raw_f32.dtype == torch.float32 and h_raw_f32.is_contiguous()) else h_raw_f32.float().contiguous()
-        self.lib.unispec_batch_propose_dev(
-            self.ctx,
-            ctypes.c_int(B),
-            ctypes.c_int(K_i),
-            ctypes.c_void_p(s_c.data_ptr()),
-            ctypes.c_void_p(h_f32.data_ptr()) if h_f32 is not None else ctypes.c_void_p(0),
-            t1_d_p,
-            t1_m_p,
-            ctypes.c_void_p(out_drafts_i32.data_ptr()),
-            s_ptr,
-        )
+
+        # Backward-compatible 2-call fallback for older libunispec_batch.so
+        if self._fn_set_ctx_ring is not None:
+            self._fn_set_ctx_ring(ctx_ptr, B, cr_p, cl_p, s_ptr)
+        if h_is_bf16 and self._fn_propose_bf16 is not None:
+            self._fn_propose_bf16(ctx_ptr, B, K_i, s_c.data_ptr(), h_p, t1_d_p, t1_m_p, out_drafts_i32.data_ptr(), s_ptr)
+            return
+        self._fn_propose(ctx_ptr, B, K_i, s_c.data_ptr(), h_p, t1_d_p, t1_m_p, out_drafts_i32.data_ptr(), s_ptr)
 
     @torch.no_grad()
     def propose_tree_dev(
@@ -727,9 +886,17 @@ class NativeCudaBatchEngine:
         self.lib.unispec_batch_reset_all(self.ctx, s_ptr)
 
     def __del__(self) -> None:
-        if getattr(self, "ctx", None):
+        ctx_ptr = getattr(self, "_ctx_ptr", 0)
+        if ctx_ptr:
+            self._ctx_ptr = 0
+            self.ctx = None
             try:
-                self.lib.unispec_batch_destroy(self.ctx)
+                if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                    _DEFERRED_DESTROY.append((self.lib, ctx_ptr))
+                    return
             except Exception:
                 pass
-            self.ctx = None
+            try:
+                self.lib.unispec_batch_destroy(ctx_ptr)
+            except Exception:
+                pass

@@ -71,13 +71,273 @@ from unispec.proposer.cluster_runtime import BatchRooflineScheduler
 from unispec.proposer.mount_manager import compute_vllm_mount_key
 from unispec.proposer.profiler import HardwareCostTable
 from unispec.runtime.runtime import extract_session_tenant_id
+from unispec.runtime.supercharge import normalize_lora_id as _normalize_lora_id
 from unispec.runtime_guards import (
     configure_cgroup_thread_limits,
     fetch_verified_hub_artifact,
     resolve_safe_shm_path,
 )
 
+try:
+    import triton as _triton
+    import triton.language as _tl
+
+    _HAS_TRITON = True
+except Exception:
+    _triton = None  # type: ignore[assignment]
+    _tl = None  # type: ignore[assignment]
+    _HAS_TRITON = False
+
 logger = logging.getLogger(__name__)
+
+_IB_LORA_ATTRS: tuple[str, ...] = (
+    "lora_ids",
+    "lora_int_ids",
+    "lora_requests",
+    "request_lora_mapping",
+    "lora_mapping",
+    "req_id_to_lora_id",
+)
+_RUNNER_LORA_ATTRS: tuple[str, ...] = (
+    "_lora_id_by_req_id",
+    "req_id_to_lora_id",
+    "lora_id_by_req_id",
+)
+_RS_LORA_ATTRS: tuple[str, ...] = (
+    "req_id_to_lora_id",
+    "lora_ids",
+    "lora_int_ids",
+    "lora_requests",
+)
+
+if _HAS_TRITON:
+    _PRE_OBS_DNS_SCALARS: tuple[str, ...] = (
+        "B",
+        "k_win",
+        "k_h_rows",
+        "max_reqs_m1",
+        "max_tok_col",
+        "max_row_hs",
+        "n_stored",
+        "tail_off",
+        "D",
+        "s_tok_r",
+        "s_tok_c",
+        "s_tap_m",
+        "s_tap_r",
+        "s_hs_r",
+        "s_out_h_r",
+    )
+    _PRE_OBS_DNS_PTRS: tuple[str, ...] = (
+        "im_ptr",
+        "ql_ptr",
+        "ns_ptr",
+        "nr_ptr",
+        "all_tok_ptr",
+        "tot_len_ptr",
+        "tap_ptr",
+        "hs_ptr",
+        "out_comm_ptr",
+        "out_nrej_ptr",
+        "out_acc_ptr",
+        "out_tot_ptr",
+        "out_ns_ptr",
+        "out_h_ptr",
+    )
+    _get_cuda_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+
+    @_triton.jit(
+        do_not_specialize=_PRE_OBS_DNS_SCALARS,
+        do_not_specialize_on_alignment=_PRE_OBS_DNS_PTRS,
+    )
+    def _triton_v2_pre_obs_gather_kernel(
+        im_ptr,
+        ql_ptr,
+        ns_ptr,
+        nr_ptr,
+        all_tok_ptr,
+        tot_len_ptr,
+        tap_ptr,
+        hs_ptr,
+        out_comm_ptr,
+        out_nrej_ptr,
+        out_acc_ptr,
+        out_tot_ptr,
+        out_ns_ptr,
+        out_h_ptr,
+        B,
+        k_win,
+        k_h_rows,
+        max_reqs_m1,
+        max_tok_col,
+        max_row_hs,
+        n_stored,
+        tail_off,
+        D,
+        s_tok_r,
+        s_tok_c,
+        s_tap_m,
+        s_tap_r,
+        s_hs_r,
+        s_out_h_r,
+        NUM_TAPS: _tl.constexpr,
+        HAS_REJ: _tl.constexpr,
+        ALL_ACC_H: _tl.constexpr,
+        K_WIN_POW2: _tl.constexpr,
+        BLOCK_D: _tl.constexpr,
+    ):
+        pid_row = _tl.program_id(0)
+        pid_d = _tl.program_id(1)
+        z64 = _tl.zeros((), dtype=_tl.int64)
+        total_obs_rows = B * k_h_rows
+        is_rej_row = pid_row >= total_obs_rows
+
+        if is_rej_row:
+            b = pid_row - total_obs_rows
+            j_h = 0
+        else:
+            b = pid_row // k_h_rows
+            j_h = pid_row - b * k_h_rows
+
+        b64 = b.to(_tl.int64)
+        ql_b = _tl.load(ql_ptr + b64).to(_tl.int64)
+        ql_next = _tl.load(ql_ptr + b64 + 1).to(_tl.int64)
+        ns_raw = _tl.load(ns_ptr + b64).to(_tl.int64)
+        mr = z64 + max_row_hs
+        q_end = _tl.minimum(_tl.maximum(ql_next - 1, z64), mr)
+
+        if HAS_REJ:
+            nr_raw = _tl.load(nr_ptr + b64).to(_tl.int64)
+            nrej_c = _tl.maximum(nr_raw, z64)
+            f_idx = _tl.minimum(_tl.maximum(q_end - nrej_c, z64), mr)
+            r_idx = _tl.minimum(f_idx + 1, q_end)
+        else:
+            nrej_c = z64
+            f_idx = q_end
+            r_idx = q_end
+
+        k_win64 = z64 + k_win
+        ns_c = _tl.minimum(_tl.maximum(ns_raw, z64), k_win64)
+
+        if (pid_d == 0) and (not is_rej_row) and (j_h == 0):
+            im = _tl.load(im_ptr + b64).to(_tl.int64)
+            im_c = _tl.minimum(_tl.maximum(im, z64), z64 + max_reqs_m1)
+            tot_g = _tl.load(tot_len_ptr + im_c).to(_tl.int64)
+            st_p = _tl.maximum(tot_g - ns_c, z64)
+            offs_k = _tl.arange(0, K_WIN_POW2).to(_tl.int64)
+            k_mask = offs_k < k_win64
+            pos = _tl.minimum(_tl.maximum(st_p + offs_k, z64), z64 + max_tok_col)
+            raw_tok = _tl.load(
+                all_tok_ptr + im_c * (z64 + s_tok_r) + pos * (z64 + s_tok_c),
+                mask=k_mask,
+                other=0,
+            ).to(_tl.int32)
+            neg1 = _tl.full((), -1, _tl.int32)
+            comm_v = _tl.where(offs_k < ns_c, raw_tok, neg1)
+            _tl.store(out_comm_ptr + b64 * k_win64 + offs_k, comm_v, mask=k_mask)
+            _tl.store(out_tot_ptr + b64, tot_g)
+            _tl.store(out_ns_ptr + b64, ns_c)
+
+            if HAS_REJ:
+                has_dist = (nrej_c > z64) & (r_idx > f_idx)
+                _tl.store(out_nrej_ptr + b64, has_dist.to(_tl.int32))
+                n_acc_f = _tl.maximum(ns_raw.to(_tl.float32) - 1.0, 0.0)
+                n_rej_f = nrej_c.to(_tl.float32)
+                n_prop_f = n_acc_f + n_rej_f
+                denom = _tl.maximum(n_prop_f, 1.0)
+                ratio = _tl.minimum(_tl.maximum(n_acc_f / denom, 0.0), 1.0)
+                acc_v = _tl.where(n_prop_f > 0.0, ratio, _tl.full((), -1.0, _tl.float32))
+                _tl.store(out_acc_ptr + b64, acc_v)
+
+        if is_rej_row:
+            h_idx = r_idx
+        elif ALL_ACC_H:
+            ns_ge1 = _tl.maximum(ns_c, z64 + 1)
+            h_st = _tl.maximum(ql_b, f_idx - ns_ge1 + 1)
+            h_idx = _tl.minimum(_tl.maximum(h_st + j_h.to(_tl.int64), z64), mr)
+        else:
+            h_idx = f_idx
+
+        D64 = z64 + D
+        d_offs = (pid_d * BLOCK_D + _tl.arange(0, BLOCK_D)).to(_tl.int64)
+        d_mask = d_offs < D64
+        out_base = out_h_ptr + pid_row.to(_tl.int64) * (z64 + s_out_h_r)
+
+        v_last = _tl.load(hs_ptr + h_idx * (z64 + s_hs_r) + d_offs, mask=d_mask, other=0.0)
+        v_last_out = v_last.to(out_h_ptr.dtype.element_ty)
+        if NUM_TAPS == 1:
+            _tl.store(out_base + d_offs, v_last_out, mask=d_mask)
+        else:
+            tail_off64 = z64 + tail_off
+            n_stored64 = z64 + n_stored
+            rel = h_idx - tail_off64
+            in_tail = (rel >= z64) & (rel < n_stored64)
+            rel_c = _tl.minimum(_tl.maximum(rel, z64), _tl.maximum(n_stored64 - 1, z64))
+            _tl.store(out_base + (NUM_TAPS - 1) * D64 + d_offs, v_last_out, mask=d_mask)
+            s_tm64 = z64 + s_tap_m
+            s_tr64 = z64 + s_tap_r
+            for t in _tl.static_range(NUM_TAPS - 1):
+                v_tap = _tl.load(
+                    tap_ptr + t * s_tm64 + rel_c * s_tr64 + d_offs,
+                    mask=d_mask & in_tail,
+                    other=0.0,
+                ).to(out_h_ptr.dtype.element_ty)
+                v_out = _tl.where(in_tail, v_tap, v_last_out)
+                _tl.store(out_base + t * D64 + d_offs, v_out, mask=d_mask)
+
+
+def _gather_multitap_rows_eager(
+    tap: Any,
+    last_hidden_states: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    total_tokens: int,
+) -> torch.Tensor | None:
+    """Gather `[len(indices), num_taps * D]` directly without concatenating all `total_tokens` rows."""
+    m_taps = int(tap.num_taps)
+    if m_taps <= 0:
+        return None
+    n_stored = min(int(total_tokens), int(tap.max_tokens))
+    if n_stored <= 0:
+        return None
+    tail_off = max(0, int(total_tokens) - n_stored)
+    d_dim = int(tap.hidden_size)
+    idx_l = indices.to(device=tap.buffers.device, dtype=torch.long)
+    hs_flat = last_hidden_states.detach().reshape(-1, d_dim)
+    hs_rows = hs_flat.index_select(0, idx_l.to(device=hs_flat.device).clamp(0, max(0, hs_flat.shape[0] - 1)))
+    hs_rows = hs_rows.to(device=tap.buffers.device, dtype=tap.dtype)
+    rel = idx_l - tail_off
+    rel_c = rel.clamp(0, n_stored - 1)
+    parts = [tap.buffers[t].index_select(0, rel_c) for t in range(m_taps - 1)]
+    parts.append(hs_rows)
+    gathered = torch.cat(parts, dim=-1)
+    if tail_off > 0:
+        in_tail = (rel >= 0) & (rel < n_stored)
+        fb_tiled = hs_rows.repeat(1, m_taps)
+        gathered = torch.where(in_tail.unsqueeze(-1), gathered, fb_tiled)
+    return gathered
+
+
+def _slice_multitap_range_eager(
+    tap: Any,
+    last_hidden_states: torch.Tensor,
+    lo: int,
+    hi: int,
+    *,
+    total_tokens: int,
+) -> torch.Tensor | None:
+    """Slice `[hi - lo, num_taps * D]` directly from `tap.buffers[:M-1]` + `last_hidden_states` without full-seq cat."""
+    if hi <= lo or int(tap.num_taps) <= 0:
+        return None
+    m_taps = int(tap.num_taps)
+    n_stored = min(int(total_tokens), int(tap.max_tokens))
+    if int(total_tokens) > int(tap.max_tokens) or n_stored < hi:
+        return None
+    d_dim = int(tap.hidden_size)
+    hs_slice = last_hidden_states.detach().reshape(-1, d_dim)[lo:hi].to(device=tap.buffers.device, dtype=tap.dtype)
+    parts = [tap.buffers[t, lo:hi] for t in range(m_taps - 1)]
+    parts.append(hs_slice)
+    return torch.cat(parts, dim=-1)
 
 _PLUGIN_REGISTERED: bool = False
 _RUNNER_HOOK_INSTALLED: bool = False
@@ -614,6 +874,86 @@ def inspect_target_embedding_safety(
     return (direct_gpu_safe if require_direct_gpu_embed else True), report
 
 
+def _fill_lora_from_source(
+    src: Any,
+    req_ids: Sequence[Any],
+    n: int,
+    out: list[str | None] | None,
+    *,
+    idx_np: Any = None,
+) -> tuple[list[str | None] | None, bool]:
+    if src is None:
+        return out, False
+    if isinstance(src, dict):
+        if not src:
+            return out, False
+        hit = False
+        for i in range(n):
+            if out is not None and out[i] is not None:
+                continue
+            rid = req_ids[i]
+            if rid in src:
+                norm = _normalize_lora_id(src[rid])
+                if norm is not None:
+                    if out is None:
+                        out = [None] * n
+                    out[i] = norm
+                    hit = True
+        return out, hit
+    if isinstance(src, torch.Tensor):
+        if src.device.type != "cpu" or src.ndim != 1:
+            return out, False
+        src_list = src.tolist()
+        slen = len(src_list)
+        lim = n if n < slen else slen
+        hit = False
+        idx_len = len(idx_np) if idx_np is not None else 0
+        for i in range(lim):
+            if out is not None and out[i] is not None:
+                continue
+            row_i = int(idx_np[i]) if (idx_np is not None and i < idx_len and int(idx_np[i]) < slen) else i
+            raw_v = src_list[row_i]
+            if not raw_v:
+                continue
+            norm = _normalize_lora_id(raw_v)
+            if norm is not None:
+                if out is None:
+                    out = [None] * n
+                out[i] = norm
+                hit = True
+        return out, hit
+    if hasattr(src, "index_mapping") or hasattr(src, "prompt_mapping"):
+        seq = getattr(src, "prompt_mapping", None) or getattr(src, "index_mapping", None)
+        if seq is not None and not isinstance(seq, (str, bytes)):
+            return _fill_lora_from_source(seq, req_ids, n, out, idx_np=idx_np)
+        return out, False
+    if not isinstance(src, (str, bytes)) and hasattr(src, "__len__") and hasattr(src, "__getitem__"):
+        try:
+            slen = len(src)
+        except Exception:
+            return out, False
+        if slen <= 0:
+            return out, False
+        lim = n if n < slen else slen
+        hit = False
+        idx_len = len(idx_np) if idx_np is not None else 0
+        for i in range(lim):
+            if out is not None and out[i] is not None:
+                continue
+            row_i = int(idx_np[i]) if (idx_np is not None and i < idx_len and int(idx_np[i]) < slen) else i
+            raw_v = src[row_i]
+            if raw_v is None or raw_v == 0 or raw_v == "":
+                continue
+            norm = _normalize_lora_id(raw_v)
+            if norm is not None:
+                if out is None:
+                    out = [None] * n
+                out[i] = norm
+                hit = True
+        return out, hit
+    return out, False
+
+
 def extract_vllm_lora_ids(
     input_batch: Any,
     req_ids: Sequence[Any],
@@ -626,70 +966,20 @@ def extract_vllm_lora_ids(
     Gracefully returns `None` (base model) whenever vLLM LoRA is off, absent, or all requests use the base model.
     Never performs a GPU->CPU synchronization!
     """
-    from unispec.runtime.supercharge import normalize_lora_id
-
     n = len(req_ids)
     if n <= 0:
         return None
-    out: list[str | None] = [None] * n
-    found_any = False
-
-    def _fill_from_source(src: Any, *, idx_np: Any = None) -> bool:
-        nonlocal found_any
-        if src is None:
-            return False
-        if isinstance(src, dict):
-            hit = False
-            for i, rid in enumerate(req_ids):
-                if out[i] is None and rid in src:
-                    norm = normalize_lora_id(src[rid])
-                    if norm is not None:
-                        out[i] = norm
-                        found_any = True
-                        hit = True
-            return hit
-        if isinstance(src, torch.Tensor):
-            if src.device.type != "cpu" or src.ndim != 1:
-                return False
-            src_list = src.tolist()
-            hit = False
-            for i in range(min(n, len(src_list))):
-                if out[i] is None:
-                    row_i = int(idx_np[i]) if (idx_np is not None and i < len(idx_np) and int(idx_np[i]) < len(src_list)) else i
-                    norm = normalize_lora_id(src_list[row_i])
-                    if norm is not None:
-                        out[i] = norm
-                        found_any = True
-                        hit = True
-            return hit
-        if hasattr(src, "index_mapping") or hasattr(src, "prompt_mapping"):
-            seq = getattr(src, "prompt_mapping", None) or getattr(src, "index_mapping", None)
-            if seq is not None and not isinstance(seq, (str, bytes)):
-                return _fill_from_source(seq, idx_np=idx_np)
-            return False
-        if not isinstance(src, (str, bytes)) and hasattr(src, "__len__") and hasattr(src, "__getitem__"):
-            try:
-                slen = len(src)
-            except Exception:
-                return False
-            hit = False
-            for i in range(min(n, slen)):
-                if out[i] is None:
-                    row_i = int(idx_np[i]) if (idx_np is not None and i < len(idx_np) and int(idx_np[i]) < slen) else i
-                    norm = normalize_lora_id(src[row_i])
-                    if norm is not None:
-                        out[i] = norm
-                        found_any = True
-                        hit = True
-            return hit
-        return False
-
+    out: list[str | None] | None = None
     idx_np_ib = getattr(input_batch, "idx_mapping_np", None) if input_batch is not None else None
+
     if input_batch is not None:
-        for attr in ("lora_ids", "lora_int_ids", "lora_requests", "request_lora_mapping", "lora_mapping", "req_id_to_lora_id"):
-            _fill_from_source(getattr(input_batch, attr, None))
-            if all(x is not None for x in out):
-                return out
+        for attr in _IB_LORA_ATTRS:
+            src = getattr(input_batch, attr, None)
+            if src is not None:
+                out, hit = _fill_lora_from_source(src, req_ids, n, out)
+                if hit and out is not None and all(x is not None for x in out):
+                    return out
+
     if runner is not None:
         # vLLM 0.35+ model runner v2 keeps per-request LoRAs in `runner.lora_state`:
         #   - `lora_state.lora_requests`: dict[req_id -> LoRARequest] (or sequence)
@@ -697,23 +987,10 @@ def extract_vllm_lora_ids(
         lora_state = getattr(runner, "lora_state", None)
         if lora_state is not None:
             ls_reqs = getattr(lora_state, "lora_requests", None)
-            _fill_from_source(ls_reqs)
-            if all(x is not None for x in out):
-                return out
-            # Build int_id -> canonical name map from `lora_requests` so `lora_ids` slot lookups preserve names
-            int_to_name: dict[int, str] = {}
-            if isinstance(ls_reqs, dict):
-                for _lr in ls_reqs.values():
-                    _iid = getattr(_lr, "lora_int_id", None)
-                    _nm = normalize_lora_id(_lr)
-                    if _iid is not None and int(_iid) > 0 and _nm is not None:
-                        int_to_name[int(_iid)] = _nm
-            elif isinstance(ls_reqs, (list, tuple)):
-                for _lr in ls_reqs:
-                    _iid = getattr(_lr, "lora_int_id", None)
-                    _nm = normalize_lora_id(_lr)
-                    if _iid is not None and int(_iid) > 0 and _nm is not None:
-                        int_to_name[int(_iid)] = _nm
+            if ls_reqs:
+                out, hit = _fill_lora_from_source(ls_reqs, req_ids, n, out)
+                if hit and out is not None and all(x is not None for x in out):
+                    return out
             raw_ls_ids = getattr(lora_state, "lora_ids", None)
             if raw_ls_ids is not None:
                 raw_ls_cpu = getattr(raw_ls_ids, "np", raw_ls_ids)
@@ -724,42 +1001,69 @@ def extract_vllm_lora_ids(
                         raw_ls_cpu = None
                 if raw_ls_cpu is not None and not isinstance(raw_ls_cpu, (str, bytes)) and hasattr(raw_ls_cpu, "__len__"):
                     slen = len(raw_ls_cpu)
-                    for i in range(min(n, slen)):
-                        if out[i] is None:
-                            row_i = (
-                                int(idx_np_ib[i])
-                                if (idx_np_ib is not None and i < len(idx_np_ib) and int(idx_np_ib[i]) < slen)
-                                else i
-                            )
-                            raw_v = raw_ls_cpu[row_i]
-                            try:
-                                iv = int(raw_v)
-                            except Exception:
-                                iv = 0
-                            norm = int_to_name.get(iv) if iv > 0 else None
-                            if norm is None:
-                                norm = normalize_lora_id(raw_v)
-                            if norm is not None:
-                                out[i] = norm
-                                found_any = True
-                    if all(x is not None for x in out):
+                    lim = n if n < slen else slen
+                    idx_len = len(idx_np_ib) if idx_np_ib is not None else 0
+                    # Fast zero-alloc scan: skip building int_to_name unless a non-zero slot is found
+                    int_to_name: dict[int, str] | None = None
+                    for i in range(lim):
+                        if out is not None and out[i] is not None:
+                            continue
+                        row_i = (
+                            int(idx_np_ib[i])
+                            if (idx_np_ib is not None and i < idx_len and int(idx_np_ib[i]) < slen)
+                            else i
+                        )
+                        raw_v = raw_ls_cpu[row_i]
+                        if raw_v is None or raw_v == 0 or raw_v == "":
+                            continue
+                        if int_to_name is None:
+                            int_to_name = {}
+                            if isinstance(ls_reqs, dict):
+                                for _lr in ls_reqs.values():
+                                    _iid = getattr(_lr, "lora_int_id", None)
+                                    _nm = _normalize_lora_id(_lr)
+                                    if _iid is not None and int(_iid) > 0 and _nm is not None:
+                                        int_to_name[int(_iid)] = _nm
+                            elif isinstance(ls_reqs, (list, tuple)):
+                                for _lr in ls_reqs:
+                                    _iid = getattr(_lr, "lora_int_id", None)
+                                    _nm = _normalize_lora_id(_lr)
+                                    if _iid is not None and int(_iid) > 0 and _nm is not None:
+                                        int_to_name[int(_iid)] = _nm
+                        try:
+                            iv = int(raw_v)
+                        except Exception:
+                            iv = 0
+                        norm = int_to_name.get(iv) if iv > 0 else None
+                        if norm is None:
+                            norm = _normalize_lora_id(raw_v)
+                        if norm is not None:
+                            if out is None:
+                                out = [None] * n
+                            out[i] = norm
+                    if out is not None and all(x is not None for x in out):
                         return out
-            _fill_from_source(getattr(lora_state, "req_id_to_lora_id", None))
-            if all(x is not None for x in out):
-                return out
-        for attr in ("_lora_id_by_req_id", "req_id_to_lora_id", "lora_id_by_req_id"):
-            _fill_from_source(getattr(runner, attr, None))
-            if all(x is not None for x in out):
-                return out
+            req_map_ls = getattr(lora_state, "req_id_to_lora_id", None)
+            if req_map_ls:
+                out, hit = _fill_lora_from_source(req_map_ls, req_ids, n, out)
+                if hit and out is not None and all(x is not None for x in out):
+                    return out
+        for attr in _RUNNER_LORA_ATTRS:
+            src = getattr(runner, attr, None)
+            if src:
+                out, hit = _fill_lora_from_source(src, req_ids, n, out)
+                if hit and out is not None and all(x is not None for x in out):
+                    return out
+
     if req_states is not None:
-        for attr in ("req_id_to_lora_id", "lora_ids", "lora_int_ids", "lora_requests"):
+        for attr in _RS_LORA_ATTRS:
             raw_rs = getattr(req_states, attr, None)
             if raw_rs is not None:
                 raw_rs_cpu = getattr(raw_rs, "np", raw_rs)
-                _fill_from_source(raw_rs_cpu, idx_np=idx_np_ib)
-                if all(x is not None for x in out):
+                out, hit = _fill_lora_from_source(raw_rs_cpu, req_ids, n, out, idx_np=idx_np_ib)
+                if hit and out is not None and all(x is not None for x in out):
                     return out
-    return out if found_any else None
+    return out
 
 
 def _extract_raw_gpu_embed_weight(
@@ -1900,6 +2204,11 @@ def _make_base_speculator_subclass() -> type:
         ) -> None:
             self.vllm_config = vllm_config
             self.device = torch.device(device)
+            self._cuda_dev_index: int | None = (
+                (self.device.index if self.device.index is not None else torch.cuda.current_device())
+                if (self.device.type == "cuda" and torch.cuda.is_available())
+                else None
+            )
             self.req_states = req_states
             self.target_model = None
             self.target_embed_module: Any = None
@@ -3562,6 +3871,14 @@ def _make_base_speculator_subclass() -> type:
                 self._v2_prof_calls: int = 0
                 self._v2_prof_obs_ms: float = 0.0
                 self._v2_prof_prop_ms: float = 0.0
+                self._v2_last_was_bypass: bool = False
+                self._v2_dbg_n: int = 0
+                self._v2_shadow_ctr: int = 0
+                self._v2_debug: bool = os.environ.get("UNISPEC_DEBUG_V2") == "1"
+                self._v2_pre_obs_cg_pool: dict[tuple[Any, ...], dict[str, Any]] = {}
+                self._v2_pre_obs_fast_calls: int = 0
+                self._v2_triton_scratch: dict[str, Any] = {}
+                self._v2_triton_kernels: dict[tuple[Any, ...], tuple[Any, Any, Any]] = {}
                 par_cfg = getattr(self.vllm_config, "parallel_config", None) if self.vllm_config is not None else None
                 tp_size_v2 = int(getattr(par_cfg, "tensor_parallel_size", 1) or 1)
                 tp_pg_v2 = _resolve_tp_process_group(None, tp_size_v2)
@@ -4413,6 +4730,8 @@ def _make_base_speculator_subclass() -> type:
                 self._v2_shim.reset_after_warmup()
                 if hasattr(self, "_v2_warmed_rids"):
                     self._v2_warmed_rids.clear()
+                if hasattr(self, "_v2_pre_obs_cg_pool"):
+                    self._v2_pre_obs_cg_pool.clear()
                 self._v2_first_real_req_ema = None
                 self._v2_last_was_bypass = False
                 self._v2_last_step_ts = None
@@ -4422,12 +4741,40 @@ def _make_base_speculator_subclass() -> type:
 
         def close(self) -> None:
             """Idempotently stop background threads and release runtime_v2 GPU/native pools."""
+            if hasattr(self, "_v2_pre_obs_cg_pool"):
+                self._v2_pre_obs_cg_pool.clear()
+            if hasattr(self, "_v2_triton_scratch"):
+                self._v2_triton_scratch.clear()
+            if hasattr(self, "_v2_triton_kernels"):
+                self._v2_triton_kernels.clear()
             if self._v2_shim is not None:
                 try:
                     self._v2_shim.runtime.close()
                 except Exception:
                     pass
             self._flush_stats()
+
+        def _v2_fast_k0_return(self, num_reqs: int, max_k: int, reason_tag: str) -> torch.Tensor:
+            self._v2_last_was_bypass = True
+            self._v2_prev_step_b = num_reqs
+            self._v2_prev_step_k = 0
+            self._v2_last_bypass_reason = reason_tag
+            zks = self._v2_bypass_zero_ks.get(num_reqs)
+            if zks is None:
+                zks = [0] * num_reqs
+                if len(self._v2_bypass_zero_ks) < 256:
+                    self._v2_bypass_zero_ks[num_reqs] = zks
+            self._last_binary_gate_k_per_req = zks
+            sl = self._v2_bypass_slices.get((num_reqs, max_k))
+            if sl is not None:
+                return sl
+            buf = getattr(self, "_v2_bypass_buf", None)
+            if buf is not None and buf.shape[0] >= num_reqs and buf.shape[1] >= max_k:
+                sl = buf[:num_reqs, :max_k]
+                if len(self._v2_bypass_slices) < 256:
+                    self._v2_bypass_slices[(num_reqs, max_k)] = sl
+                return sl
+            return torch.zeros((num_reqs, max_k), dtype=torch.long, device=self.device)
 
         def set_kv_pressure(self, demoting: bool, *, k_cap: int | None = None) -> None:
             """`ManifoldKV` burst-demotion throttle hook: caps UniSpec burst depth `K` under KV demotion."""
@@ -5264,28 +5611,6 @@ def _make_base_speculator_subclass() -> type:
                 n_pf_fast = n_tok_no_spec_cur - num_reqs if n_tok_no_spec_cur > num_reqs else 0
                 cur_is_prefill = n_pf_fast > 0
 
-                def _fast_k0_return(reason_tag: str) -> torch.Tensor:
-                    self._v2_last_was_bypass = True
-                    self._v2_prev_step_b = num_reqs
-                    self._v2_prev_step_k = 0
-                    self._v2_last_bypass_reason = reason_tag
-                    zks = self._v2_bypass_zero_ks.get(num_reqs)
-                    if zks is None:
-                        zks = [0] * num_reqs
-                        if len(self._v2_bypass_zero_ks) < 256:
-                            self._v2_bypass_zero_ks[num_reqs] = zks
-                    self._last_binary_gate_k_per_req = zks
-                    sl = self._v2_bypass_slices.get((num_reqs, max_k))
-                    if sl is not None:
-                        return sl
-                    buf = getattr(self, "_v2_bypass_buf", None)
-                    if buf is not None and buf.shape[0] >= num_reqs and buf.shape[1] >= max_k:
-                        sl = buf[:num_reqs, :max_k]
-                        if len(self._v2_bypass_slices) < 256:
-                            self._v2_bypass_slices[(num_reqs, max_k)] = sl
-                        return sl
-                    return torch.zeros((num_reqs, max_k), dtype=torch.long, device=self.device)
-
                 # O(1) live step-cost telemetry update (skipped on repeated consecutive bypasses for <15 us p95!)
                 prev_ts = self._v2_last_step_ts
                 prev_b = self._v2_prev_step_b
@@ -5336,7 +5661,7 @@ def _make_base_speculator_subclass() -> type:
                 if rt_now.parallel_guard.kv_demotion_active:
                     k_steps = rt_now.parallel_guard.effective_k_cap(k_steps)
                     if k_steps <= 0:
-                        return _fast_k0_return("kv_demotion_k0")
+                        return self._v2_fast_k0_return(num_reqs, max_k, "kv_demotion_k0")
                 guard_force_allow = False
                 if self.runtime_v2_enable_parallel_agent_guard:
                     kv_u_fast = getattr(input_batch, "kv_cache_usage", None)
@@ -5429,7 +5754,7 @@ def _make_base_speculator_subclass() -> type:
                                             rt_now.bind_slot_tenant(sid0, extract_session_tenant_id(rid0))
                                             rt_now.warmup_prompt(sid0, pt_t0[rid0], prompt_hidden=h0_slice)
                                             self._v2_shim.slots.mark_warmed(sid0)
-                        return _fast_k0_return(bypass_reason)
+                        return self._v2_fast_k0_return(num_reqs, max_k, bypass_reason)
                     if is_probe_fg:
                         # Low-cost probe re-entry: use K=1 at high batch (B>=32) to guarantee near-zero probe tax
                         k_probe_cap = 1 if num_reqs >= 32 else max(1, int(rt_now.cfg.probe_k))
@@ -5461,7 +5786,7 @@ def _make_base_speculator_subclass() -> type:
                     if rt_now.trainer is not None:
                         rt_now.trainer.set_sm_pause(not allow_train_p)
                     if rt_now.cfg.enforce_sm_speculate_gate and (not allow_spec_p) and (not guard_force_allow):
-                        return _fast_k0_return("sm_controller_abstain")
+                        return self._v2_fast_k0_return(num_reqs, max_k, "sm_controller_abstain")
                 if self.runtime_v2_verify_cost_k and k_steps > 0 and (not guard_force_allow):
                     rt_now._verify_cost_k_calls += 1
                     a_vc = max(0.05, min(0.98, float(rt_now._hud_alpha_ema_cpu)))
@@ -5474,7 +5799,7 @@ def _make_base_speculator_subclass() -> type:
                         m_budget=int(rt_now.cfg.m_budget),
                     )
                     if k_vc <= 0:
-                        return _fast_k0_return("verify_cost_k0")
+                        return self._v2_fast_k0_return(num_reqs, max_k, "verify_cost_k0")
                     k_steps = min(k_steps, int(k_vc))
                 rt_now._hud_last_k = int(k_steps)
 
@@ -5489,19 +5814,34 @@ def _make_base_speculator_subclass() -> type:
                     req_states=self.req_states,
                 )
                 # Reap any aborted/preempted/max_tokens=1 req_ids no longer tracked by vLLM req_states
-                if self.req_states is not None and self._v2_shim.slots._req_to_slot:
-                    rs_rids = getattr(self.req_states, "req_ids", None)
-                    if rs_rids is not None:
-                        live_set = set(rs_rids)
-                        live_set.update(req_ids_v2)
-                        stale_rids = [r for r in self._v2_shim.slots._req_to_slot if r not in live_set]
-                        if stale_rids:
-                            if hasattr(self, "_v2_warmed_rids"):
-                                for sr in stale_rids:
-                                    self._v2_warmed_rids.discard(sr)
-                            self._v2_shim.on_requests_finished_or_preempted(stale_rids)
+                slots_map = self._v2_shim.slots._req_to_slot
+                if self.req_states is not None and slots_map:
+                    n_slots_live = len(slots_map)
+                    # O(1) zero-alloc steady-state check: since live_set = set(rs_rids) | set(req_ids_v2),
+                    # whenever every key in slots_map is present in req_ids_v2, stale_rids is guaranteed empty.
+                    need_reap_scan = True
+                    if n_slots_live == 1 and req_ids_v2[0] in slots_map:
+                        need_reap_scan = False
+                    elif n_slots_live <= num_reqs:
+                        if n_slots_live <= 8:
+                            need_reap_scan = not all(r in req_ids_v2 for r in slots_map)
+                        else:
+                            req_set_cur = set(req_ids_v2)
+                            need_reap_scan = not all(r in req_set_cur for r in slots_map)
+                    if need_reap_scan:
+                        rs_rids = getattr(self.req_states, "req_ids", None)
+                        if rs_rids is not None:
+                            live_set = set(rs_rids)
+                            live_set.update(req_ids_v2)
+                            stale_rids = [r for r in slots_map if r not in live_set]
+                            if stale_rids:
+                                warmed_r_reap = getattr(self, "_v2_warmed_rids", None)
+                                if warmed_r_reap is not None:
+                                    for sr in stale_rids:
+                                        warmed_r_reap.discard(sr)
+                                self._v2_shim.on_requests_finished_or_preempted(stale_rids)
                 # Only scan dummy prefixes until real Request #1 arrives (saves O(B) string ops every step!)
-                if getattr(self, "_v2_first_real_req_ema", None) is None:
+                if self._v2_first_real_req_ema is None:
                     if any(str(r).startswith(("dummy", "__dummy", "warmup", "cmpl-warmup")) for r in req_ids_v2):
                         if self._v2_shim.runtime.trainer is not None:
                             self._v2_shim.runtime.trainer.wait_idle()
@@ -5516,123 +5856,616 @@ def _make_base_speculator_subclass() -> type:
                     else:
                         self._v2_first_real_req_ema = int(rt_v2._observe_hidden_rows_cpu)
                     logger.info("UniSpec runtime_v2 real Request #1 ema_count=%d", self._v2_first_real_req_ema)
-                # Build full token-level hidden source `[tot_sched, eff_D]` (1-tap or 4-tap StaticMultiLayerTapBuffer)
-                # P0: Never silently drop multi-layer capture when `n_hs > max_tokens` — use tail-aligned gather + fallback!
-                tot_sched_v2 = int(getattr(input_batch, "num_tokens", 0) or 0)
-                h_source: torch.Tensor | None = None
-                use_tail_gather = False
-                n_hs_v2 = int(last_hidden_states.shape[0])
-                if n_hs_v2 >= num_reqs and (tot_sched_v2 <= 0 or n_hs_v2 >= tot_sched_v2):
-                    if self._v2_multi_tap is not None and self._v2_multi_tap.num_taps > 1:
-                        self._v2_multi_tap.set_final_norm_hidden(last_hidden_states)
-                        if n_hs_v2 <= self._v2_multi_tap.max_tokens:
-                            t_views = self._v2_multi_tap.get_tapped_views(n_hs_v2)
-                            if len(t_views) == self._v2_multi_tap.num_taps and t_views[0].shape[0] == n_hs_v2:
-                                h_source = torch.cat(t_views, dim=-1)  # [n_hs, num_taps * D]
-                        else:
-                            use_tail_gather = True
-                    elif self._v2_multi_tap is None:
-                        h_source = last_hidden_states
 
+                tot_sched_v2 = int(getattr(input_batch, "num_tokens", 0) or 0)
+                n_hs_v2 = int(last_hidden_states.shape[0])
+                multi_tap = self._v2_multi_tap
+                has_multi_tap = multi_tap is not None and multi_tap.num_taps > 1
+                has_hidden_v2 = (
+                    n_hs_v2 >= num_reqs
+                    and (tot_sched_v2 <= 0 or n_hs_v2 >= tot_sched_v2)
+                    and (has_multi_tap or multi_tap is None)
+                )
                 q_lens = getattr(input_batch, "query_start_loc", None)
+                idx_m_v2 = getattr(input_batch, "idx_mapping", None)
+                idx_np_v2 = getattr(input_batch, "idx_mapping_np", None)
+                was_bypass = self._v2_last_was_bypass
+                k_win = min(max_k, max(1, k_steps)) + 1
+
+                # P0: Compute chunked-prefill `has_frontier` from CPU metadata (zero GPU sync!) so mid-chunked-prefill
+                # requests never corrupt GRU state, EMA, or warmed_rids. Normalize all-True to None so
+                # VllmUniSpecShim.propose_step hits its cached slot tensor without re-staging H2D!
+                has_frontier_v2: list[bool] | None = None
+                hf_attr = getattr(input_batch, "has_frontier", None)
+                if hf_attr is not None and len(hf_attr) >= num_reqs:
+                    if not all(hf_attr[i] for i in range(num_reqs)):
+                        has_frontier_v2 = [bool(hf_attr[i]) for i in range(num_reqs)]
+                else:
+                    ns_cpu = getattr(input_batch, "num_sampled_tokens_cpu", None)
+                    if ns_cpu is not None and len(ns_cpu) >= num_reqs:
+                        if not all(int(ns_cpu[i]) > 0 for i in range(num_reqs)):
+                            has_frontier_v2 = [int(ns_cpu[i]) > 0 for i in range(num_reqs)]
+                    elif num_sampled is not None and num_sampled.device.type == "cpu" and num_sampled.numel() >= num_reqs:
+                        ns_l = num_sampled[:num_reqs].tolist()
+                        if not all(int(v) > 0 for v in ns_l):
+                            has_frontier_v2 = [int(v) > 0 for v in ns_l]
+                    else:
+                        icp = getattr(input_batch, "is_chunked_prefill", None)
+                        if icp is not None and len(icp) >= num_reqs:
+                            if any(icp[i] for i in range(num_reqs)):
+                                has_frontier_v2 = [not bool(icp[i]) for i in range(num_reqs)]
+
                 front_idx: torch.Tensor | None = None
                 h_front: torch.Tensor | None = None
                 h_rej_v2: torch.Tensor | None = None
                 num_rej_eff: torch.Tensor | None = None
-                if h_source is not None or use_tail_gather:
-                    ref_dev = h_source.device if h_source is not None else last_hidden_states.device
-                    max_row_hs = (h_source.shape[0] if h_source is not None else n_hs_v2) - 1
-                    if q_lens is not None and len(q_lens) > num_reqs:
-                        q_ends_hs = (q_lens[1 : num_reqs + 1].to(device=ref_dev, dtype=torch.long) - 1).clamp(0, max(0, max_row_hs))
-                        front_idx = q_ends_hs
-                        if num_rejected is not None and num_rejected.numel() >= num_reqs:
-                            nrej_t = num_rejected[:num_reqs].to(device=ref_dev, dtype=torch.long).clamp(min=0)
-                            front_idx = (q_ends_hs - nrej_t).clamp(0, max(0, max_row_hs))
-                            # DASH rejected-position hidden carry: first rejected draft sits at front_idx + 1 <= q_ends_hs
-                            rej_idx = torch.minimum(front_idx + 1, q_ends_hs)
-                            has_distinct_rej = (nrej_t > 0) & (rej_idx > front_idx)
-                            num_rej_eff = has_distinct_rej.to(dtype=torch.int32)
-                            if h_source is not None:
-                                h_rej_v2 = h_source.index_select(0, rej_idx)
-                            elif self._v2_multi_tap is not None:
-                                h_rej_v2 = self._v2_multi_tap.gather_tapped_hidden(
-                                    rej_idx,
-                                    total_tokens=n_hs_v2,
-                                    fallback_last_hidden=last_hidden_states,
-                                )
-                        if h_source is not None:
-                            h_front = h_source.index_select(0, front_idx)
-                        elif self._v2_multi_tap is not None:
-                            h_front = self._v2_multi_tap.gather_tapped_hidden(
-                                front_idx,
-                                total_tokens=n_hs_v2,
-                                fallback_last_hidden=last_hidden_states,
-                            )
-                    else:
-                        if h_source is not None:
-                            h_front = h_source[:num_reqs]
-                        elif self._v2_multi_tap is not None:
-                            idx_0 = torch.arange(num_reqs, device=ref_dev, dtype=torch.long)
-                            h_front = self._v2_multi_tap.gather_tapped_hidden(
-                                idx_0,
-                                total_tokens=n_hs_v2,
-                                fallback_last_hidden=last_hidden_states,
-                            )
-                # P0: Compute chunked-prefill `has_frontier` from CPU metadata (zero GPU sync!) so mid-chunked-prefill
-                # requests never corrupt GRU state, EMA, or warmed_rids!
-                has_frontier_v2: list[bool] | None = None
-                hf_attr = getattr(input_batch, "has_frontier", None)
-                if hf_attr is not None and len(hf_attr) >= num_reqs:
-                    has_frontier_v2 = [bool(hf_attr[i]) for i in range(num_reqs)]
-                else:
-                    ns_cpu = getattr(input_batch, "num_sampled_tokens_cpu", None)
-                    if ns_cpu is not None and len(ns_cpu) >= num_reqs:
-                        has_frontier_v2 = [int(ns_cpu[i]) > 0 for i in range(num_reqs)]
-                    elif num_sampled is not None and num_sampled.device.type == "cpu" and num_sampled.numel() >= num_reqs:
-                        has_frontier_v2 = [int(num_sampled[i].item()) > 0 for i in range(num_reqs)]
-                    elif getattr(input_batch, "is_chunked_prefill", None) is not None:
-                        icp = getattr(input_batch, "is_chunked_prefill")
-                        if len(icp) >= num_reqs:
-                            has_frontier_v2 = [not bool(icp[i]) for i in range(num_reqs)]
-
-                # Cold-slot bounded prompt warmup + exact zero-sync GPU m+1 burst gather
+                acc_mask_v2: torch.Tensor | None = None
+                committed_v2: torch.Tensor | None = None
+                h_obs: torch.Tensor | None = None
+                n_samp_v2: torch.Tensor | None = None
+                tot_g_v2: torch.Tensor | None = None
+                toks_front: torch.Tensor | None = None
                 prompt_by_req: dict[Any, torch.Tensor] | None = None
                 prompt_hiddens_by_req: dict[Any, torch.Tensor] | None = None
-                idx_m_v2 = getattr(input_batch, "idx_mapping", None)
-                im_v2 = (
-                    idx_m_v2[:num_reqs].to(device=self.device, dtype=torch.long)
-                    if (idx_m_v2 is not None and idx_m_v2.numel() >= num_reqs)
+                im_v2: torch.Tensor | None = None
+                used_pre_obs_fast = False
+
+                all_tok_gpu = (
+                    getattr(getattr(self.req_states, "all_token_ids", None), "gpu", None)
+                    if self.req_states is not None
                     else None
                 )
-                if last_sampled is not None and im_v2 is not None:
-                    toks_front = (last_sampled[im_v2, -1] if last_sampled.ndim > 1 else last_sampled[im_v2]).to(torch.int32)
-                elif last_sampled is not None:
-                    toks_front = (last_sampled[:num_reqs, -1] if last_sampled.ndim > 1 else last_sampled[:num_reqs]).to(torch.int32)
-                else:
-                    toks_front = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
+                tot_gpu_buf = (
+                    getattr(getattr(self.req_states, "total_len", None), "gpu", None)
+                    if self.req_states is not None
+                    else None
+                )
+                cuda_idx = self._cuda_dev_index
+                debug_v2 = self._v2_debug
 
-                committed_v2: torch.Tensor = toks_front.unsqueeze(1)  # default [B, 1]
-                h_obs: torch.Tensor | None = h_front
+                # Ultra-fast 1-launch fused Triton pre-obs + multi-tap gather path:
+                # Directly reads raw vLLM GPU tensors + StaticMultiLayerTapBuffer + last_hidden_states
+                # (0 staging copies, 0 set_final_norm_hidden, 0 full-seq torch.cat, 0 CG pool memory,
+                # handles n_hs <= max_tokens AND n_hs > max_tokens tail-gather fallback in ONE kernel!).
+                if (
+                    _HAS_TRITON
+                    and cuda_idx is not None
+                    and rt_now.cfg.enable_cuda_graphs
+                    and has_hidden_v2
+                    and all_tok_gpu is not None
+                    and tot_gpu_buf is not None
+                    and idx_m_v2 is not None
+                    and q_lens is not None
+                    and isinstance(q_lens, torch.Tensor)
+                    and num_sampled is not None
+                    and idx_m_v2.get_device() == cuda_idx
+                    and idx_m_v2.ndim == 1
+                    and idx_m_v2.stride(0) == 1
+                    and idx_m_v2.numel() >= num_reqs
+                    and q_lens.get_device() == cuda_idx
+                    and q_lens.ndim == 1
+                    and q_lens.stride(0) == 1
+                    and q_lens.numel() > num_reqs
+                    and num_sampled.get_device() == cuda_idx
+                    and num_sampled.ndim == 1
+                    and num_sampled.stride(0) == 1
+                    and num_sampled.numel() >= num_reqs
+                    and (
+                        num_rejected is None
+                        or (
+                            num_rejected.get_device() == cuda_idx
+                            and num_rejected.ndim == 1
+                            and num_rejected.stride(0) == 1
+                            and num_rejected.numel() >= num_reqs
+                        )
+                    )
+                    and all_tok_gpu.get_device() == cuda_idx
+                    and all_tok_gpu.ndim == 2
+                    and all_tok_gpu.shape[0] > 0
+                    and all_tok_gpu.shape[1] > 0
+                    and tot_gpu_buf.get_device() == cuda_idx
+                    and tot_gpu_buf.ndim == 1
+                    and tot_gpu_buf.stride(0) == 1
+                    and tot_gpu_buf.shape[0] > 0
+                    and last_hidden_states.get_device() == cuda_idx
+                ):
+                    hs_d = int(multi_tap.hidden_size) if has_multi_tap else int(last_hidden_states.shape[-1])
+                    if last_hidden_states.ndim == 2 and last_hidden_states.shape[1] == hs_d:
+                        hs_2d = last_hidden_states
+                    else:
+                        hs_2d = last_hidden_states.detach().reshape(-1, hs_d)
+                    tap_ok = (
+                        not has_multi_tap
+                        or (
+                            multi_tap.buffers.get_device() == cuda_idx
+                            and multi_tap.buffers.stride(2) == 1
+                            and multi_tap.buffers.shape[0] >= multi_tap.num_taps
+                            and multi_tap.buffers.shape[2] == hs_d
+                            and multi_tap.max_tokens > 0
+                        )
+                    )
+                    if hs_d > 0 and hs_2d.stride(1) == 1 and tap_ok:
+                        num_taps_k = int(multi_tap.num_taps) if has_multi_tap else 1
+                        has_rej_k = num_rejected is not None and num_rejected.numel() >= num_reqs
+                        all_acc_h_k = bool(self.runtime_v2_all_accepted_hidden)
+                        k_h_rows = k_win if all_acc_h_k else 1
+                        n_obs_rows = num_reqs * k_h_rows
+                        n_h_rows = n_obs_rows + (num_reqs if has_rej_k else 0)
+                        eff_d = num_taps_k * hs_d
+                        out_h_dtype = multi_tap.dtype if has_multi_tap else hs_2d.dtype
+
+                        scr = self._v2_triton_scratch
+                        need_comm = num_reqs * k_win
+                        reallocated = False
+                        s_comm = scr.get("comm")
+                        if s_comm is None or s_comm.shape[0] < need_comm or s_comm.get_device() != cuda_idx:
+                            cap_c = max(need_comm, 64)
+                            s_comm = torch.empty((cap_c,), dtype=torch.int32, device=last_hidden_states.device)
+                            scr["comm"] = s_comm
+                            reallocated = True
+                        s_nrej = scr.get("nrej")
+                        if s_nrej is None or s_nrej.shape[0] < num_reqs or s_nrej.get_device() != cuda_idx:
+                            cap_b = max(num_reqs, 32)
+                            dev_cur = last_hidden_states.device
+                            s_nrej = torch.empty((cap_b,), dtype=torch.int32, device=dev_cur)
+                            s_acc = torch.empty((cap_b,), dtype=torch.float32, device=dev_cur)
+                            s_tot = torch.empty((cap_b,), dtype=torch.int64, device=dev_cur)
+                            s_ns = torch.empty((cap_b,), dtype=torch.int64, device=dev_cur)
+                            scr["nrej"] = s_nrej
+                            scr["acc"] = s_acc
+                            scr["tot"] = s_tot
+                            scr["ns"] = s_ns
+                            reallocated = True
+                        else:
+                            s_acc = scr["acc"]
+                            s_tot = scr["tot"]
+                            s_ns = scr["ns"]
+                        s_h = scr.get("h_all")
+                        if (
+                            s_h is None
+                            or s_h.shape[0] < n_h_rows
+                            or s_h.shape[1] != eff_d
+                            or s_h.dtype != out_h_dtype
+                            or s_h.get_device() != cuda_idx
+                        ):
+                            cap_hr = max(n_h_rows, 8)
+                            s_h = torch.empty((cap_hr, eff_d), dtype=out_h_dtype, device=last_hidden_states.device)
+                            scr["h_all"] = s_h
+                            reallocated = True
+                        if reallocated:
+                            scr.pop("views", None)
+
+                        n_stored_k = min(n_hs_v2, int(multi_tap.max_tokens)) if has_multi_tap else n_hs_v2
+                        tail_off_k = max(0, n_hs_v2 - n_stored_k) if has_multi_tap else 0
+                        k_win_pow2 = 1
+                        while k_win_pow2 < k_win:
+                            k_win_pow2 <<= 1
+                        block_d = 512 if hs_d >= 512 else (256 if hs_d >= 256 else (128 if hs_d >= 128 else 64))
+                        n_d_blks = (hs_d + block_d - 1) // block_d
+                        tap_buf_arg = multi_tap.buffers if has_multi_tap else hs_2d
+                        s_tap_m = int(multi_tap.buffers.stride(0)) if has_multi_tap else 0
+                        s_tap_r = int(multi_tap.buffers.stride(1)) if has_multi_tap else 0
+                        max_reqs_m1 = min(int(all_tok_gpu.shape[0]), int(tot_gpu_buf.shape[0])) - 1
+                        nr_arg = num_rejected if has_rej_k else q_lens
+
+                        tk_cache = self._v2_triton_kernels
+                        tk_key = (
+                            cuda_idx,
+                            idx_m_v2.dtype,
+                            q_lens.dtype,
+                            num_sampled.dtype,
+                            nr_arg.dtype,
+                            all_tok_gpu.dtype,
+                            tot_gpu_buf.dtype,
+                            tap_buf_arg.dtype,
+                            hs_2d.dtype,
+                            out_h_dtype,
+                            num_taps_k,
+                            has_rej_k,
+                            all_acc_h_k,
+                            k_win_pow2,
+                            block_d,
+                        )
+                        ck_entry = tk_cache.get(tk_key)
+                        if ck_entry is not None and _get_cuda_raw_stream is not None:
+                            ck_run, ck_fn, ck_meta = ck_entry
+                            ck_run(
+                                n_h_rows,
+                                n_d_blks,
+                                1,
+                                _get_cuda_raw_stream(cuda_idx),
+                                ck_fn,
+                                ck_meta,
+                                None,
+                                None,
+                                None,
+                                idx_m_v2,
+                                q_lens,
+                                num_sampled,
+                                nr_arg,
+                                all_tok_gpu,
+                                tot_gpu_buf,
+                                tap_buf_arg,
+                                hs_2d,
+                                s_comm,
+                                s_nrej,
+                                s_acc,
+                                s_tot,
+                                s_ns,
+                                s_h,
+                                num_reqs,
+                                k_win,
+                                k_h_rows,
+                                max_reqs_m1,
+                                int(all_tok_gpu.shape[1]) - 1,
+                                max(0, n_hs_v2 - 1),
+                                n_stored_k,
+                                tail_off_k,
+                                hs_d,
+                                int(all_tok_gpu.stride(0)),
+                                int(all_tok_gpu.stride(1)),
+                                s_tap_m,
+                                s_tap_r,
+                                int(hs_2d.stride(0)),
+                                eff_d,
+                            )
+                        else:
+                            ck = _triton_v2_pre_obs_gather_kernel[(n_h_rows, n_d_blks)](
+                                idx_m_v2,
+                                q_lens,
+                                num_sampled,
+                                nr_arg,
+                                all_tok_gpu,
+                                tot_gpu_buf,
+                                tap_buf_arg,
+                                hs_2d,
+                                s_comm,
+                                s_nrej,
+                                s_acc,
+                                s_tot,
+                                s_ns,
+                                s_h,
+                                num_reqs,
+                                k_win,
+                                k_h_rows,
+                                max_reqs_m1,
+                                int(all_tok_gpu.shape[1]) - 1,
+                                max(0, n_hs_v2 - 1),
+                                n_stored_k,
+                                tail_off_k,
+                                hs_d,
+                                int(all_tok_gpu.stride(0)),
+                                int(all_tok_gpu.stride(1)),
+                                s_tap_m,
+                                s_tap_r,
+                                int(hs_2d.stride(0)),
+                                eff_d,
+                                NUM_TAPS=num_taps_k,
+                                HAS_REJ=has_rej_k,
+                                ALL_ACC_H=all_acc_h_k,
+                                K_WIN_POW2=k_win_pow2,
+                                BLOCK_D=block_d,
+                            )
+                            if (
+                                _get_cuda_raw_stream is not None
+                                and hasattr(ck, "run")
+                                and hasattr(ck, "function")
+                                and hasattr(ck, "packed_metadata")
+                            ):
+                                if len(tk_cache) >= 64:
+                                    tk_cache.clear()
+                                tk_cache[tk_key] = (ck.run, ck.function, ck.packed_metadata)
+
+                        views_cache = scr.get("views")
+                        if views_cache is None:
+                            views_cache = {}
+                            scr["views"] = views_cache
+                        v_key = (num_reqs, k_win, all_acc_h_k, has_rej_k)
+                        v_entry = views_cache.get(v_key)
+                        if v_entry is None:
+                            if len(views_cache) >= 32:
+                                views_cache.clear()
+                            v_comm = s_comm[:need_comm].view(num_reqs, k_win)
+                            v_tot = s_tot[:num_reqs]
+                            v_ns = s_ns[:num_reqs]
+                            v_h_obs = (
+                                s_h[:n_obs_rows].view(num_reqs, k_win, eff_d) if all_acc_h_k else s_h[:num_reqs]
+                            )
+                            if has_rej_k:
+                                v_nrej = s_nrej[:num_reqs]
+                                v_h_rej = s_h[n_obs_rows : n_obs_rows + num_reqs]
+                                v_acc = s_acc[:num_reqs]
+                            else:
+                                v_nrej = None
+                                v_h_rej = None
+                                v_acc = None
+                            v_entry = (v_comm, v_tot, v_ns, v_h_obs, v_nrej, v_h_rej, v_acc)
+                            views_cache[v_key] = v_entry
+                        committed_v2, tot_g_v2, n_samp_v2, h_obs, v_nrej_e, v_h_rej_e, v_acc_e = v_entry
+                        if not all_acc_h_k:
+                            h_front = h_obs
+                        if has_rej_k:
+                            num_rej_eff = v_nrej_e
+                            h_rej_v2 = v_h_rej_e
+                            if not was_bypass:
+                                acc_mask_v2 = v_acc_e
+                        if debug_v2:
+                            toks_front = committed_v2[:, 0]
+                            if h_front is None:
+                                h_front = h_obs[:, -1, :] if (h_obs is not None and h_obs.ndim == 3) else h_obs
+                        self._v2_pre_obs_fast_calls += 1
+                        used_pre_obs_fast = True
+
+                # Non-Triton CUDA-graph fallback (preserves full keying + device index + tail-gather parity)
+                if (
+                    not used_pre_obs_fast
+                    and not _HAS_TRITON
+                    and cuda_idx is not None
+                    and rt_now.cfg.enable_cuda_graphs
+                    and not torch.cuda.is_current_stream_capturing()
+                    and num_reqs <= int(rt_now.cfg.max_draft_batch)
+                    and all_tok_gpu is not None
+                    and tot_gpu_buf is not None
+                    and idx_m_v2 is not None
+                    and idx_m_v2.numel() >= num_reqs
+                    and q_lens is not None
+                    and isinstance(q_lens, torch.Tensor)
+                    and q_lens.is_cuda
+                    and q_lens.device.index == cuda_idx
+                    and len(q_lens) > num_reqs
+                    and num_sampled is not None
+                    and num_sampled.is_cuda
+                    and num_sampled.device.index == cuda_idx
+                    and num_sampled.numel() >= num_reqs
+                    and (
+                        num_rejected is None
+                        or (num_rejected.is_cuda and num_rejected.device.index == cuda_idx and num_rejected.numel() >= num_reqs)
+                    )
+                    and all_tok_gpu.is_cuda
+                    and all_tok_gpu.device.index == cuda_idx
+                    and tot_gpu_buf.is_cuda
+                    and tot_gpu_buf.device.index == cuda_idx
+                    and (not has_hidden_v2 or (last_hidden_states.is_cuda and last_hidden_states.device.index == cuda_idx))
+                ):
+                    im_v2 = idx_m_v2[:num_reqs].to(device=self.device, dtype=torch.long)
+                    has_rej_cg = num_rejected is not None and num_rejected.numel() >= num_reqs
+                    B_pre = rt_now._select_bucket(num_reqs)
+                    cg_pool_pre = self._v2_pre_obs_cg_pool
+                    pre_key = (
+                        int(B_pre),
+                        int(k_win),
+                        bool(has_rej_cg),
+                        int(all_tok_gpu.data_ptr()),
+                        tuple(all_tok_gpu.shape),
+                        tuple(all_tok_gpu.stride()),
+                        all_tok_gpu.dtype,
+                        int(tot_gpu_buf.data_ptr()),
+                        tuple(tot_gpu_buf.shape),
+                        tuple(tot_gpu_buf.stride()),
+                        tot_gpu_buf.dtype,
+                    )
+                    pre_entry = cg_pool_pre.get(pre_key)
+                    if pre_entry is not None and (
+                        pre_entry["tok_ref"]() is not all_tok_gpu or pre_entry["tot_ref"]() is not tot_gpu_buf
+                    ):
+                        cg_pool_pre.pop(pre_key, None)
+                        pre_entry = None
+                    if pre_entry is None:
+                        if len(cg_pool_pre) >= 32:
+                            cg_pool_pre.clear()
+                        if rt_now.trainer is not None:
+                            rt_now.trainer.wait_idle()
+                        dev = last_hidden_states.device
+                        max_tok_col = int(all_tok_gpu.shape[1]) - 1
+                        with torch.inference_mode(False):
+                            with torch.no_grad():
+                                cg_im = torch.zeros((B_pre,), device=dev, dtype=torch.long)
+                                cg_ql = torch.zeros((B_pre + 1,), device=dev, dtype=torch.long)
+                                cg_ns = torch.zeros((B_pre,), device=dev, dtype=torch.long)
+                                cg_nr = torch.zeros((B_pre,), device=dev, dtype=torch.long) if has_rej_cg else None
+                                cg_max_row = torch.zeros((1,), device=dev, dtype=torch.long)
+                                cg_offs = torch.arange(k_win, device=dev, dtype=torch.long).unsqueeze(0)
+
+                                def _pre_obs_body():
+                                    mr = cg_max_row[0].clamp(min=0)
+                                    q_ends = (cg_ql[1:] - 1).clamp(min=0).minimum(mr)
+                                    if cg_nr is not None:
+                                        nrej_c = cg_nr.clamp(min=0)
+                                        f_idx = (q_ends - nrej_c).clamp(min=0).minimum(mr)
+                                        r_idx = torch.minimum(f_idx + 1, q_ends)
+                                        nrej_e = ((nrej_c > 0) & (r_idx > f_idx)).to(dtype=torch.int32)
+                                        n_acc_f = (cg_ns.to(dtype=torch.float32) - 1.0).clamp(min=0.0)
+                                        n_rej_f = nrej_c.to(dtype=torch.float32)
+                                        n_prop_f = n_acc_f + n_rej_f
+                                        a_mask = torch.where(
+                                            n_prop_f > 0.0,
+                                            (n_acc_f / n_prop_f.clamp(min=1.0)).clamp(0.0, 1.0),
+                                            torch.full_like(n_prop_f, -1.0),
+                                        )
+                                    else:
+                                        f_idx = q_ends
+                                        r_idx = None
+                                        nrej_e = None
+                                        a_mask = None
+                                    tot_g = tot_gpu_buf[cg_im].to(dtype=torch.long)
+                                    ns_c = cg_ns.clamp(0, k_win)
+                                    st_p = (tot_g - ns_c).clamp(min=0)
+                                    pos_t = (st_p.unsqueeze(1) + cg_offs).clamp(0, max_tok_col)
+                                    raw_b = all_tok_gpu[cg_im.unsqueeze(1), pos_t].to(torch.int32)
+                                    comm = torch.where(cg_offs < ns_c.unsqueeze(1), raw_b, -1)
+                                    h_st = torch.maximum(cg_ql[:B_pre], f_idx - ns_c.clamp(min=1) + 1)
+                                    h_p = (h_st.unsqueeze(1) + cg_offs).clamp(min=0).minimum(mr).reshape(-1)
+                                    return f_idx, r_idx, nrej_e, a_mask, tot_g, ns_c, comm, h_p
+
+                                _ = _pre_obs_body()
+                                g_pre = torch.cuda.CUDAGraph()
+                                with torch.cuda.graph(g_pre, pool=rt_now._cg_mem_pool):
+                                    out_f, out_r, out_ne, out_am, out_tg, out_ns, out_comm, out_hp = _pre_obs_body()
+                        pre_entry = {
+                            "graph": g_pre,
+                            "tok_ref": weakref.ref(all_tok_gpu),
+                            "tot_ref": weakref.ref(tot_gpu_buf),
+                            "im": cg_im,
+                            "ql": cg_ql,
+                            "ns": cg_ns,
+                            "nr": cg_nr,
+                            "max_row": cg_max_row,
+                            "offs": cg_offs,
+                            "front_idx": out_f,
+                            "rej_idx": out_r,
+                            "num_rej_eff": out_ne,
+                            "acc_mask": out_am,
+                            "tot_g": out_tg,
+                            "n_samp": out_ns,
+                            "committed": out_comm,
+                            "h_pos": out_hp,
+                        }
+                        cg_pool_pre[pre_key] = pre_entry
+
+                    max_row_hs = max(0, n_hs_v2 - 1)
+                    pre_entry["im"][:num_reqs].copy_(im_v2)
+                    pre_entry["ql"][: num_reqs + 1].copy_(q_lens[: num_reqs + 1])
+                    pre_entry["ns"][:num_reqs].copy_(num_sampled[:num_reqs])
+                    if has_rej_cg and pre_entry["nr"] is not None:
+                        pre_entry["nr"][:num_reqs].copy_(num_rejected[:num_reqs])
+                    if num_reqs < B_pre:
+                        pre_entry["im"][num_reqs:].zero_()
+                        pre_entry["ql"][num_reqs + 1 :].zero_()
+                        pre_entry["ns"][num_reqs:].zero_()
+                        if has_rej_cg and pre_entry["nr"] is not None:
+                            pre_entry["nr"][num_reqs:].zero_()
+                    pre_entry["max_row"].fill_(max_row_hs)
+                    pre_entry["graph"].replay()
+
+                    front_idx = pre_entry["front_idx"][:num_reqs]
+                    tot_g_v2 = pre_entry["tot_g"][:num_reqs]
+                    n_samp_v2 = pre_entry["n_samp"][:num_reqs]
+                    committed_v2 = pre_entry["committed"][:num_reqs]
+                    if has_rej_cg:
+                        rej_idx_cg = pre_entry["rej_idx"][:num_reqs]
+                        if not was_bypass:
+                            acc_mask_v2 = pre_entry["acc_mask"][:num_reqs]
+                        if has_hidden_v2:
+                            num_rej_eff = pre_entry["num_rej_eff"][:num_reqs]
+                            if has_multi_tap:
+                                h_rej_v2 = _gather_multitap_rows_eager(
+                                    multi_tap, last_hidden_states, rej_idx_cg, total_tokens=n_hs_v2
+                                )
+                            else:
+                                h_rej_v2 = last_hidden_states.index_select(0, rej_idx_cg)
+                    if has_hidden_v2:
+                        if self.runtime_v2_all_accepted_hidden:
+                            h_pos_flat = pre_entry["h_pos"][: num_reqs * k_win]
+                            if has_multi_tap:
+                                g_h = _gather_multitap_rows_eager(
+                                    multi_tap, last_hidden_states, h_pos_flat, total_tokens=n_hs_v2
+                                )
+                                if g_h is not None:
+                                    h_obs = g_h.view(num_reqs, k_win, g_h.shape[-1])
+                                else:
+                                    h_front = _gather_multitap_rows_eager(
+                                        multi_tap, last_hidden_states, front_idx, total_tokens=n_hs_v2
+                                    )
+                                    h_obs = h_front
+                            else:
+                                h_obs = last_hidden_states.index_select(0, h_pos_flat).view(
+                                    num_reqs, k_win, last_hidden_states.shape[-1]
+                                )
+                        else:
+                            if has_multi_tap:
+                                h_front = _gather_multitap_rows_eager(
+                                    multi_tap, last_hidden_states, front_idx, total_tokens=n_hs_v2
+                                )
+                            else:
+                                h_front = last_hidden_states.index_select(0, front_idx)
+                            h_obs = h_front
+                    if debug_v2:
+                        toks_front = committed_v2[:, 0]
+                        if h_front is None and has_hidden_v2:
+                            h_front = (
+                                _gather_multitap_rows_eager(
+                                    multi_tap, last_hidden_states, front_idx, total_tokens=n_hs_v2
+                                )
+                                if has_multi_tap
+                                else last_hidden_states.index_select(0, front_idx)
+                            )
+                    self._v2_pre_obs_fast_calls += 1
+                    used_pre_obs_fast = True
+
+                # Eager PyTorch fallback (CPU, enable_cuda_graphs=False, mixed CPU/CUDA tensors, or req_states=None)
+                if not used_pre_obs_fast:
+                    im_v2 = (
+                        idx_m_v2[:num_reqs].to(device=self.device, dtype=torch.long)
+                        if (idx_m_v2 is not None and idx_m_v2.numel() >= num_reqs)
+                        else None
+                    )
+                    if has_hidden_v2:
+                        ref_dev = multi_tap.buffers.device if has_multi_tap else last_hidden_states.device
+                        max_row_hs = n_hs_v2 - 1
+                        if q_lens is not None and len(q_lens) > num_reqs:
+                            q_ends_hs = (q_lens[1 : num_reqs + 1].to(device=ref_dev, dtype=torch.long) - 1).clamp(
+                                0, max(0, max_row_hs)
+                            )
+                            front_idx = q_ends_hs
+                            if num_rejected is not None and num_rejected.numel() >= num_reqs:
+                                nrej_t = num_rejected[:num_reqs].to(device=ref_dev, dtype=torch.long).clamp(min=0)
+                                front_idx = (q_ends_hs - nrej_t).clamp(0, max(0, max_row_hs))
+                                # DASH rejected-position hidden carry: first rejected draft sits at front_idx + 1 <= q_ends_hs
+                                rej_idx = torch.minimum(front_idx + 1, q_ends_hs)
+                                has_distinct_rej = (nrej_t > 0) & (rej_idx > front_idx)
+                                num_rej_eff = has_distinct_rej.to(dtype=torch.int32)
+                                if has_multi_tap:
+                                    h_rej_v2 = _gather_multitap_rows_eager(
+                                        multi_tap, last_hidden_states, rej_idx, total_tokens=n_hs_v2
+                                    )
+                                else:
+                                    h_rej_v2 = last_hidden_states.index_select(0, rej_idx)
+                            if has_multi_tap:
+                                h_front = _gather_multitap_rows_eager(
+                                    multi_tap, last_hidden_states, front_idx, total_tokens=n_hs_v2
+                                )
+                            else:
+                                h_front = last_hidden_states.index_select(0, front_idx)
+                        else:
+                            if has_multi_tap:
+                                idx_0 = torch.arange(num_reqs, device=ref_dev, dtype=torch.long)
+                                h_front = _gather_multitap_rows_eager(
+                                    multi_tap, last_hidden_states, idx_0, total_tokens=n_hs_v2
+                                )
+                            else:
+                                h_front = last_hidden_states[:num_reqs]
+
+                    if last_sampled is not None and im_v2 is not None:
+                        toks_front = (
+                            last_sampled[im_v2, -1] if last_sampled.ndim > 1 else last_sampled[im_v2]
+                        ).to(torch.int32)
+                    elif last_sampled is not None:
+                        toks_front = (
+                            last_sampled[:num_reqs, -1] if last_sampled.ndim > 1 else last_sampled[:num_reqs]
+                        ).to(torch.int32)
+                    else:
+                        toks_front = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
+
+                    committed_v2 = toks_front.unsqueeze(1)  # default [B, 1]
+                    h_obs = h_front
+
                 if self.req_states is not None:
-                    idx_np_v2 = getattr(input_batch, "idx_mapping_np", None)
-                    all_tok_gpu = self.req_states.all_token_ids.gpu
-                    tot_np = getattr(self.req_states.total_len, "np", None)
-                    tot_gpu_buf = getattr(self.req_states.total_len, "gpu", None)
-                    warmed_rids = getattr(self, "_v2_warmed_rids", None)
-                    if warmed_rids is None:
-                        warmed_rids = set()
-                        self._v2_warmed_rids = warmed_rids
+                    warmed_rids = self._v2_warmed_rids
                     # Pure-GPU zero-sync gather of exact [B, 1 + k_eff] newly sampled burst (right-padded with -1)
                     # P0: Do NOT clamp `0 -> 1`: mid-chunked-prefill rows (`num_sampled == 0`) produce ALL `-1`!
-                    n_samp_v2: torch.Tensor | None = None
-                    tot_g_v2: torch.Tensor | None = None
-                    if im_v2 is not None and tot_gpu_buf is not None and num_sampled is not None and num_sampled.numel() >= num_reqs:
-                        k_win = min(max_k, max(1, k_steps)) + 1
+                    if (
+                        (not used_pre_obs_fast)
+                        and im_v2 is not None
+                        and all_tok_gpu is not None
+                        and tot_gpu_buf is not None
+                        and num_sampled is not None
+                        and num_sampled.numel() >= num_reqs
+                    ):
                         tot_g_v2 = tot_gpu_buf[im_v2].to(device=self.device, dtype=torch.long)
                         n_samp_v2 = num_sampled[:num_reqs].to(device=self.device, dtype=torch.long).clamp(0, k_win)
                         starts = (tot_g_v2 - n_samp_v2).clamp(min=0)
                         offs_cache = getattr(self, "_v2_offs_cache", None)
-                        if offs_cache is None or offs_cache.shape[1] < k_win or offs_cache.device != self.device:
+                        if offs_cache is None or offs_cache.shape[1] < k_win or not _devices_compatible(offs_cache.device, self.device):
                             offs_cache = torch.arange(max(k_win, max_k + 1), device=self.device, dtype=torch.long).unsqueeze(0)
                             self._v2_offs_cache = offs_cache
                         offs = offs_cache[:, :k_win]
@@ -5642,56 +6475,60 @@ def _make_base_speculator_subclass() -> type:
                         # Pure-GPU all-accepted hidden gather `[B, k_win, eff_D]` aligned 1-to-1 with `committed_v2`
                         if (
                             self.runtime_v2_all_accepted_hidden
-                            and (h_source is not None or use_tail_gather)
+                            and has_hidden_v2
                             and front_idx is not None
                             and q_lens is not None
                             and len(q_lens) > num_reqs
                         ):
-                            ref_dev = h_source.device if h_source is not None else last_hidden_states.device
+                            ref_dev = multi_tap.buffers.device if has_multi_tap else last_hidden_states.device
                             q_starts = q_lens[:num_reqs].to(device=ref_dev, dtype=torch.long)
                             h_starts = torch.maximum(q_starts, front_idx - n_samp_v2.clamp(min=1).to(device=ref_dev) + 1)
-                            max_h_row = (h_source.shape[0] if h_source is not None else n_hs_v2) - 1
-                            h_pos = (h_starts.unsqueeze(1) + offs.to(device=ref_dev)).clamp(0, max(0, max_h_row))
-                            if h_source is not None:
-                                h_obs = h_source.index_select(0, h_pos.reshape(-1)).view(num_reqs, k_win, h_source.shape[1])
-                            elif self._v2_multi_tap is not None:
-                                g_h = self._v2_multi_tap.gather_tapped_hidden(
-                                    h_pos.reshape(-1),
-                                    total_tokens=n_hs_v2,
-                                    fallback_last_hidden=last_hidden_states,
+                            h_pos = (h_starts.unsqueeze(1) + offs.to(device=ref_dev)).clamp(0, max(0, n_hs_v2 - 1))
+                            if has_multi_tap:
+                                g_h = _gather_multitap_rows_eager(
+                                    multi_tap, last_hidden_states, h_pos.reshape(-1), total_tokens=n_hs_v2
                                 )
                                 if g_h is not None:
                                     h_obs = g_h.view(num_reqs, k_win, g_h.shape[-1])
+                            else:
+                                h_obs = last_hidden_states.index_select(0, h_pos.reshape(-1)).view(
+                                    num_reqs, k_win, last_hidden_states.shape[-1]
+                                )
                     # Cold-slot prompt warmup (fires ONCE per new req_id ONLY once `has_frontier[b_i]` is True!)
-                    new_b_indices = [
-                        b_i
-                        for b_i, rid in enumerate(req_ids_v2)
-                        if rid not in warmed_rids and (has_frontier_v2 is None or has_frontier_v2[b_i])
-                    ]
+                    if num_reqs == 1 and req_ids_v2[0] in warmed_rids:
+                        new_b_indices: list[int] | None = None
+                    else:
+                        new_b_indices = [
+                            b_i
+                            for b_i, rid in enumerate(req_ids_v2)
+                            if rid not in warmed_rids and (has_frontier_v2 is None or has_frontier_v2[b_i])
+                        ] or None
                     if new_b_indices:
+                        tot_np = getattr(self.req_states.total_len, "np", None)
                         pref_buf = getattr(getattr(self.req_states, "prefill_len", None), "np", None)
                         need_gpu_ridx = idx_np_v2 is None or len(idx_np_v2) < num_reqs
+                        if need_gpu_ridx and im_v2 is None and idx_m_v2 is not None and idx_m_v2.numel() >= num_reqs:
+                            im_v2 = idx_m_v2[:num_reqs].to(device=self.device, dtype=torch.long)
                         im_list = im_v2.tolist() if (need_gpu_ridx and im_v2 is not None) else None
                         need_gpu_pre = (tot_np is None) and (pref_buf is None)
                         tot_g_list = tot_g_v2.tolist() if (need_gpu_pre and tot_g_v2 is not None) else None
                         ns_list = n_samp_v2.tolist() if (need_gpu_pre and n_samp_v2 is not None) else None
+                        can_slice_prompt_h = has_hidden_v2 and (
+                            not has_multi_tap or n_hs_v2 <= int(multi_tap.max_tokens)
+                        )
                         q_lens_list = (
                             q_lens[: num_reqs + 1].tolist()
-                            if (h_source is not None and q_lens is not None and len(q_lens) > num_reqs)
+                            if (can_slice_prompt_h and q_lens is not None and len(q_lens) > num_reqs)
                             else None
                         )
                         ctx_cap_w = (
-                            int(self._v2_shim.runtime.slot_ctx_ring.shape[1])
-                            if self._v2_shim.runtime.slot_ctx_ring is not None
-                            else 64
+                            int(rt_now.slot_ctx_ring.shape[1]) if rt_now.slot_ctx_ring is not None else 64
                         )
                         far_cap_w = (
-                            int(self._v2_shim.runtime.slot_far_ring.shape[1])
-                            if self._v2_shim.runtime.slot_far_ring is not None
-                            else 64
+                            int(rt_now.slot_far_ring.shape[1]) if rt_now.slot_far_ring is not None else 64
                         )
                         prefill_h_cap = max(
-                            int(self._v2_shim.runtime.cfg.prompt_s2_warmup_tokens),
+                            int(rt_now.cfg.prompt_s2_warmup_tokens),
                             ctx_cap_w + far_cap_w,
                         )
                         for b_i in new_b_indices:
@@ -5712,27 +6549,32 @@ def _make_base_speculator_subclass() -> type:
                                 pre_len = max(0, int(tot_g_list[b_i]) - int(ns_list[b_i]))
                             elif pre_len <= 0 and tot_g_v2 is not None and n_samp_v2 is not None:
                                 pre_len = max(0, int(tot_g_v2[b_i].item()) - int(n_samp_v2[b_i].item()))
-                            if pre_len > 0:
+                            if pre_len > 0 and all_tok_gpu is not None:
                                 if prompt_by_req is None:
                                     prompt_by_req = {}
                                 prompt_by_req[rid] = all_tok_gpu[r_idx, :pre_len]
-                                if h_source is not None and q_lens_list is not None:
+                                if can_slice_prompt_h and q_lens_list is not None:
                                     q0, q1 = int(q_lens_list[b_i]), int(q_lens_list[b_i + 1])
-                                    if q1 - q0 > 1 and q1 <= h_source.shape[0]:
-                                        # Full bounded prefill hidden slice for Turn-0 Ridge warm-start + Two-Scale Salient-Far-64
-                                        h_tail = h_source[max(q0, q1 - 1 - prefill_h_cap) : q1 - 1]
-                                        if h_tail.shape[0] > 0:
-                                            if prompt_hiddens_by_req is None:
-                                                prompt_hiddens_by_req = {}
-                                            prompt_hiddens_by_req[rid] = h_tail
+                                    if q1 - q0 > 1 and q1 <= n_hs_v2:
+                                        h_lo = max(q0, q1 - 1 - prefill_h_cap)
+                                        h_hi = q1 - 1
+                                        if h_hi > h_lo:
+                                            h_tail = (
+                                                _slice_multitap_range_eager(
+                                                    multi_tap, last_hidden_states, h_lo, h_hi, total_tokens=n_hs_v2
+                                                )
+                                                if has_multi_tap
+                                                else last_hidden_states[h_lo:h_hi]
+                                            )
+                                            if h_tail is not None and h_tail.shape[0] > 0:
+                                                if prompt_hiddens_by_req is None:
+                                                    prompt_hiddens_by_req = {}
+                                                prompt_hiddens_by_req[rid] = h_tail
                 else:
                     # Lightweight turn-0 prompt warmup when `req_states` is absent but `input_batch` supplies prompt tokens
                     pt_map = getattr(input_batch, "prompt_tokens_by_req", None)
                     in_ids_fb = getattr(input_batch, "input_ids", None)
-                    warmed_rids = getattr(self, "_v2_warmed_rids", None)
-                    if warmed_rids is None:
-                        warmed_rids = set()
-                        self._v2_warmed_rids = warmed_rids
+                    warmed_rids = self._v2_warmed_rids
                     new_fb = [
                         b_i
                         for b_i, rid in enumerate(req_ids_v2)
@@ -5743,6 +6585,9 @@ def _make_base_speculator_subclass() -> type:
                             q_lens[: num_reqs + 1].tolist()
                             if (q_lens is not None and len(q_lens) > num_reqs)
                             else None
+                        )
+                        can_slice_prompt_h = has_hidden_v2 and (
+                            not has_multi_tap or n_hs_v2 <= int(multi_tap.max_tokens)
                         )
                         prefill_h_cap = max(int(rt_now.cfg.prompt_s2_warmup_tokens), 128)
                         for b_i in new_fb:
@@ -5758,19 +6603,27 @@ def _make_base_speculator_subclass() -> type:
                                     if prompt_by_req is None:
                                         prompt_by_req = {}
                                     prompt_by_req[rid] = in_ids_fb[q0:q1]
-                            if h_source is not None and q_lens_list is not None:
+                            if can_slice_prompt_h and q_lens_list is not None:
                                 q0, q1 = int(q_lens_list[b_i]), int(q_lens_list[b_i + 1])
-                                if q1 - q0 > 1 and q1 <= h_source.shape[0]:
-                                    h_tail = h_source[max(q0, q1 - 1 - prefill_h_cap) : q1 - 1]
-                                    if h_tail.shape[0] > 0:
-                                        if prompt_hiddens_by_req is None:
-                                            prompt_hiddens_by_req = {}
-                                        prompt_hiddens_by_req[rid] = h_tail
+                                if q1 - q0 > 1 and q1 <= n_hs_v2:
+                                    h_lo = max(q0, q1 - 1 - prefill_h_cap)
+                                    h_hi = q1 - 1
+                                    if h_hi > h_lo:
+                                        h_tail = (
+                                            _slice_multitap_range_eager(
+                                                multi_tap, last_hidden_states, h_lo, h_hi, total_tokens=n_hs_v2
+                                            )
+                                            if has_multi_tap
+                                            else last_hidden_states[h_lo:h_hi]
+                                        )
+                                        if h_tail is not None and h_tail.shape[0] > 0:
+                                            if prompt_hiddens_by_req is None:
+                                                prompt_hiddens_by_req = {}
+                                            prompt_hiddens_by_req[rid] = h_tail
 
-                acc_mask_v2: torch.Tensor | None = None
-                was_bypass = bool(getattr(self, "_v2_last_was_bypass", False))
                 if (
-                    not was_bypass
+                    not used_pre_obs_fast
+                    and not was_bypass
                     and num_sampled is not None
                     and num_rejected is not None
                     and num_sampled.numel() >= num_reqs
@@ -5793,7 +6646,7 @@ def _make_base_speculator_subclass() -> type:
                     self._last_binary_gate_k_per_req = [0] * num_reqs
                     sh_every = int(self.runtime_v2_shadow_observe_every_n)
                     if sh_every > 0 and num_reqs > 0:
-                        sh_ctr = int(getattr(self, "_v2_shadow_ctr", 0)) + 1
+                        sh_ctr = self._v2_shadow_ctr + 1
                         self._v2_shadow_ctr = sh_ctr
                         if (sh_ctr % sh_every) == 0:
                             n_sh = min(max(1, int(self.runtime_v2_shadow_observe_rows)), num_reqs)
@@ -5809,15 +6662,15 @@ def _make_base_speculator_subclass() -> type:
                                 rejected_hidden_states=h_rej_v2[:n_sh] if h_rej_v2 is not None else None,
                                 num_rejected=num_rej_eff[:n_sh] if num_rej_eff is not None else None,
                             )
-                    return _fast_k0_return("k_steps_zero")
+                    return self._v2_fast_k0_return(num_reqs, max_k, "k_steps_zero")
 
                 _t_obs0 = time.perf_counter()
-                if os.environ.get("UNISPEC_DEBUG_V2") == "1" and int(getattr(self, "_v2_dbg_n", 0)) < 5:
-                    self._v2_dbg_n = int(getattr(self, "_v2_dbg_n", 0)) + 1
+                if debug_v2 and self._v2_dbg_n < 5:
+                    self._v2_dbg_n += 1
                     print(
-                        f"[V2DBG step={self._v2_dbg_n}] B={num_reqs} k_steps={k_steps} taps={self._v2_multi_tap.num_taps if self._v2_multi_tap is not None else 1} "
+                        f"[V2DBG step={self._v2_dbg_n}] B={num_reqs} k_steps={k_steps} taps={multi_tap.num_taps if multi_tap is not None else 1} "
                         f"h_shape={tuple(h_obs.shape) if h_obs is not None else None} h_front_norm={float(h_front[0].float().norm().item()) if h_front is not None else -1:.2f} "
-                        f"toks_front={toks_front[:2].tolist()} committed_v2={committed_v2[:2].tolist()} "
+                        f"toks_front={toks_front[:2].tolist() if toks_front is not None else None} committed_v2={committed_v2[:2].tolist()} "
                         f"num_samp={num_sampled[:2].tolist() if num_sampled is not None else None} "
                         f"num_rej={num_rejected[:2].tolist() if num_rejected is not None else None} "
                         f"pre_lens={[len(v) for v in (prompt_by_req or {}).values()][:2]} "
@@ -5841,7 +6694,7 @@ def _make_base_speculator_subclass() -> type:
                     self._last_binary_gate_k_per_req = [0] * num_reqs
                     sh_every = int(self.runtime_v2_shadow_observe_every_n)
                     if sh_every > 0 and num_reqs > 0:
-                        sh_ctr = int(getattr(self, "_v2_shadow_ctr", 0)) + 1
+                        sh_ctr = self._v2_shadow_ctr + 1
                         self._v2_shadow_ctr = sh_ctr
                         if (sh_ctr % sh_every) == 0:
                             n_sh = min(max(1, int(self.runtime_v2_shadow_observe_rows)), num_reqs)
@@ -5860,37 +6713,47 @@ def _make_base_speculator_subclass() -> type:
                                 )
                             except Exception:
                                 pass
-                    return _fast_k0_return("roofline_or_batch_bypass")
+                    return self._v2_fast_k0_return(num_reqs, max_k, "roofline_or_batch_bypass")
 
                 # Resolve scalar temperature for DSpruce T>0 exact shortlist sampling (100% zero-sync via host UvaBackedTensor.np!)
                 temp_v2 = 0.0
-                runner_temp_np = getattr(
-                    getattr(getattr(getattr(self, "_runner_ref", None), "sampler", None), "sampling_states", None),
-                    "temperature",
-                    None,
-                )
-                temp_np = getattr(runner_temp_np, "np", None)
-                idx_np_temp = getattr(input_batch, "idx_mapping_np", None)
-                if temp_np is not None and idx_np_temp is not None and len(idx_np_temp) >= num_reqs:
+                runner_ref = self._runner_ref
+                temp_np = None
+                if runner_ref is not None:
+                    sampler_r = getattr(runner_ref, "sampler", None)
+                    if sampler_r is not None:
+                        ss_r = getattr(sampler_r, "sampling_states", None)
+                        if ss_r is not None:
+                            runner_temp_np = getattr(ss_r, "temperature", None)
+                            if runner_temp_np is not None:
+                                temp_np = getattr(runner_temp_np, "np", None)
+                if temp_np is not None and idx_np_v2 is not None and len(idx_np_v2) >= num_reqs:
                     try:
-                        temp_v2 = max(0.0, float(temp_np[idx_np_temp[:num_reqs]].max()))
+                        if num_reqs == 1:
+                            tv = float(temp_np[int(idx_np_v2[0])])
+                        else:
+                            tv = float(temp_np[idx_np_v2[:num_reqs]].max())
+                        temp_v2 = tv if tv > 0.0 else 0.0
                     except Exception:
                         temp_v2 = 0.0
                 elif temperature is not None:
                     if isinstance(temperature, (int, float)):
-                        temp_v2 = max(0.0, float(temperature))
+                        temp_v2 = float(temperature) if temperature > 0.0 else 0.0
                     elif isinstance(temperature, torch.Tensor) and temperature.numel() > 0:
                         if temperature.device.type == "cpu":
-                            if idx_np_temp is not None and len(idx_np_temp) >= num_reqs and temperature.shape[0] > num_reqs:
-                                temp_v2 = max(0.0, float(temperature[idx_np_temp[:num_reqs]].float().max().item()))
+                            if idx_np_v2 is not None and len(idx_np_v2) >= num_reqs and temperature.shape[0] > num_reqs:
+                                tv = float(temperature[int(idx_np_v2[0])]) if num_reqs == 1 else float(temperature[idx_np_v2[:num_reqs]].float().max().item())
                             else:
-                                temp_v2 = max(0.0, float(temperature[:num_reqs].float().max().item()))
+                                tv = float(temperature[0]) if num_reqs == 1 else float(temperature[:num_reqs].float().max().item())
+                            temp_v2 = tv if tv > 0.0 else 0.0
                         elif (
                             rt_now.core is not None
                             and rt_now.core.hot_vocab is not None
                             and not torch.cuda.is_current_stream_capturing()
                             and int(torch.cuda.get_sync_debug_mode()) == 0
                         ):
+                            if im_v2 is None and idx_m_v2 is not None and idx_m_v2.numel() >= num_reqs:
+                                im_v2 = idx_m_v2[:num_reqs].to(device=self.device, dtype=torch.long)
                             if im_v2 is not None and temperature.shape[0] > num_reqs:
                                 temp_v2 = max(0.0, float(temperature[im_v2].float().max().item()))
                             else:
@@ -5946,9 +6809,9 @@ def _make_base_speculator_subclass() -> type:
                     self._last_binary_gate_k_per_req = [0] * num_reqs
                     return torch.full((num_reqs, max_k), -1, dtype=torch.long, device=self.device)
                 _t_prop1 = time.perf_counter()
-                self._v2_prof_calls = int(getattr(self, "_v2_prof_calls", 0)) + 1
-                self._v2_prof_obs_ms = float(getattr(self, "_v2_prof_obs_ms", 0.0)) + (_t_prop0 - _t_obs0) * 1000.0
-                self._v2_prof_prop_ms = float(getattr(self, "_v2_prof_prop_ms", 0.0)) + (_t_prop1 - _t_prop0) * 1000.0
+                self._v2_prof_calls += 1
+                self._v2_prof_obs_ms += (_t_prop0 - _t_obs0) * 1000.0
+                self._v2_prof_prop_ms += (_t_prop1 - _t_prop0) * 1000.0
                 self._v2_last_was_bypass = False
                 # P0: Eliminate per-step GPU `.tolist()` stalls AND stop clamping `-1` abstentions to token `0`!
                 if k_eff_burst is not None:
@@ -5973,7 +6836,7 @@ def _make_base_speculator_subclass() -> type:
                         self._v2_prev_step_k = int(k_steps)
                 else:
                     # Zero-sync CPU gate list whenever any request is mid-chunked-prefill or unallocated
-                    if has_frontier_v2 is not None and not all(has_frontier_v2):
+                    if has_frontier_v2 is not None:
                         self._last_binary_gate_k_per_req = [
                             (int(k_steps) if bool(hf) else 0) for hf in has_frontier_v2
                         ]
@@ -5984,13 +6847,15 @@ def _make_base_speculator_subclass() -> type:
                     self._v2_prev_step_k = int(k_steps)
                 self._v2_prev_step_b = num_reqs
                 # Preserve `-1` abstention sentinels (NEVER turn `-1` into bogus token ID `0`!)
-                out_d = drafts_v2.to(dtype=torch.long)
-                if out_d.shape[1] < max_k:
-                    pad = torch.full((num_reqs, max_k - out_d.shape[1]), -1, dtype=torch.long, device=self.device)
-                    out_d = torch.cat([out_d, pad], dim=1)
-                elif out_d.shape[1] > max_k:
-                    out_d = out_d[:, :max_k]
-                return out_d
+                k_out = int(drafts_v2.shape[1])
+                if k_out == max_k:
+                    return drafts_v2.to(dtype=torch.long)
+                if k_out < max_k:
+                    out_d = torch.full((num_reqs, max_k), -1, dtype=torch.long, device=self.device)
+                    if k_out > 0:
+                        out_d[:, :k_out].copy_(drafts_v2)
+                    return out_d
+                return drafts_v2[:, :max_k].to(dtype=torch.long)
 
             # Auto-clamp to K = 0 whenever stateful SSM/ShortConv/KDA layers lack verified rollback!
             if self._ssm_rollback_unsafe_clamped:
