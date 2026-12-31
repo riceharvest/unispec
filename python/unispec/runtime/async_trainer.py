@@ -20,8 +20,12 @@ from __future__ import annotations
 import atexit
 from collections import OrderedDict
 import copy
+import hashlib
+import json
 import logging
+import math
 import os
+import re
 import threading
 import weakref
 from dataclasses import dataclass
@@ -70,6 +74,9 @@ class ReplayConfig:
     # Scale & duty-cycle options (local -> enterprise B300/B=512+ tuning)
     ctx_replay_cap: int | None = None
     max_train_batch: int = 0  # 0 = unlimited; >0 pauses online training above this batch size
+    train_every_n_steps: int = 0  # 0 = use min_decode_steps_between_trains / small-SM auto cadence; >0 = hard step cadence
+    auto_small_sm_throttle: bool = True
+    small_sm_threshold: int = 48
     min_decode_steps_between_trains: int = 8
     mid_batch_throttle_threshold: int = 8
     mid_batch_throttle_steps: int = 16
@@ -101,6 +108,9 @@ class ReplayConfig:
     buf_h_mode: str = "bf16"
     # P0/P1 Poisoning watchdog & tenant / per-LoRA adapter isolation
     poison_day0_floor: float = 0.08
+    poison_baseline_ratio: float = 0.50
+    poison_catastrophic_floor: float = 0.025
+    poison_min_improvement_margin: float = 0.02
     poison_drop_delta: float = 0.25
     poison_cooldown_steps: int = 64
     max_cached_tenants: int = 16
@@ -404,6 +414,20 @@ class AsyncAdapterTrainer:
         self._sm_paused: bool = False
         self._poison_cooldown_steps: int = 0
         self._alpha_baseline_ema: float | None = None
+        self._alpha_cold_baseline: float | None = None
+        self._alpha_peak_ema: float = 0.0
+        self._last_alpha_ema_cpu: float | None = None
+        self._on_alpha_read: Any = None
+        self._gpu_sm_count: int = 0
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            try:
+                self._gpu_sm_count = int(torch.cuda.get_device_properties(self.device).multi_processor_count)
+            except Exception:
+                self._gpu_sm_count = 0
+        try:
+            self._env_train_every_n: int = max(0, int(os.environ.get("UNISPEC_TRAIN_EVERY_N", "0") or "0"))
+        except Exception:
+            self._env_train_every_n = 0
         self._active_tenant_id: str | None = None
         # True LRU-bounded per-`lora_id` / `(tenant_id, lora_id)` adapter bank (`_tenant_snapshots` alias preserved)
         self._adapter_bank: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -444,10 +468,17 @@ class AsyncAdapterTrainer:
         self._atexit_cb = _atexit_stop
         atexit.register(_atexit_stop)
 
-    def attach_alpha_ema_ref(self, alpha_ema_tensor: torch.Tensor | None, *, enabled: bool = True) -> None:
-        """Attach runtime's GPU `alpha_ema` tensor so the background thread runs live poisoning checks with 0 hot-path sync."""
+    def attach_alpha_ema_ref(
+        self,
+        alpha_ema_tensor: torch.Tensor | None,
+        *,
+        enabled: bool = True,
+        on_alpha_read: Any = None,
+    ) -> None:
+        """Attach runtime's GPU `alpha_ema` tensor so the background thread runs live poisoning checks & HUD updates with 0 hot-path sync."""
         self._poison_alpha_ref = alpha_ema_tensor
         self._poison_check_enabled = bool(enabled)
+        self._on_alpha_read = on_alpha_read
 
     def stop(self) -> None:
         self._stop_worker = True
@@ -948,6 +979,37 @@ class AsyncAdapterTrainer:
         """Pause/resume background training from the Speculate-or-Learn SM controller (`arXiv:2612.00081`)."""
         self._sm_paused = bool(paused)
 
+    def _effective_cadence_and_steps(self, batch_size: int) -> tuple[int, int]:
+        """Compute `(min_decode_steps, steps_to_run)` honoring explicit `train_every_n_steps` / `UNISPEC_TRAIN_EVERY_N`
+        and automatic small-SM GPU throttling (e.g. 36-SM consumer cards) without slowing down unit tests."""
+        steps_to_run = int(self.cfg.train_steps_per_job)
+        explicit_cadence = int(getattr(self.cfg, "train_every_n_steps", 0) or 0)
+        if explicit_cadence <= 0:
+            explicit_cadence = int(getattr(self, "_env_train_every_n", 0) or 0)
+
+        min_steps = max(int(self.cfg.min_decode_steps_between_trains), explicit_cadence)
+        if (
+            explicit_cadence <= 0
+            and bool(getattr(self.cfg, "auto_small_sm_throttle", True))
+            and 0 < int(self._gpu_sm_count) <= int(getattr(self.cfg, "small_sm_threshold", 48))
+            and int(self.cfg.min_decode_steps_between_trains) == 8
+            and int(self.cfg.train_steps_per_job) == 16
+        ):
+            if self._train_steps_done < 120:
+                min_steps = max(min_steps, 16)
+                steps_to_run = min(steps_to_run, 4)
+            else:
+                min_steps = max(min_steps, 32)
+                steps_to_run = min(steps_to_run, 2)
+
+        if self.cfg.cooldown_after_steps > 0 and self._train_steps_done >= self.cfg.cooldown_after_steps:
+            return max(min_steps, int(self.cfg.cooldown_decode_steps)), 1
+        if batch_size >= self.cfg.high_batch_throttle_threshold:
+            return max(min_steps, int(self.cfg.high_batch_throttle_steps)), 1
+        if batch_size >= self.cfg.mid_batch_throttle_threshold:
+            return max(min_steps, int(self.cfg.mid_batch_throttle_steps)), min(steps_to_run, 2)
+        return min_steps, steps_to_run
+
     def maybe_trigger_train(self, *, force_sync: bool = False, batch_size: int = 1) -> bool:
         """Launch async shadow training when enough new samples arrived (never blocks hot path)."""
         if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
@@ -961,20 +1023,9 @@ class AsyncAdapterTrainer:
             if self.cfg.max_train_batch > 0 and batch_size > self.cfg.max_train_batch:
                 return False
             # Duty-cycle throttle: NEVER fire GPU backprop on consecutive decode steps!
-            if self.cfg.cooldown_after_steps > 0 and self._train_steps_done >= self.cfg.cooldown_after_steps:
-                if self._decode_steps_since_train < self.cfg.cooldown_decode_steps:
-                    return False
-                steps_to_run = 1
-            elif batch_size >= self.cfg.high_batch_throttle_threshold:
-                if self._decode_steps_since_train < self.cfg.high_batch_throttle_steps:
-                    return False
-                steps_to_run = 1
-            elif batch_size >= self.cfg.mid_batch_throttle_threshold:
-                if self._decode_steps_since_train < self.cfg.mid_batch_throttle_steps:
-                    return False
-                steps_to_run = min(steps_to_run, 2)
-            elif (
-                self._decode_steps_since_train < self.cfg.min_decode_steps_between_trains
+            min_dec_steps, steps_to_run = self._effective_cadence_and_steps(batch_size)
+            if (
+                self._decode_steps_since_train < min_dec_steps
                 or self._ingests_since_train < self.cfg.train_every_ingests
             ):
                 return False
@@ -1697,20 +1748,58 @@ class AsyncAdapterTrainer:
         *,
         drop_delta: float | None = None,
     ) -> bool:
-        """Live rollback if adversarial/poisoning traffic collapses acceptance below floor or baseline - delta."""
+        """Live rollback if adversarial/poisoning traffic collapses acceptance below cold-baseline-relative floor or baseline - delta."""
         floor = float(self.cfg.poison_day0_floor if day0_floor is None else day0_floor)
         delta = float(self.cfg.poison_drop_delta if drop_delta is None else drop_delta)
+        ratio = float(getattr(self.cfg, "poison_baseline_ratio", 0.50))
+        cat_floor = float(getattr(self.cfg, "poison_catastrophic_floor", 0.025))
+        imp_margin = float(getattr(self.cfg, "poison_min_improvement_margin", 0.02))
         val = float(alpha_ema_val)
+        self._last_alpha_ema_cpu = val
+
+        # Non-finite acceptance always triggers immediate LKG rollback regardless of swap count
+        if not math.isfinite(val):
+            with self._lock:
+                self._restore_lkg_snapshot(f"non-finite alpha_ema={val}")
+                self._poison_cooldown_steps = max(1, int(getattr(self.cfg, "poison_cooldown_steps", 64)))
+                self._swap_ready = True
+            self.maybe_swap_live_weights()
+            return True
+
         if self._alpha_baseline_ema is None:
             self._alpha_baseline_ema = val
-        elif self._swaps_applied < 10 or val >= self._alpha_baseline_ema - 0.05:
-            self._alpha_baseline_ema = 0.95 * self._alpha_baseline_ema + 0.05 * val
+            self._alpha_cold_baseline = val
+            self._alpha_peak_ema = val
+        elif self._swaps_applied < 10:
+            self._alpha_cold_baseline = (
+                val if self._alpha_cold_baseline is None else (0.85 * self._alpha_cold_baseline + 0.15 * val)
+            )
+            self._alpha_baseline_ema = 0.90 * self._alpha_baseline_ema + 0.10 * val
+            self._alpha_peak_ema = max(self._alpha_peak_ema, val)
+        else:
+            if val >= self._alpha_baseline_ema - 0.05:
+                self._alpha_baseline_ema = 0.95 * self._alpha_baseline_ema + 0.05 * val
+            self._alpha_peak_ema = max(self._alpha_peak_ema, val)
 
-        eff_floor = max(floor, float(self._alpha_baseline_ema) - delta) if self._swaps_applied >= 20 else floor
-        if self._swaps_applied >= 10 and val < eff_floor:
+        if self._swaps_applied < 10:
+            return False
+
+        cold_base = float(
+            self._alpha_cold_baseline if self._alpha_cold_baseline is not None else self._alpha_baseline_ema
+        )
+        # Cold-baseline-relative floor: never trap a cold target whose natural acceptance starts near `poison_day0_floor`
+        rel_floor = min(floor, max(cat_floor, cold_base * ratio))
+        has_improved = self._alpha_peak_ema >= (cold_base + imp_margin)
+        if self._swaps_applied >= 20 and has_improved:
+            eff_floor = max(rel_floor, float(self._alpha_baseline_ema) - delta)
+        else:
+            eff_floor = rel_floor
+
+        if val < eff_floor:
             with self._lock:
                 self._restore_lkg_snapshot(
-                    f"alpha_ema={val:.3f} < floor={eff_floor:.3f} (baseline={self._alpha_baseline_ema:.3f})"
+                    f"alpha_ema={val:.3f} < floor={eff_floor:.3f} "
+                    f"(baseline={self._alpha_baseline_ema:.3f}, cold={cold_base:.3f})"
                 )
                 self._poison_cooldown_steps = max(1, int(getattr(self.cfg, "poison_cooldown_steps", 64)))
                 self._swap_ready = True
@@ -1736,9 +1825,16 @@ class AsyncAdapterTrainer:
                         self._restore_lkg_snapshot("non-finite shadow weights")
                     elif self._swaps_applied > 0 and (self._swaps_applied % 10 == 0):
                         self._capture_lkg_snapshot()
-                    if self._poison_check_enabled and self._poison_alpha_ref is not None and self._swaps_applied >= 10:
+                    if self._poison_alpha_ref is not None:
                         a_val = float(self._poison_alpha_ref.detach().float().reshape(-1)[0].item())
-                        self.check_poisoning_watchdog(a_val)
+                        self._last_alpha_ema_cpu = a_val
+                        if self._on_alpha_read is not None:
+                            try:
+                                self._on_alpha_read(a_val)
+                            except Exception:
+                                pass
+                        if self._poison_check_enabled:
+                            self.check_poisoning_watchdog(a_val)
                     if self._ready_event is not None:
                         self._ready_event.record(self._train_stream)
                 with self._lock:
@@ -1918,3 +2014,177 @@ class AsyncAdapterTrainer:
             self.core._gear2_w2_dirty = True
         self._capture_lkg_snapshot()
         return True
+
+    @staticmethod
+    def _bank_manifest_path(base_path: Path) -> Path:
+        return base_path.with_name(f"{base_path.stem}__bank_manifest.json")
+
+    @staticmethod
+    def _bank_entry_path(base_path: Path, adapter_key: str) -> Path:
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", str(adapter_key)).strip("._-")[:48] or "adapter"
+        digest = hashlib.sha256(str(adapter_key).encode("utf-8")).hexdigest()[:10]
+        return base_path.with_name(f"{base_path.stem}__adp_{slug}_{digest}.safetensors")
+
+    def _serialize_snapshot_tensors(self, snap: dict[str, Any], *, train_steps_done: int) -> dict[str, torch.Tensor]:
+        tensors: dict[str, torch.Tensor] = {
+            "w_res": snap["w_res"].detach().cpu().contiguous(),
+            "byte_lora_a": snap["la"].detach().cpu().contiguous(),
+            "byte_lora_b": snap["lb"].detach().cpu().contiguous(),
+            "train_steps_done": torch.tensor([int(train_steps_done)], dtype=torch.int64),
+        }
+        if "b_fc1" in snap and "b_fc2" in snap:
+            tensors["bridge_fc1"] = snap["b_fc1"].detach().cpu().contiguous()
+            tensors["bridge_fc2"] = snap["b_fc2"].detach().cpu().contiguous()
+            if "b_h_in" in snap:
+                tensors["bridge_h_to_gru_in"] = snap["b_h_in"].detach().cpu().contiguous()
+            if "b_rej_h" in snap:
+                tensors["bridge_rejected_h_proj"] = snap["b_rej_h"].detach().cpu().contiguous()
+            if self.core.bridge is not None:
+                tensors["bridge_ema_mu"] = self.core.bridge.ema_mu.detach().cpu().contiguous()
+                tensors["bridge_ema_var"] = self.core.bridge.ema_var.detach().cpu().contiguous()
+                tensors["bridge_ema_count"] = self.core.bridge.ema_count.detach().cpu().contiguous()
+        if "ctx_q" in snap and "ctx_v" in snap and "ctx_o" in snap:
+            tensors["ctx_bridge_q"] = snap["ctx_q"].detach().cpu().contiguous()
+            if "ctx_k" in snap:
+                tensors["ctx_bridge_k"] = snap["ctx_k"].detach().cpu().contiguous()
+            tensors["ctx_bridge_v"] = snap["ctx_v"].detach().cpu().contiguous()
+            tensors["ctx_bridge_o"] = snap["ctx_o"].detach().cpu().contiguous()
+        if bool(snap.get("g2_trained", False)) and "w2_a" in snap and "w2_b" in snap:
+            tensors["lora_w2_scale"] = torch.tensor([self.g2_scale], dtype=torch.float32)
+            for l_i, (a_w, b_w) in enumerate(zip(snap["w2_a"], snap["w2_b"])):
+                tensors[f"lora_w2_a_{l_i}"] = a_w.detach().cpu().to(self.dtype).contiguous()
+                tensors[f"lora_w2_b_{l_i}"] = b_w.detach().cpu().to(self.dtype).contiguous()
+        return tensors
+
+    def _deserialize_snapshot_tensors(self, sd: dict[str, torch.Tensor]) -> tuple[dict[str, Any], int]:
+        for req_k in ("w_res", "byte_lora_a", "byte_lora_b"):
+            if req_k not in sd:
+                raise KeyError(f"missing required adapter key '{req_k}'")
+        if sd["w_res"].shape != self.core.w_res.shape:
+            raise ValueError(f"w_res shape mismatch: {sd['w_res'].shape} vs {self.core.w_res.shape}")
+        for k_t, v_t in sd.items():
+            if v_t.is_floating_point() and not bool(torch.isfinite(v_t).all().item()):
+                raise ValueError(f"non-finite tensor '{k_t}' in adapter file")
+        base_snap = self._clone_snapshot_to_device(self._cold_snapshot, "cpu")
+        base_snap["w_res"] = sd["w_res"].detach().cpu().to(dtype=self.dtype).clone()
+        base_snap["la"] = sd["byte_lora_a"].detach().cpu().to(dtype=self.dtype).clone()
+        base_snap["lb"] = sd["byte_lora_b"].detach().cpu().to(dtype=self.dtype).clone()
+        if self.shadow_bridge is not None and "bridge_fc1" in sd and "bridge_fc2" in sd:
+            if sd["bridge_fc1"].shape == self.shadow_bridge.fc1.weight.shape:
+                base_snap["b_fc1"] = sd["bridge_fc1"].detach().cpu().to(dtype=self.dtype).clone()
+                base_snap["b_fc2"] = sd["bridge_fc2"].detach().cpu().to(dtype=self.dtype).clone()
+            if "bridge_h_to_gru_in" in sd and sd["bridge_h_to_gru_in"].shape == self.shadow_bridge.h_to_gru_in.weight.shape:
+                base_snap["b_h_in"] = sd["bridge_h_to_gru_in"].detach().cpu().to(dtype=self.dtype).clone()
+            if "bridge_rejected_h_proj" in sd and sd["bridge_rejected_h_proj"].shape == self.shadow_bridge.rejected_h_proj.weight.shape:
+                base_snap["b_rej_h"] = sd["bridge_rejected_h_proj"].detach().cpu().to(dtype=self.dtype).clone()
+        if self.shadow_ctx_bridge is not None and "ctx_bridge_q" in sd and "ctx_bridge_v" in sd and "ctx_bridge_o" in sd:
+            if sd["ctx_bridge_q"].shape == self.shadow_ctx_bridge.q_proj.weight.shape:
+                base_snap["ctx_q"] = sd["ctx_bridge_q"].detach().cpu().to(dtype=self.dtype).clone()
+                if "ctx_bridge_k" in sd and sd["ctx_bridge_k"].shape == self.shadow_ctx_bridge.k_proj.weight.shape:
+                    base_snap["ctx_k"] = sd["ctx_bridge_k"].detach().cpu().to(dtype=self.dtype).clone()
+                base_snap["ctx_v"] = sd["ctx_bridge_v"].detach().cpu().to(dtype=self.dtype).clone()
+                base_snap["ctx_o"] = sd["ctx_bridge_o"].detach().cpu().to(dtype=self.dtype).clone()
+        if "lora_w2_a_0" in sd and "lora_w2_b_0" in sd:
+            w2_a_l = []
+            w2_b_l = []
+            ok_g2 = True
+            for l_i in range(self.n_layers):
+                ka, kb = f"lora_w2_a_{l_i}", f"lora_w2_b_{l_i}"
+                if ka not in sd or kb not in sd:
+                    ok_g2 = False
+                    break
+                w2_a_l.append(sd[ka].detach().cpu().to(dtype=torch.float32).clone())
+                w2_b_l.append(sd[kb].detach().cpu().to(dtype=torch.float32).clone())
+            if ok_g2:
+                base_snap["w2_a"] = w2_a_l
+                base_snap["w2_b"] = w2_b_l
+                base_snap["g2_trained"] = True
+        steps = int(sd["train_steps_done"].reshape(-1)[0].item()) if "train_steps_done" in sd else 0
+        return base_snap, steps
+
+    @torch.no_grad()
+    def save_adapter_bank(self, base_path: str | Path) -> list[Path]:
+        """Atomically persist all active and cached per-LoRA / per-tenant adapters alongside `base_path`."""
+        self.wait_idle()
+        bp = Path(base_path)
+        bp.parent.mkdir(parents=True, exist_ok=True)
+        # Snapshot the currently active adapter into the bank so its latest weights are persisted
+        if self._active_tenant_id is not None:
+            cur_k = self._active_tenant_id
+            prev_entry = self._adapter_bank.get(cur_k) or {}
+            prev_entry["weights"] = self._clone_snapshot_to_device(self._snapshot_current_shadow(), "cpu")
+            prev_entry["train_steps_done"] = int(self._train_steps_done)
+            self._adapter_bank[cur_k] = prev_entry
+            self._adapter_train_steps[cur_k] = int(self._train_steps_done)
+
+        written: list[Path] = []
+        manifest: dict[str, str] = {}
+        for key, entry in list(self._adapter_bank.items()):
+            w_raw = entry["weights"] if (isinstance(entry, dict) and isinstance(entry.get("weights"), dict)) else entry
+            if not isinstance(w_raw, dict) or "w_res" not in w_raw:
+                continue
+            steps = int(entry.get("train_steps_done", self._adapter_train_steps.get(key, 0))) if isinstance(entry, dict) else 0
+            tensors = self._serialize_snapshot_tensors(w_raw, train_steps_done=steps)
+            out_p = self._bank_entry_path(bp, key)
+            tmp_p = out_p.with_name(f".{out_p.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+            save_safetensors(tensors, str(tmp_p))
+            with open(tmp_p, "rb") as f:
+                os.fsync(f.fileno())
+            os.replace(tmp_p, out_p)
+            manifest[str(key)] = out_p.name
+            written.append(out_p)
+
+        if manifest:
+            man_p = self._bank_manifest_path(bp)
+            tmp_m = man_p.with_name(f".{man_p.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+            with open(tmp_m, "w", encoding="utf-8") as fh:
+                json.dump({"adapters": manifest}, fh, sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_m, man_p)
+        return written
+
+    @torch.no_grad()
+    def load_adapter_bank(self, base_path: str | Path) -> int:
+        """Reload persisted per-LoRA / per-tenant adapters from the manifest next to `base_path`."""
+        self.wait_idle()
+        bp = Path(base_path)
+        man_p = self._bank_manifest_path(bp)
+        if not man_p.exists():
+            return 0
+        try:
+            raw = json.loads(man_p.read_text(encoding="utf-8"))
+            adapters = raw.get("adapters", {}) if isinstance(raw, dict) else {}
+        except Exception as exc:
+            logger.warning("UniSpec failed to read adapter bank manifest '%s' (%s)", man_p, exc)
+            return 0
+        if not isinstance(adapters, dict):
+            return 0
+
+        loaded = 0
+        max_a = self._effective_max_adapters()
+        for key, fname in adapters.items():
+            if loaded >= max_a:
+                break
+            if not isinstance(key, str) or not isinstance(fname, str):
+                continue
+            # Reject path traversal outside `bp.parent`
+            if "/" in fname or "\\" in fname or fname in ("", ".", ".."):
+                continue
+            fp = bp.parent / fname
+            if not fp.exists():
+                continue
+            try:
+                sd = load_safetensors(str(fp), device="cpu")
+                snap_cpu, steps = self._deserialize_snapshot_tensors(sd)
+                self._adapter_bank[key] = {
+                    "weights": snap_cpu,
+                    "train_steps_done": steps,
+                    "replay": None,
+                }
+                self._adapter_bank.move_to_end(key)
+                self._adapter_train_steps[key] = steps
+                loaded += 1
+            except Exception as exc:
+                logger.warning("UniSpec failed to load bank adapter '%s' from '%s' (%s); skipping", key, fp, exc)
+        return loaded

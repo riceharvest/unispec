@@ -6,17 +6,24 @@
 
 Evaluates all modes in isolated subprocesses on the exact same 20 held-out prompts
 (10 Structured JSON/Code/MCP + 10 Open-Ended Chat, max_tokens=64, T=0.0).
+
+Note: Requires `VLLM_ENABLE_V1_MULTIPROCESSING=0` (enforced automatically below before
+importing `vllm`) so steady-state eval can disable online training and sync adapter weights.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
+
+# Required for in-process UniSpec runtime handle access (must be set before importing vllm).
+os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
 import torch
 
@@ -78,18 +85,27 @@ def run_single(
     alloc_mb = float(torch.cuda.memory_allocated()) / 1e6
 
     # Disable live training during pure steady-state B=1 eval so loaded Gear-2 adapter is timed cleanly
-    try:
-        ec = llm.llm_engine.engine_core
-        inner = getattr(ec, "engine_core", ec)
-        w = getattr(inner.model_executor.driver_worker, "worker", inner.model_executor.driver_worker)
-        spec = getattr(w.model_runner, "speculator", None)
-        if spec is not None and getattr(spec, "_v2_shim", None) is not None:
-            rt = spec._v2_shim.runtime
-            rt.cfg.enable_online_training = False
-            if rt._native is not None and rt.core is not None:
+    if mode.startswith("unispec_"):
+        rt = None
+        try:
+            ec = llm.llm_engine.engine_core
+            inner = getattr(ec, "engine_core", ec)
+            w = getattr(inner.model_executor.driver_worker, "worker", inner.model_executor.driver_worker)
+            spec = getattr(w.model_runner, "speculator", None)
+            if spec is not None and getattr(spec, "_v2_shim", None) is not None:
+                rt = spec._v2_shim.runtime
+        except Exception:
+            rt = None
+        if rt is None:
+            raise RuntimeError(
+                f"Failed to locate in-process UniSpec runtime handle for mode {mode!r}. "
+                "Ensure VLLM_ENABLE_V1_MULTIPROCESSING=0 is set before importing vllm "
+                f"(current value: {os.environ.get('VLLM_ENABLE_V1_MULTIPROCESSING')!r})."
+            )
+        rt.cfg.enable_online_training = False
+        if rt._native is not None and rt.core is not None:
+            with torch.inference_mode():
                 rt._native.sync_adapter_from_core(rt.core)
-    except Exception:
-        pass
 
     sp = SamplingParams(temperature=0.0, max_tokens=max_tokens, ignore_eos=True)
     prompts = build_mixed_prompts(n_prompts, seed_offset=1160)
@@ -197,6 +213,8 @@ def main() -> None:
 
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
     out: dict[str, Any] = {"model": args.model, "n_prompts": args.n_prompts, "max_tokens": args.max_tokens, "modes": {}}
+    sub_env = dict(os.environ)
+    sub_env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     for m in modes:
         sub = f"/tmp/b1_{m}.json"
         proc = subprocess.run([
@@ -204,7 +222,7 @@ def main() -> None:
             "--model", args.model, "--ckpt", args.ckpt, "--adapter", args.adapter,
             "--n-prompts", str(args.n_prompts), "--max-tokens", str(args.max_tokens),
             "--out", sub, "--single-mode", m,
-        ])
+        ], env=sub_env)
         if proc.returncode == 0 and Path(sub).exists():
             out["modes"][m] = json.loads(Path(sub).read_text(encoding="utf-8"))
         else:

@@ -691,6 +691,62 @@ def extract_vllm_lora_ids(
             if all(x is not None for x in out):
                 return out
     if runner is not None:
+        # vLLM 0.35+ model runner v2 keeps per-request LoRAs in `runner.lora_state`:
+        #   - `lora_state.lora_requests`: dict[req_id -> LoRARequest] (or sequence)
+        #   - `lora_state.lora_ids`: int32 array/CpuGpuBuffer indexed by request slot (`idx_mapping_np`)
+        lora_state = getattr(runner, "lora_state", None)
+        if lora_state is not None:
+            ls_reqs = getattr(lora_state, "lora_requests", None)
+            _fill_from_source(ls_reqs)
+            if all(x is not None for x in out):
+                return out
+            # Build int_id -> canonical name map from `lora_requests` so `lora_ids` slot lookups preserve names
+            int_to_name: dict[int, str] = {}
+            if isinstance(ls_reqs, dict):
+                for _lr in ls_reqs.values():
+                    _iid = getattr(_lr, "lora_int_id", None)
+                    _nm = normalize_lora_id(_lr)
+                    if _iid is not None and int(_iid) > 0 and _nm is not None:
+                        int_to_name[int(_iid)] = _nm
+            elif isinstance(ls_reqs, (list, tuple)):
+                for _lr in ls_reqs:
+                    _iid = getattr(_lr, "lora_int_id", None)
+                    _nm = normalize_lora_id(_lr)
+                    if _iid is not None and int(_iid) > 0 and _nm is not None:
+                        int_to_name[int(_iid)] = _nm
+            raw_ls_ids = getattr(lora_state, "lora_ids", None)
+            if raw_ls_ids is not None:
+                raw_ls_cpu = getattr(raw_ls_ids, "np", raw_ls_ids)
+                if isinstance(raw_ls_cpu, torch.Tensor):
+                    if raw_ls_cpu.device.type == "cpu" and raw_ls_cpu.ndim == 1:
+                        raw_ls_cpu = raw_ls_cpu.tolist()
+                    else:
+                        raw_ls_cpu = None
+                if raw_ls_cpu is not None and not isinstance(raw_ls_cpu, (str, bytes)) and hasattr(raw_ls_cpu, "__len__"):
+                    slen = len(raw_ls_cpu)
+                    for i in range(min(n, slen)):
+                        if out[i] is None:
+                            row_i = (
+                                int(idx_np_ib[i])
+                                if (idx_np_ib is not None and i < len(idx_np_ib) and int(idx_np_ib[i]) < slen)
+                                else i
+                            )
+                            raw_v = raw_ls_cpu[row_i]
+                            try:
+                                iv = int(raw_v)
+                            except Exception:
+                                iv = 0
+                            norm = int_to_name.get(iv) if iv > 0 else None
+                            if norm is None:
+                                norm = normalize_lora_id(raw_v)
+                            if norm is not None:
+                                out[i] = norm
+                                found_any = True
+                    if all(x is not None for x in out):
+                        return out
+            _fill_from_source(getattr(lora_state, "req_id_to_lora_id", None))
+            if all(x is not None for x in out):
+                return out
         for attr in ("_lora_id_by_req_id", "req_id_to_lora_id", "lora_id_by_req_id"):
             _fill_from_source(getattr(runner, attr, None))
             if all(x is not None for x in out):
@@ -2128,6 +2184,9 @@ def _make_base_speculator_subclass() -> type:
                 "min_decode_steps_between_trains": int(
                     opts.get("min_decode_steps_between_trains", os.environ.get("UNISPEC_V2_MIN_DECODE_STEPS_BETWEEN_TRAINS", 8))
                 ),
+                "train_every_n_steps": int(
+                    opts.get("train_every_n_steps", os.environ.get("UNISPEC_TRAIN_EVERY_N", 0))
+                ),
                 "high_batch_throttle_threshold": int(
                     opts.get("high_batch_throttle_threshold", os.environ.get("UNISPEC_V2_HIGH_BATCH_THROTTLE", 32))
                 ),
@@ -2469,13 +2528,19 @@ def _make_base_speculator_subclass() -> type:
             if self.enable_tier2 and not self.enable_online_causal_head:
                 self._load_universal_header_weights()
 
-            if self.stats_json_path:
+            if self.stats_json_path or self.use_runtime_v2:
                 _spec_ref = weakref.ref(self)
 
                 def _atexit_flush() -> None:
                     inst = _spec_ref()
                     if inst is not None:
-                        inst._flush_stats()
+                        if getattr(inst, "use_runtime_v2", False):
+                            try:
+                                inst.close()
+                            except Exception:
+                                pass
+                        else:
+                            inst._flush_stats()
 
                 self._atexit_flush_cb = _atexit_flush
                 atexit.register(_atexit_flush)
@@ -2642,13 +2707,15 @@ def _make_base_speculator_subclass() -> type:
                 )
 
         def _resolve_tokenizer_for_vllm_config(self) -> tuple[Any, str]:
-            """Load tokenizer from `model_config.tokenizer` (GGUF-safe!) falling back to `model`."""
+            """Load tokenizer from `model_config.tokenizer` (GGUF-safe!) falling back to `model` and `revision`."""
             from transformers import AutoTokenizer
 
             model_cfg = getattr(self.vllm_config, "model_config", None)
             model_name = str(getattr(model_cfg, "model", "") or "")
             tok_name = str(getattr(model_cfg, "tokenizer", None) or model_name)
             tok_rev = getattr(model_cfg, "tokenizer_revision", None)
+            if tok_rev is None:
+                tok_rev = getattr(model_cfg, "revision", None)
             tok_kwargs: dict[str, Any] = {"trust_remote_code": True}
             if tok_rev is not None:
                 tok_kwargs["revision"] = tok_rev
@@ -3292,9 +3359,7 @@ def _make_base_speculator_subclass() -> type:
                 h_dim = int(getattr(hf_txt, "hidden_size", 0) or 0) or None
                 tok = getattr(runner, "tokenizer", None) if runner is not None else None
                 if tok is None and model_cfg is not None:
-                    from transformers import AutoTokenizer
-
-                    tok = AutoTokenizer.from_pretrained(getattr(model_cfg, "tokenizer", getattr(model_cfg, "model", "")), trust_remote_code=True)
+                    tok, _ = self._resolve_tokenizer_for_vllm_config()
                 if self.runtime_v2_dynamic_burst:
                     k_n_cap = (
                         min(int(self.runtime_v2_k_neural), int(self.num_speculative_steps))
@@ -4651,6 +4716,13 @@ def _make_base_speculator_subclass() -> type:
                 and self.req_states is not None
             ):
                 lora_mapping = getattr(self._runner_ref, "_lora_id_by_req_id", None) if self._runner_ref is not None else None
+                if not isinstance(lora_mapping, dict) and self._runner_ref is not None:
+                    _ls_t1 = getattr(self._runner_ref, "lora_state", None)
+                    _ls_reqs_t1 = getattr(_ls_t1, "lora_requests", None) if _ls_t1 is not None else None
+                    if isinstance(_ls_reqs_t1, dict) and _ls_reqs_t1:
+                        lora_mapping = {
+                            k: int(getattr(v, "lora_int_id", 0) or 0) for k, v in _ls_reqs_t1.items()
+                        }
                 if isinstance(lora_mapping, dict) and lora_mapping:
                     t1_keys_list = [
                         composite_tenant_lora_key(
@@ -4941,6 +5013,13 @@ def _make_base_speculator_subclass() -> type:
             # Resolve per-request composite `(tenant_id, lora_int_id)` keys for strict Tier-1 isolation
             lora_ids_by_row: list[int] = [0] * num_reqs
             lora_mapping = getattr(self._runner_ref, "_lora_id_by_req_id", None) if self._runner_ref is not None else None
+            if not isinstance(lora_mapping, dict) and self._runner_ref is not None:
+                _ls_t2 = getattr(self._runner_ref, "lora_state", None)
+                _ls_reqs_t2 = getattr(_ls_t2, "lora_requests", None) if _ls_t2 is not None else None
+                if isinstance(_ls_reqs_t2, dict) and _ls_reqs_t2:
+                    lora_mapping = {
+                        k: int(getattr(v, "lora_int_id", 0) or 0) for k, v in _ls_reqs_t2.items()
+                    }
             if isinstance(lora_mapping, dict):
                 for b_l in range(num_reqs):
                     rid_l = req_ids_l[b_l] if b_l < len(req_ids_l) else None
@@ -5397,6 +5476,7 @@ def _make_base_speculator_subclass() -> type:
                     if k_vc <= 0:
                         return _fast_k0_return("verify_cost_k0")
                     k_steps = min(k_steps, int(k_vc))
+                rt_now._hud_last_k = int(k_steps)
 
                 raw_rids = getattr(input_batch, "req_ids", None)
                 req_ids_v2 = raw_rids[:num_reqs] if raw_rids is not None else [f"r{i}" for i in range(num_reqs)]

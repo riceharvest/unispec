@@ -19,16 +19,19 @@ Key Invariants:
 
 from __future__ import annotations
 
+import atexit
 from dataclasses import dataclass, field
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
 import threading
 import time
 from typing import Any, Sequence
+import weakref
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +58,29 @@ def _env_trusted_team_mode() -> bool:
     return os.environ.get("UNISPEC_TRUSTED_TEAM_MODE", "").strip().lower() in ("1", "true", "yes")
 
 
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_EPHEMERAL_REQ_PREFIXES: tuple[str, ...] = (
+    "chatcmpl-",
+    "chatcmpl_",
+    "cmpl-",
+    "cmpl_",
+    "vllm-",
+    "req-",
+    "request-",
+)
+
+
+def _is_ephemeral_request_id(tid: str) -> bool:
+    """Return True for auto-generated per-request IDs (e.g. `chatcmpl-...`, UUIDs) with no real tenant/session."""
+    s = tid.strip()
+    if not s:
+        return True
+    sl = s.lower()
+    if sl.startswith(_EPHEMERAL_REQ_PREFIXES):
+        return True
+    return bool(_UUID_RE.match(s))
+
+
 def format_adapter_key(
     tenant_id: str | None,
     lora_id: Any | None = None,
@@ -68,6 +94,9 @@ def format_adapter_key(
       (`team::lora=<id>`) while keeping different LoRAs strictly isolated (0 cross-LoRA contamination).
     - Default strict mode (`trusted_team_mode=False`, `tenant_isolation_mode='request_local'` or `'per_tenant'`):
       isolates both cross-tenant AND cross-LoRA states (`tenant=<tid>::lora=<lid>` or `<tid>` for base).
+      When no real tenant/session ID is supplied (only an ephemeral `chatcmpl-...` / UUID request ID)
+      under `request_local`, falls back cleanly to `lora=<lid>` (matching base-model sharing) instead
+      of filling the 16-slot LRU with throwaway per-request entries.
     """
     lid = normalize_lora_id(lora_id)
     if trusted_team_mode:
@@ -75,7 +104,7 @@ def format_adapter_key(
     iso = str(tenant_isolation_mode or "request_local").strip().lower()
     tid = str(tenant_id).strip() if (tenant_id is not None and str(tenant_id).strip()) else None
     if lid is not None:
-        if iso == "shared" or tid is None:
+        if iso == "shared" or tid is None or (iso == "request_local" and _is_ephemeral_request_id(tid)):
             return f"lora={lid}"
         return f"tenant={tid}::lora={lid}"
     if tid is not None and iso == "per_tenant":
@@ -1403,12 +1432,14 @@ class UniSpecRuntime:
         self._hud_stop_event: threading.Event | None = None
         self._hud_thread: threading.Thread | None = None
         self._hud_paused: bool = False
-        self._hud_last_k: int = 5
+        self._hud_last_k: int = max(1, int(self.cfg.eager_capture_k))
         self._hud_committed_tokens: int = 0
         self._hud_requests_finished: int = 0
         self._hud_observe_steps_cpu: int = 0
         self._hud_propose_steps_cpu: int = 0
         self._hud_alpha_ema_cpu: float = 1.0
+        self._adapter_saved_on_close: bool = False
+        self._atexit_close_cb: Any = None
         self._save_lock = threading.Lock()
         self._save_in_progress: bool = False
         self._slot_tenants: dict[int, str] = {}
@@ -1417,6 +1448,9 @@ class UniSpecRuntime:
         self._mixed_tenant_batch_blocked: int = 0
         self._lora_routed_batches: int = 0
         self._observe_hidden_rows_cpu: int = 0
+        self.slot_ctx_ring: torch.Tensor | None = None
+        self.slot_ctx_ptr: torch.Tensor | None = None
+        self.slot_ctx_len: torch.Tensor | None = None
         self.slot_far_ring: torch.Tensor | None = None
         self.slot_far_len: torch.Tensor | None = None
         self.slot_far_positions: torch.Tensor | None = None
@@ -1568,6 +1602,23 @@ class UniSpecRuntime:
             )
             if self._auto_adapter_path.exists():
                 self._adapter_loaded = bool(self.trainer.load_adapter(self._auto_adapter_path))
+        if self._auto_adapter_path is not None:
+            loaded_bank = self.trainer.load_adapter_bank(self._auto_adapter_path)
+            if loaded_bank > 0:
+                self._adapter_loaded = True
+            if self._atexit_close_cb is None:
+                _rt_ref = weakref.ref(self)
+
+                def _atexit_persist() -> None:
+                    inst = _rt_ref()
+                    if inst is not None:
+                        try:
+                            inst.close()
+                        except Exception:
+                            pass
+
+                self._atexit_close_cb = _atexit_persist
+                atexit.register(_atexit_persist)
         if self._adapter_loaded and self.core.bridge is not None:
             self._init_ema_snapshot = (
                 self.core.bridge.ema_mu.detach().clone(),
@@ -1639,7 +1690,11 @@ class UniSpecRuntime:
         self.observe_steps = torch.zeros(1, device=self.device, dtype=torch.long)
         self.propose_steps = torch.zeros(1, device=self.device, dtype=torch.long)
         if self.trainer is not None:
-            self.trainer.attach_alpha_ema_ref(self.alpha_ema, enabled=bool(self.cfg.enable_poisoning_watchdog))
+            self.trainer.attach_alpha_ema_ref(
+                self.alpha_ema,
+                enabled=bool(self.cfg.enable_poisoning_watchdog),
+                on_alpha_read=self._set_hud_alpha_ema_cpu,
+            )
         if self.cfg.enable_lattice_reranker:
             from unispec.models.lattice_reranker import LatticeRerankerConfig, LiLiCorrHead
 
@@ -2863,6 +2918,8 @@ class UniSpecRuntime:
                     acc_rate = torch.where(valid_am, am, torch.zeros_like(am)).sum() / denom.clamp(min=1.0)
                     new_ema = self.alpha_ema * 0.95 + acc_rate * 0.05
                     self.alpha_ema.copy_(torch.where(has_any, new_ema, self.alpha_ema))
+                    if self.device.type == "cpu":
+                        self._hud_alpha_ema_cpu = float(self.alpha_ema.item())
                     if self.slot_alpha_ema is not None:
                         upd_sa = valid_slot_all & valid_am
                         cur_sa = self.slot_alpha_ema[s_idx_all]
@@ -3081,10 +3138,11 @@ class UniSpecRuntime:
                 )
                 if not self.cfg.replay.train_only_on_finish:
                     self.trainer.maybe_trigger_train(batch_size=B)
-        # Live poisoning watchdog on CPU path (CUDA runs zero-sync on background _worker_loop!)
-        if self.cfg.enable_poisoning_watchdog and self.device.type == "cpu" and self.alpha_ema is not None:
+        # Keep CPU-side HUD alpha_ema fresh on CPU path (CUDA updates zero-sync via trainer._worker_loop callback!)
+        if self.device.type == "cpu" and self.alpha_ema is not None:
             self._hud_alpha_ema_cpu = float(self.alpha_ema.item())
-            self.trainer.check_poisoning_watchdog(self._hud_alpha_ema_cpu)
+            if self.cfg.enable_poisoning_watchdog and self.trainer is not None:
+                self.trainer.check_poisoning_watchdog(self._hud_alpha_ema_cpu)
 
     def _select_bucket(self, B: int) -> int:
         for b in self.cfg.graph_buckets:
@@ -3429,10 +3487,12 @@ class UniSpecRuntime:
         K_orig = K
         K = self.parallel_guard.effective_k_cap(K)
         if K <= 0:
+            self._hud_last_k = 0
             out = torch.full((B, K_orig), -1, dtype=torch.int32, device=self.device)
             if self.tp_group is not None and dist.is_initialized():
                 dist.broadcast(out, src=self.tp_src_rank, group=self.tp_group)
             return out
+        self._hud_last_k = int(K)
 
         # Speculate-or-Learn SM controller (`2612.00081`): pause background training AND gate saturated speculation
         if self.cfg.enable_speculate_or_learn:
@@ -4540,11 +4600,27 @@ class UniSpecRuntime:
             "fast_guard_suffix_overrides": int(self.parallel_guard.total_suffix_overrides),
         }
 
+    def _set_hud_alpha_ema_cpu(self, val: float) -> None:
+        if math.isfinite(val):
+            self._hud_alpha_ema_cpu = float(val)
+
     def close(self) -> None:
-        """Stop background trainer/HUD threads and release native CUDA & graph pools cleanly."""
+        """Stop background trainer/HUD threads, persist cached adapters, and release native CUDA & graph pools cleanly."""
         if self._hud_stop_event is not None:
             self._hud_stop_event.set()
             self._hud_stop_event = None
+        if (
+            not self._adapter_saved_on_close
+            and self.is_tp_master
+            and self.trainer is not None
+            and self._auto_adapter_path is not None
+            and (self.trainer._train_steps_done > 0 or bool(self.trainer._adapter_bank))
+        ):
+            self._adapter_saved_on_close = True
+            try:
+                self.save_adapter(self._auto_adapter_path)
+            except Exception:
+                pass
         if self.trainer is not None:
             try:
                 self.trainer.stop()
@@ -4558,9 +4634,14 @@ class UniSpecRuntime:
     def save_adapter(self, path: str | Path) -> Path | None:
         if not self.is_tp_master or self.trainer is None:
             return None
-        return self.trainer.save_adapter(path)
+        p_out = self.trainer.save_adapter(path)
+        if self.trainer._adapter_bank:
+            self.trainer.save_adapter_bank(path)
+        return p_out
 
     def load_adapter(self, path: str | Path) -> bool:
         if not self.is_tp_master or self.trainer is None:
             return False
-        return bool(self.trainer.load_adapter(path))
+        ok = bool(self.trainer.load_adapter(path))
+        loaded_bank = self.trainer.load_adapter_bank(path)
+        return ok or (loaded_bank > 0)

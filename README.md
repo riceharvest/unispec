@@ -92,12 +92,14 @@ flowchart LR
 ### `vLLM V1` (Zero-Fork Plugin · `TP = 1..8`)
 
 ```bash
-# Prebuilt v1.0.0 wheel (multi-arch sm_80..120 CUDA 12/13, zero compiler):
-pip install https://github.com/riceharvest/unispec/releases/download/v1.0.0/unispec-1.0.0-cp311-abi3-manylinux_2_34_x86_64.whl
-
-# Or install from `main` for latest `v2` / `Core1DS2-Next` (multi-LoRA bank, agent-parallel):
+# Install from `main` for the current `v2` / `Core1DS2-Next` runtime (recommended):
 pip install -e .
-```
+# Or directly from GitHub:
+# pip install git+https://github.com/riceharvest/unispec.git
+
+# Legacy prebuilt v1.0.0 wheel (multi-arch sm_80..120 CUDA 12/13, zero compiler;
+# predates the v2 / Core1DS2-Next runtime):
+# pip install https://github.com/riceharvest/unispec/releases/download/v1.0.0/unispec-1.0.0-cp311-abi3-manylinux_2_34_x86_64.whl
 
 # Option A: One-command CLI with live τ & tok/s sparkline HUD (auto-enables in TTY; pass `--no-hud` for logs, `--dry-run` to inspect)
 unispec serve RadixArk/Qwen4-35B-A3B-NVFP4 --engine vllm --k 5
@@ -105,12 +107,14 @@ unispec serve RadixArk/Qwen4-35B-A3B-NVFP4 --engine vllm --k 5
 # Watch live climb from another terminal (SSE decode tok/s + concurrency sweep):
 unispec bench http://127.0.0.1:8000 --model RadixArk/Qwen4-35B-A3B-NVFP4 --num-prompts 16 --concurrency 1,8
 
-# Option B: Direct vllm serve
+# Option B: Direct vllm serve (ensure max_cudagraph_capture_size >= max_num_seqs * (K + 1) to avoid eager fallback at B > 1)
 UNISPEC_AUTO_DOWNLOAD=1 vllm serve RadixArk/Qwen4-35B-A3B-NVFP4 \
+  --max-num-seqs 64 \
+  --compilation-config '{"max_cudagraph_capture_size": 512}' \
   --speculative-config '{"method": "unispec", "num_speculative_tokens": 5}'
 ```
 
-*(Zero compiler required — wheel bundles multi-arch `sm_80/86/89/90/100/120` CUDA 12/13 native kernels for Python 3.11+. Use `num_speculative_tokens: 3` for `B = 8..64`, `UNISPEC_MODEL_PATH=/path/to/unispec-v1` for air-gapped deploys, and `"adapter_cache_dir"` for warm restarts. See [`AGENTS.md`](AGENTS.md) for workload tuning.)*
+*(Install from `main` for `runtime_v2` / `Core1DS2-Next`; the legacy `v1.0.0` wheel predates `v2`. Set `--compilation-config '{"max_cudagraph_capture_size": ...}'` — or generate it with `recommended_vllm_compilation_config(max_num_seqs, num_speculative_tokens)` — so `max_cudagraph_capture_size >= max_num_seqs * (K + 1)` and vLLM does not warn or fall back to eager at `B > 1`. Use `num_speculative_tokens: 3` for `B = 8..64`, `UNISPEC_MODEL_PATH=/path/to/unispec-v1` for air-gapped deploys, and `"adapter_cache_dir"` for warm restarts. See [`AGENTS.md`](AGENTS.md) for workload tuning.)*
 
 ### Parallel Long-Context Agent Serving (`UNISPEC_PROFILE=agent-parallel`)
 
@@ -210,16 +214,19 @@ See **[`docs/SERVING.md`](docs/SERVING.md)** for full Dockerfiles, `TP = 2..8`, 
 | Native MTP (`K=3`) | `+2,200 MB` | `2.735` | `299.9` | `230.7` | `400.1` | `239.9` |
 | **UniSpec (`K=5`)** | **`+533 MB`** | **`3.241`** | **`311.8`** | **`271.1`** | **`402.4`** | **`254.4`** |
 
-#### Pure Live Online Self-Learning Across Models & Batch Sizes (`RTX PRO 6000`, `K = 3`, 100% Cold Start)
+#### Pure Live Online Self-Learning Across Models & Batch Sizes — Workload-Adapted Completions (`RTX PRO 6000`, `K = 3`, 100% Cold Start)
 | Model (Vocab) | Live Warmup | `B = 1` | `B = 8` | `B = 16` | `B = 32` | `B = 64` `p99 TPOT` |
 |---|---:|---:|---:|---:|---:|---:|
 | **`Qwen/Qwen3-8B`** (152k BPE) | `8.9 s` | `2.39×` | `1.72×` | `1.44×` | `1.27×` | `15.3` vs `80.4 ms` |
 | **`Mistral-Nemo-12B`** (held-out 131k Tekken) | `10.4 s` | `2.16×` | `1.21×` | `1.14×` | `1.04×` | `23.5` vs `135.4 ms` |
 | **`Gemma-4-26B-A4B-it`** (262k Unigram SP MoE VLM) | `10.0 s` | `1.42×` | `1.21×` | `1.11×` | `1.08×` | `21.7` vs `32.1 ms` (`B=32`) |
 | **`Qwen4-35B-A3B-NVFP4`** (248k MoE/GDN) | `88.5–131 s` | `1.71×` | `1.27×` | `1.13×` | `1.10×` | `27.0` vs `44.7 ms` (`1.00×` @ `B=64`) |
-| **`LiquidAI/LFM3-1.7B`** (65k Liquid/Conv/SSM) | `21.6 s` | `1.34×` (`450` tok/s) | `1.06×` (`2.58 τ`) | `1.05×` (`2.46 τ`) | `0.79×` *(auto-stepdown)* | `2.21` vs `2.96 ms` (`B=1`) |
+| **`LiquidAI/LFM3-1.7B`** (65k Liquid/Conv/SSM)\* | `21.6 s` | `1.34×` (`450` tok/s) | `1.06×` (`2.58 τ`) | `1.05×` (`2.46 τ`) | `0.79×` *(auto-stepdown)* | `2.21` vs `2.96 ms` (`B=1`) |
 
-*Notes: In the high-batch scaling chart, UniSpec and Native MTP run on `vLLM V1` (`K=3`, `RTX PRO 6000`), while Official DFlash2 runs on its custom `SGLang` fork (upstream `vLLM` does not support DFlash2 on Qwen4; SGLang DFlash2's exact-match rate was `0.33–0.42`).*
+*Notes:*
+- *Methodology (`eval_multimodel_batch_sweep.py`): numbers above (including `2.39×` on `Qwen3-8B`) measure **workload-adapted completions** — held-out prompts drawn from the same 50/50 structured JSON/code/MCP + technical-prose domain templates after live online warmup, evaluated as raw completions (`ignore_eos=True`, `64` tokens, `T=0.0`). This tests online adaptation to a recurring workload, not cold-start open-ended chat.*
+- *\*`LiquidAI/LFM3-1.7B` engine path: upstream `vLLM V1` currently clamps ShortConv/hybrid models to `K = 0` because it lacks verified in-place ShortConv rejection rollback. The `LFM3-1.7B` results above used a vLLM path with verified ShortConv rollback; for `LFM3-1.7B` today, use `llama.cpp`, `HF` (`HFUniSpecShim`), `xe-serve`, or a vLLM build with verified ShortConv rollback.*
+- *In the high-batch scaling chart, UniSpec and Native MTP run on `vLLM V1` (`K=3`, `RTX PRO 6000`), while Official DFlash2 runs on its custom `SGLang` fork (upstream `vLLM` does not support DFlash2 on Qwen4; SGLang DFlash2's exact-match rate was `0.33–0.42`).*
 
 - [`qwen4_b1_showdown.json`](benchmarks/artifacts/qwen4_b1_showdown.json)
 - [`qwen4_maturity_and_stepdown.json`](benchmarks/artifacts/qwen4_maturity_and_stepdown.json)

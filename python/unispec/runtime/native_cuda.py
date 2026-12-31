@@ -257,6 +257,10 @@ class NativeCudaBatchEngine:
             ctypes.c_int(int(trie.primary_eos_id)),
             ctypes.c_int(hidden_dim),
         )
+        # Release unused blocks held by PyTorch's caching allocator before native raw
+        # `cudaMalloc` inside `unispec_batch_create_ex` (prevents spurious OOM on tight cards).
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         if hasattr(lib, "unispec_batch_create_ex"):
             ctx = lib.unispec_batch_create_ex(
                 *base_args,
@@ -297,7 +301,7 @@ class NativeCudaBatchEngine:
         eng.sync_adapter_from_core(core)
         return eng
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def sync_adapter_from_core(self, core: Any, stream: torch.cuda.Stream | None = None) -> None:
         if not self.ctx:
             return
@@ -467,7 +471,12 @@ class NativeCudaBatchEngine:
             and tuple(t1_mask_u8.shape) == (B, K_i)
         ):
             t1_d_c = t1_drafts_i32 if (t1_drafts_i32.dtype == torch.int32 and t1_drafts_i32.is_contiguous()) else t1_drafts_i32.to(dtype=torch.int32).contiguous()
-            t1_m_c = t1_mask_u8 if (t1_mask_u8.dtype == torch.uint8 and t1_mask_u8.is_contiguous()) else t1_mask_u8.to(dtype=torch.uint8).contiguous()
+            if t1_mask_u8.is_contiguous() and t1_mask_u8.dtype == torch.uint8:
+                t1_m_c = t1_mask_u8
+            elif t1_mask_u8.is_contiguous() and t1_mask_u8.dtype == torch.bool:
+                t1_m_c = t1_mask_u8.view(torch.uint8)
+            else:
+                t1_m_c = t1_mask_u8.to(dtype=torch.uint8).contiguous()
         t1_d_p = ctypes.c_void_p(t1_d_c.data_ptr()) if t1_d_c is not None else ctypes.c_void_p(0)
         t1_m_p = ctypes.c_void_p(t1_m_c.data_ptr()) if t1_m_c is not None else ctypes.c_void_p(0)
         h_valid = (
@@ -534,11 +543,14 @@ class NativeCudaBatchEngine:
             or int(K) > self.max_k
         ):
             return False
+        s_c = slot_ids_i32 if (slot_ids_i32.dtype == torch.int32 and slot_ids_i32.is_contiguous()) else slot_ids_i32.to(dtype=torch.int32).contiguous()
         s_ptr = ctypes.c_void_p(int(torch.cuda.current_stream().cuda_stream))
+        cr: torch.Tensor | None = None
+        cl: torch.Tensor | None = None
         if self._has_ctx_bridge_abi:
             if ctx_ring_f16 is not None and ctx_len_i32 is not None:
-                cr = ctx_ring_f16.to(dtype=torch.float16).contiguous()
-                cl = ctx_len_i32.to(dtype=torch.int32).contiguous()
+                cr = ctx_ring_f16 if (ctx_ring_f16.dtype == torch.float16 and ctx_ring_f16.is_contiguous()) else ctx_ring_f16.to(dtype=torch.float16).contiguous()
+                cl = ctx_len_i32 if (ctx_len_i32.dtype == torch.int32 and ctx_len_i32.is_contiguous()) else ctx_len_i32.to(dtype=torch.int32).contiguous()
                 self.lib.unispec_batch_set_ctx_ring_dev(
                     self.ctx, ctypes.c_int(B), ctypes.c_void_p(cr.data_ptr()), ctypes.c_void_p(cl.data_ptr()), s_ptr
                 )
@@ -546,6 +558,16 @@ class NativeCudaBatchEngine:
                 self.lib.unispec_batch_set_ctx_ring_dev(
                     self.ctx, ctypes.c_int(B), ctypes.c_void_p(0), ctypes.c_void_p(0), s_ptr
                 )
+        t1_d_c: torch.Tensor | None = None
+        t1_m_c: torch.Tensor | None = None
+        if t1_drafts_i32 is not None and t1_mask_u8 is not None:
+            t1_d_c = t1_drafts_i32 if (t1_drafts_i32.dtype == torch.int32 and t1_drafts_i32.is_contiguous()) else t1_drafts_i32.to(dtype=torch.int32).contiguous()
+            if t1_mask_u8.is_contiguous() and t1_mask_u8.dtype == torch.uint8:
+                t1_m_c = t1_mask_u8
+            elif t1_mask_u8.is_contiguous() and t1_mask_u8.dtype == torch.bool:
+                t1_m_c = t1_mask_u8.view(torch.uint8)
+            else:
+                t1_m_c = t1_mask_u8.to(dtype=torch.uint8).contiguous()
         h_is_bf16 = 0
         h_buf = None
         if h_raw is not None:
@@ -558,11 +580,11 @@ class NativeCudaBatchEngine:
             self.ctx,
             ctypes.c_int(B),
             ctypes.c_int(int(K)),
-            ctypes.c_void_p(slot_ids_i32.data_ptr()),
+            ctypes.c_void_p(s_c.data_ptr()),
             ctypes.c_void_p(h_buf.data_ptr()) if h_buf is not None else ctypes.c_void_p(0),
             ctypes.c_int(h_is_bf16),
-            ctypes.c_void_p(t1_drafts_i32.data_ptr()) if t1_drafts_i32 is not None else ctypes.c_void_p(0),
-            ctypes.c_void_p(t1_mask_u8.data_ptr()) if t1_mask_u8 is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(t1_d_c.data_ptr()) if t1_d_c is not None else ctypes.c_void_p(0),
+            ctypes.c_void_p(t1_m_c.data_ptr()) if t1_m_c is not None else ctypes.c_void_p(0),
             ctypes.c_float(float(alt_ratio_thresh)),
             ctypes.c_void_p(out_primary_i32.data_ptr()),
             ctypes.c_void_p(out_alt_tok0_i32.data_ptr()),

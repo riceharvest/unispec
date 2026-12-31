@@ -76,12 +76,13 @@ def eval_micro_tree_vs_chain(
     max_tokens: int,
     warmup_prompts: int,
     eval_prompts: int,
+    revision: str | None = None,
 ) -> dict[str, Any]:
     """Exact lossless target verification of Linear K=5 vs `[4-chain + 2-fork]` 1-Fork Micro-Tree."""
     dev = torch.device("cuda")
-    tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+    tok = AutoTokenizer.from_pretrained(model_id, revision=revision, trust_remote_code=True)
     model = AutoModelForCausalLM.from_pretrained(
-        model_id, dtype=torch.bfloat16, trust_remote_code=True
+        model_id, revision=revision, dtype=torch.bfloat16, trust_remote_code=True
     ).to(dev).eval()
     h_dim = int(getattr(model.config, "hidden_size", 0) or 0)
 
@@ -227,6 +228,7 @@ def eval_micro_tree_vs_chain(
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="Qwen/Qwen3-8B")
+    ap.add_argument("--revision", default=None, help="Optional HF branch/tag/commit revision")
     ap.add_argument("--ckpt", default=None)
     ap.add_argument("--batches", default="1,8,16,32")
     ap.add_argument("--max-tokens", type=int, default=64)
@@ -239,7 +241,8 @@ def main() -> int:
     batches = [int(x) for x in args.batches.split(",") if x.strip()]
     ar = bench_sglang_ar(args.model, batches, args.max_tokens)
     tree_eval = eval_micro_tree_vs_chain(
-        args.model, args.ckpt, args.max_tokens, args.warmup_prompts, args.eval_prompts
+        args.model, args.ckpt, args.max_tokens, args.warmup_prompts, args.eval_prompts,
+        revision=args.revision,
     )
     out = {
         "model": args.model,

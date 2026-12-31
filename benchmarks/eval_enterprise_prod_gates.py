@@ -23,6 +23,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+# Required for in-process UniSpec runtime/slot-table inspection (must be set before importing vllm).
+os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+
 import torch
 
 
@@ -161,17 +164,26 @@ def run_inproc_worker(args: argparse.Namespace) -> None:
     active_slots = 0
     g2_ok = True
     if is_us:
-        ec = llm.llm_engine.engine_core
-        inner = getattr(ec, "engine_core", ec)
-        w = getattr(inner.model_executor.driver_worker, "worker", inner.model_executor.driver_worker)
-        spec = getattr(w.model_runner, "speculator", None)
-        shim = getattr(spec, "_v2_shim", None)
-        if shim is not None:
-            active_slots = len(shim.slots._req_to_slot)
-            rt = shim.runtime
-            if rt.trainer is not None:
-                rt.trainer.wait_idle()
-                g2_ok = bool(rt.trainer._g2_trained)
+        shim = None
+        try:
+            ec = llm.llm_engine.engine_core
+            inner = getattr(ec, "engine_core", ec)
+            w = getattr(inner.model_executor.driver_worker, "worker", inner.model_executor.driver_worker)
+            spec = getattr(w.model_runner, "speculator", None)
+            shim = getattr(spec, "_v2_shim", None)
+        except Exception:
+            shim = None
+        if shim is None:
+            raise RuntimeError(
+                "Failed to locate in-process UniSpec shim (`shim is None`) for Gate 5 / Gate #1 "
+                "inspection. Ensure VLLM_ENABLE_V1_MULTIPROCESSING=0 is set before importing vllm "
+                f"(current value: {os.environ.get('VLLM_ENABLE_V1_MULTIPROCESSING')!r})."
+            )
+        active_slots = len(shim.slots._req_to_slot)
+        rt = shim.runtime
+        if rt.trainer is not None:
+            rt.trainer.wait_idle()
+            g2_ok = bool(rt.trainer._g2_trained)
 
     res["gate5_aborted_cleanly"] = aborted
     res["gate5_slot_table_active_after_drain"] = active_slots
@@ -372,6 +384,8 @@ def main() -> None:
         return
 
     summary: dict[str, Any] = {"model": args.model}
+    sub_env = dict(os.environ)
+    sub_env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     for mode in ("vanilla_ar", "unispec"):
         tmp = f"/tmp/ent_gate_{mode}.json"
         cmd = [
@@ -379,7 +393,7 @@ def main() -> None:
             "--mode", mode, "--model", args.model,
             "--ckpt", args.ckpt, "--adapter", args.adapter, "--out", tmp,
         ]
-        p = subprocess.run(cmd, check=False)
+        p = subprocess.run(cmd, check=False, env=sub_env)
         if p.returncode == 0 and Path(tmp).exists():
             summary[mode] = json.loads(Path(tmp).read_text(encoding="utf-8"))
         else:

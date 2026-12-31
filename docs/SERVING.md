@@ -8,7 +8,17 @@ UniSpec uses one shared **`48 MB` universal prior (`unispec-v1`)** and one nativ
 
 ### Python (`vLLM` / `SGLang` / `HuggingFace`)
 
-**Prebuilt wheel (recommended — no Rust or `nvcc` required, Python 3.11+, CUDA 12/13, `sm_80/86/89/90/100/120`):**
+**From `main` (recommended for the current `v2` / `Core1DS2-Next` runtime):**
+
+```bash
+git clone https://github.com/riceharvest/unispec.git
+cd unispec
+pip install -e . --no-build-isolation --no-deps
+# Or directly from GitHub:
+# pip install git+https://github.com/riceharvest/unispec.git
+```
+
+**Legacy prebuilt `v1.0.0` wheel (no Rust or `nvcc` required, Python 3.11+, CUDA 12/13, `sm_80/86/89/90/100/120` — predates the `v2` / `Core1DS2-Next` runtime):**
 
 ```bash
 pip install https://github.com/riceharvest/unispec/releases/download/v1.0.0/unispec-1.0.0-cp311-abi3-manylinux_2_34_x86_64.whl
@@ -17,14 +27,6 @@ pip install https://github.com/riceharvest/unispec/releases/download/v1.0.0/unis
 **Prebuilt standalone C-ABI tarballs (`libunispec_core.so` + `unispec.h` for `llama.cpp` / `Strata` / C++):**
 - CUDA: `https://github.com/riceharvest/unispec/releases/download/v1.0.0/unispec-core-v1.0.0-linux-x86_64-cuda.tar.gz`
 - Vulkan 1.1 (AMD / Intel XPU / NVIDIA): `https://github.com/riceharvest/unispec/releases/download/v1.0.0/unispec-core-v1.0.0-linux-x86_64-vulkan.tar.gz`
-
-**From source:**
-
-```bash
-git clone https://github.com/riceharvest/unispec.git
-cd unispec
-pip install -e . --no-build-isolation --no-deps
-```
 
 ### Universal Weights (`48 MB`)
 
@@ -77,7 +79,9 @@ unispec serve RadixArk/Qwen4-35B-A3B-NVFP4 --engine vllm --k 3 --cache-dir /var/
 
 # Or invoke vllm serve directly:
 UNISPEC_AUTO_DOWNLOAD=1 vllm serve RadixArk/Qwen4-35B-A3B-NVFP4 \
+  --max-num-seqs 64 \
   --gpu-memory-utilization 0.92 \
+  --compilation-config '{"max_cudagraph_capture_size": 512}' \
   --speculative-config '{
     "method": "unispec",
     "num_speculative_tokens": 3,
@@ -87,16 +91,21 @@ UNISPEC_AUTO_DOWNLOAD=1 vllm serve RadixArk/Qwen4-35B-A3B-NVFP4 \
   }'
 ```
 
-> **Tip (`K` choice):** Use `"num_speculative_tokens": 5` for latency-sensitive `B = 1` serving (`1.98×–2.39×`), or `3` for high-concurrency `B = 8..64` clusters.
+> **Tip (`K` choice & CUDA-graph capture cap):** Use `"num_speculative_tokens": 5` for latency-sensitive `B = 1` serving (`1.98×–2.39×` on workload-adapted completions), or `3` for high-concurrency `B = 8..64` clusters. Always ensure `max_cudagraph_capture_size >= max_num_seqs * (K + 1)` (either via `--compilation-config '{"max_cudagraph_capture_size": ...}'` / `recommended_vllm_compilation_config(max_num_seqs, num_speculative_tokens)` or by lowering `--max-num-seqs`) so verify batches at `B > 1` stay inside CUDA graphs instead of warning and falling back to eager.
+>
+> **Note (`LFM3-1.7B` / ShortConv models):** Upstream `vLLM V1` currently clamps ShortConv/hybrid models to `K = 0` because it lacks verified in-place ShortConv rejection rollback. To run `LiquidAI/LFM3-1.7B` with UniSpec speculative decoding, use **`llama.cpp`**, **`HFUniSpecShim`**, **`xe-serve`**, or a vLLM build with verified ShortConv rollback.
 
 ### Offline / Batch Python API (`vllm.LLM`)
 
 ```python
 from vllm import LLM, SamplingParams
+from unispec.vllm_plugin import recommended_vllm_compilation_config
 
 llm = LLM(
     model="Qwen/Qwen3-8B",
     tensor_parallel_size=1,  # TP=2, 4, 8 supported (0 MB extra VRAM on ranks 1..TP-1)
+    max_num_seqs=64,
+    compilation_config=recommended_vllm_compilation_config(max_num_seqs=64, num_speculative_tokens=3),
     speculative_config={
         "method": "unispec",
         "num_speculative_tokens": 3,
@@ -273,4 +282,5 @@ unispec_free(h);
 | `UNISPEC_BYPASS=1` | `0` | Instant zero-restart kill-switch (SPMD-safe across TP ranks) falling back to Vanilla AR. |
 | `adapter_cache_dir` | `None` | Enables crash-safe atomic `.safetensors` auto-save and Request-#0 warm-resume across restarts. |
 | `auto_ridge_stepdown` | `True` | Automatically sets `disable_by_batch_size` at the GPU compute ridge (`256 / (1 + K) - 1`) to protect p99 latency at extreme concurrency. |
+| `--compilation-config` | vLLM default (`512`) | Set `max_cudagraph_capture_size >= max_num_seqs * (K + 1)` (or use `recommended_vllm_compilation_config(...)`) so `B > 1` verify batches do not overflow CUDA graph capture into eager mode. |
 | `runtime.get_metrics()` | — | Returns live `alpha_ema`, `swaps_applied`, `train_steps_done`, `active_slots`, `bypass_active`, and NaN rollback count for Prometheus/Grafana scraping. |

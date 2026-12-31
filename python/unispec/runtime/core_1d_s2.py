@@ -562,7 +562,7 @@ class OpaqueFeatureBridge(nn.Module):
             return (cnt / (cnt + self.smooth_warmup_n0)).to(dtype=dtype)
         return (self.ema_count >= self.ema_warmup).to(dtype=dtype)
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def fit_prefill_ridge(
         self,
         h_prefill: torch.Tensor,       # [P, target_dim] or [P, n_taps, D]
@@ -659,7 +659,7 @@ class OpaqueFeatureBridge(nn.Module):
             f"(num_taps={self.num_taps}), got shape {tuple(h_raw.shape)}"
         )
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def update_ema(self, h_raw: torch.Tensor, valid_mask: torch.Tensor | None = None) -> None:
         """100% zero-sync GPU in-place EMA update (masks non-finite rows, padded rows & multi-layer taps)."""
         hf_raw = self.flatten_taps(h_raw.detach()).float()
@@ -706,7 +706,7 @@ class OpaqueFeatureBridge(nn.Module):
         hn = self.normalize(h_raw).to(dtype=self.fc1.weight.dtype)
         return F.silu(self.fc1(hn))
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def fold_target_rotation(
         self,
         r_target: torch.Tensor,
@@ -1344,7 +1344,7 @@ class HotVocabHead(nn.Module):
         self.register_buffer("hot_token_ids", torch.full((self.shortlist_size,), -1, dtype=torch.int32))
         self.register_buffer("hot_count", torch.zeros(1, dtype=torch.int32))
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def populate_shortlist(
         self,
         token_ids: Sequence[int] | torch.Tensor,

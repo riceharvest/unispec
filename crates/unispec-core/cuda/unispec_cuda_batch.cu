@@ -23,6 +23,7 @@ static constexpr cublasMath_t CUBLAS_TENSOR_OP_MATH = 1;
 static constexpr cublasComputeType_t CUBLAS_COMPUTE_32F = 68;
 static constexpr cublasGemmAlgo_t CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99;
 #endif
+#include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -33,6 +34,8 @@ static constexpr cublasGemmAlgo_t CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99;
 #include <cstdio>
 #include <cstring>
 #include <vector>
+
+namespace cg = cooperative_groups;
 
 // Dynamic cuBLAS symbol dispatch so a single wheel works across CUDA 12.x and CUDA 13.x
 // (PyTorch pre-loads libcublas.so.12 or libcublas.so.13 via RTLD_GLOBAL).
@@ -91,6 +94,7 @@ static constexpr int BATCH_CTX_HD = 64;
 static constexpr float BATCH_CTX_SCALE = 0.25f;
 static constexpr float BATCH_BRIDGE_SCALE = 16.0f / 256.0f;
 static constexpr int64_t BATCH_DEFAULT_EMA_WARMUP = 256;
+static constexpr int BATCH_COOP_MAX_G = 64;
 
 static constexpr int NUM_B_BUCKETS = 11;
 static constexpr int B_BUCKETS[NUM_B_BUCKETS] = {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024};
@@ -129,6 +133,171 @@ __device__ __forceinline__ float b_warp_sum(float v) {
         v += __shfl_down_sync(0xffffffffu, v, off);
     }
     return v;
+}
+
+// Coalesced 128-bit (8x fp16) warp-per-row dot product against fp32 shared vector (0 bank conflicts, 0 spills)
+__device__ __forceinline__ float b_warp_dot_f16_smem(
+    const __half* __restrict__ w_row,
+    const float* __restrict__ x_smem,
+    int D,
+    int lane
+) {
+    float acc = 0.0f;
+    if ((D & 7) == 0) {
+        const uint4* w8 = reinterpret_cast<const uint4*>(w_row);
+        const float4* x4 = reinterpret_cast<const float4*>(x_smem);
+        int n8 = D >> 3;
+        for (int k = lane; k < n8; k += 32) {
+            uint4 wv = w8[k];
+            float4 xa = x4[2 * k];
+            float4 xb = x4[2 * k + 1];
+            float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&wv.x));
+            float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&wv.y));
+            float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&wv.z));
+            float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&wv.w));
+            acc = fmaf(f0.x, xa.x, acc);
+            acc = fmaf(f0.y, xa.y, acc);
+            acc = fmaf(f1.x, xa.z, acc);
+            acc = fmaf(f1.y, xa.w, acc);
+            acc = fmaf(f2.x, xb.x, acc);
+            acc = fmaf(f2.y, xb.y, acc);
+            acc = fmaf(f3.x, xb.z, acc);
+            acc = fmaf(f3.y, xb.w, acc);
+        }
+    } else {
+        for (int j = lane; j < D; j += 32) {
+            acc = fmaf(__half2float(w_row[j]), x_smem[j], acc);
+        }
+    }
+    return b_warp_sum(acc);
+}
+
+// Fused 6-gate Byte-GRU coalesced 128-bit warp-per-row dot product (reuses s_inp & s_h across all 3 gates)
+__device__ __forceinline__ void b_warp_gru6_dots(
+    const __half* __restrict__ w_ir,
+    const __half* __restrict__ w_iz,
+    const __half* __restrict__ w_in,
+    const __half* __restrict__ w_hr,
+    const __half* __restrict__ w_hz,
+    const __half* __restrict__ w_hn,
+    const float* __restrict__ s_inp,
+    const float* __restrict__ s_h,
+    int hd,
+    int lane,
+    float& ir,
+    float& iz,
+    float& in_,
+    float& hr,
+    float& hz,
+    float& hn_
+) {
+    ir = 0.0f; iz = 0.0f; in_ = 0.0f;
+    hr = 0.0f; hz = 0.0f; hn_ = 0.0f;
+    if ((hd & 7) == 0) {
+        const uint4* u_ir = reinterpret_cast<const uint4*>(w_ir);
+        const uint4* u_iz = reinterpret_cast<const uint4*>(w_iz);
+        const uint4* u_in = reinterpret_cast<const uint4*>(w_in);
+        const uint4* u_hr = reinterpret_cast<const uint4*>(w_hr);
+        const uint4* u_hz = reinterpret_cast<const uint4*>(w_hz);
+        const uint4* u_hn = reinterpret_cast<const uint4*>(w_hn);
+        const float4* x4 = reinterpret_cast<const float4*>(s_inp);
+        const float4* h4 = reinterpret_cast<const float4*>(s_h);
+        int n8 = hd >> 3;
+        #define B_ACC8(acc_var, vec_u4, va, vb) do { \
+            float2 _f0 = __half22float2(*reinterpret_cast<const __half2*>(&(vec_u4).x)); \
+            float2 _f1 = __half22float2(*reinterpret_cast<const __half2*>(&(vec_u4).y)); \
+            float2 _f2 = __half22float2(*reinterpret_cast<const __half2*>(&(vec_u4).z)); \
+            float2 _f3 = __half22float2(*reinterpret_cast<const __half2*>(&(vec_u4).w)); \
+            (acc_var) = fmaf(_f0.x, (va).x, (acc_var)); \
+            (acc_var) = fmaf(_f0.y, (va).y, (acc_var)); \
+            (acc_var) = fmaf(_f1.x, (va).z, (acc_var)); \
+            (acc_var) = fmaf(_f1.y, (va).w, (acc_var)); \
+            (acc_var) = fmaf(_f2.x, (vb).x, (acc_var)); \
+            (acc_var) = fmaf(_f2.y, (vb).y, (acc_var)); \
+            (acc_var) = fmaf(_f3.x, (vb).z, (acc_var)); \
+            (acc_var) = fmaf(_f3.y, (vb).w, (acc_var)); \
+        } while (0)
+        for (int k = lane; k < n8; k += 32) {
+            float4 xa = x4[2 * k];
+            float4 xb = x4[2 * k + 1];
+            uint4 v0 = u_ir[k];
+            uint4 v1 = u_iz[k];
+            uint4 v2 = u_in[k];
+            B_ACC8(ir, v0, xa, xb);
+            B_ACC8(iz, v1, xa, xb);
+            B_ACC8(in_, v2, xa, xb);
+
+            float4 ha = h4[2 * k];
+            float4 hb = h4[2 * k + 1];
+            uint4 v3 = u_hr[k];
+            uint4 v4 = u_hz[k];
+            uint4 v5 = u_hn[k];
+            B_ACC8(hr, v3, ha, hb);
+            B_ACC8(hz, v4, ha, hb);
+            B_ACC8(hn_, v5, ha, hb);
+        }
+        #undef B_ACC8
+    } else {
+        for (int j = lane; j < hd; j += 32) {
+            float xv = s_inp[j];
+            float hv = s_h[j];
+            ir = fmaf(__half2float(w_ir[j]), xv, ir);
+            iz = fmaf(__half2float(w_iz[j]), xv, iz);
+            in_ = fmaf(__half2float(w_in[j]), xv, in_);
+            hr = fmaf(__half2float(w_hr[j]), hv, hr);
+            hz = fmaf(__half2float(w_hz[j]), hv, hz);
+            hn_ = fmaf(__half2float(w_hn[j]), hv, hn_);
+        }
+    }
+    ir = b_warp_sum(ir);
+    iz = b_warp_sum(iz);
+    in_ = b_warp_sum(in_);
+    hr = b_warp_sum(hr);
+    hz = b_warp_sum(hz);
+    hn_ = b_warp_sum(hn_);
+}
+
+__device__ __forceinline__ int32_t b_trie_hash_lookup(
+    const int64_t* __restrict__ edge_keys,
+    const int32_t* __restrict__ edge_vals,
+    uint64_t hash_mask,
+    int max_probe,
+    int32_t u,
+    int byte_val
+) {
+    int64_t key = (((int64_t)u) << 8) | (int64_t)byte_val;
+    uint64_t slot = (((uint64_t)key * 2654435761ULL) >> 4) & hash_mask;
+    for (int p = 0; p < max_probe; ++p) {
+        int64_t k_at = edge_keys[slot];
+        if (k_at == key) return edge_vals[slot];
+        if (k_at == -1) return -1;
+        slot = (slot + 1ULL) & hash_mask;
+    }
+    return -1;
+}
+
+// Exact lossless unique-suffix / leaf early-exit check at node `u` when `rem_budget` walk steps remain.
+// Returns true iff the walk terminates immediately with bit-exact (best_tok, steps, logp += 0).
+__device__ __forceinline__ bool b_try_unique_exit(
+    const int32_t* __restrict__ trie_unique_tok,
+    const int16_t* __restrict__ trie_unique_rem,
+    int32_t u,
+    int rem_budget,
+    int32_t& best_tok,
+    int32_t& steps
+) {
+    if (trie_unique_tok == nullptr || trie_unique_rem == nullptr || rem_budget <= 0) return false;
+    int32_t utok = trie_unique_tok[u];
+    if (utok < 0) return false;
+    int rem = (int)trie_unique_rem[u];
+    if (rem <= 0) return false;
+    if (rem - 1 <= rem_budget) {
+        best_tok = utok;
+        steps += (rem < rem_budget) ? rem : rem_budget;
+    } else {
+        steps += rem_budget;
+    }
+    return true;
 }
 
 __device__ __forceinline__ float b_sigmoid(float x) {
@@ -304,6 +473,7 @@ __global__ void k_batch_finalize_obs_z(
 
 // Batched OpaqueFeatureBridge input norm (supports both FP32 and native BF16 h_raw):
 // (nan_to_num(h) - mu) / sqrt(var + 1e-5) -> RMSNorm -> fp16
+// Single-pass register-cached for D <= 4096 (avoids reading h_raw/ema_mu/ema_var twice from HBM!).
 __global__ void k_batch_bridge_norm_f16(
     const void* __restrict__ h_raw_any,
     const int32_t* __restrict__ h_is_bf16,
@@ -318,16 +488,27 @@ __global__ void k_batch_bridge_norm_f16(
     bool is_bf16 = (h_is_bf16 != nullptr && *h_is_bf16 != 0);
     size_t row_off = (size_t)b * D;
     __half* out = h_norm_out + row_off;
+    float z_cache[16];
     float ss = 0.0f;
-    for (int i = tid; i < D; i += 256) {
+    #pragma unroll
+    for (int c = 0; c < 16; ++c) {
+        int i = c * 256 + tid;
+        if (i < D) {
+            float v = b_load_h_elem(h_raw_any, row_off + i, is_bf16);
+            if (!isfinite(v)) v = 0.0f;
+            v = fminf(fmaxf(v, -1e4f), 1e4f);
+            float std_inv = rsqrtf(fmaxf(ema_var[i], 0.0f) + 1e-5f);
+            float z = fminf(fmaxf((v - ema_mu[i]) * std_inv, -1e4f), 1e4f);
+            z_cache[c] = z;
+            ss = fmaf(z, z, ss);
+        }
+    }
+    for (int i = 16 * 256 + tid; i < D; i += 256) {
         float v = b_load_h_elem(h_raw_any, row_off + i, is_bf16);
         if (!isfinite(v)) v = 0.0f;
-        if (v > 1e4f) v = 1e4f;
-        if (v < -1e4f) v = -1e4f;
+        v = fminf(fmaxf(v, -1e4f), 1e4f);
         float std_inv = rsqrtf(fmaxf(ema_var[i], 0.0f) + 1e-5f);
-        float z = (v - ema_mu[i]) * std_inv;
-        if (z > 1e4f) z = 1e4f;
-        if (z < -1e4f) z = -1e4f;
+        float z = fminf(fmaxf((v - ema_mu[i]) * std_inv, -1e4f), 1e4f);
         ss = fmaf(z, z, ss);
     }
     ss = b_warp_sum(ss);
@@ -340,15 +521,17 @@ __global__ void k_batch_bridge_norm_f16(
     }
     __syncthreads();
     float inv = s_warp[0];
-    for (int i = tid; i < D; i += 256) {
+    #pragma unroll
+    for (int c = 0; c < 16; ++c) {
+        int i = c * 256 + tid;
+        if (i < D) out[i] = __float2half(z_cache[c] * inv);
+    }
+    for (int i = 16 * 256 + tid; i < D; i += 256) {
         float v = b_load_h_elem(h_raw_any, row_off + i, is_bf16);
         if (!isfinite(v)) v = 0.0f;
-        if (v > 1e4f) v = 1e4f;
-        if (v < -1e4f) v = -1e4f;
+        v = fminf(fmaxf(v, -1e4f), 1e4f);
         float std_inv = rsqrtf(fmaxf(ema_var[i], 0.0f) + 1e-5f);
-        float z = (v - ema_mu[i]) * std_inv;
-        if (z > 1e4f) z = 1e4f;
-        if (z < -1e4f) z = -1e4f;
+        float z = fminf(fmaxf((v - ema_mu[i]) * std_inv, -1e4f), 1e4f);
         out[i] = __float2half(z * inv);
     }
 }
@@ -431,7 +614,7 @@ __global__ void k_batch_add_bias_f16(__half* x, const __half* __restrict__ bias,
 
 // 1-block-per-row fused VocabByteTrie step (grid = B, block = 256):
 // Fuses byte_head_b bias add, masks legal child bytes + EOT + EOS, block-wide argmax + exact log-prob
-// accumulation, Knuth hash probe, in-place state update!
+// accumulation, Knuth hash probe, unique-suffix/leaf lossless early exit, in-place state update!
 __global__ void k_batch_trie_step(
     const __half* __restrict__ logits,       // [B, 258] (pre-bias)
     const __half* __restrict__ byte_head_b,  // [258]
@@ -439,9 +622,12 @@ __global__ void k_batch_trie_step(
     const uint64_t* __restrict__ child_bits, // [N_nodes, 4]
     const int64_t* __restrict__ edge_keys,
     const int32_t* __restrict__ edge_vals,
+    const int32_t* __restrict__ trie_unique_tok,
+    const int16_t* __restrict__ trie_unique_rem,
     uint64_t hash_mask,
     int max_probe,
     int primary_eos_id,
+    int rem_budget_after,
     int32_t* __restrict__ nodes,
     int32_t* __restrict__ b_in,
     int32_t* __restrict__ best_tok,
@@ -482,7 +668,7 @@ __global__ void k_batch_trie_step(
     for (int off = 16; off > 0; off >>= 1) {
         float ov = __shfl_down_sync(0xffffffffu, my_v, off);
         int oi = __shfl_down_sync(0xffffffffu, my_idx, off);
-        if (ov > my_v) { my_v = ov; my_idx = oi; }
+        if (ov > my_v || (ov == my_v && oi < my_idx)) { my_v = ov; my_idx = oi; }
     }
     __shared__ float s_v[8];
     __shared__ int s_i[8];
@@ -497,7 +683,7 @@ __global__ void k_batch_trie_step(
         float bv = s_v[0];
         int bi = s_i[0];
         for (int k = 1; k < 8; ++k) {
-            if (s_v[k] > bv) { bv = s_v[k]; bi = s_i[k]; }
+            if (s_v[k] > bv || (s_v[k] == bv && s_i[k] < bi)) { bv = s_v[k]; bi = s_i[k]; }
         }
         s_max = bv;
         s_best_i = bi;
@@ -518,45 +704,44 @@ __global__ void k_batch_trie_step(
         float sum_e = 0.0f;
         for (int k = 0; k < 8; ++k) sum_e += s_v[k];
         logp_acc[b] += -logf(fmaxf(sum_e, 1e-6f));
-        byte_steps[b] += 1;
+        int32_t st_cur = byte_steps[b] + 1;
 
         int bi = s_best_i;
         if (bi == BATCH_EOS_BYTE) {
             if (u == 0 && primary_eos_id >= 0) best_tok[b] = primary_eos_id;
+            byte_steps[b] = st_cur;
             done[b] = 1;
             return;
         }
         if (bi == BATCH_EOT_BYTE) {
             if (tok_u >= 0) best_tok[b] = tok_u;
+            byte_steps[b] = st_cur;
             done[b] = 1;
             return;
         }
-        // Knuth multiplicative hash probe in registers
-        int64_t key = (((int64_t)u) << 8) | (int64_t)bi;
-        uint64_t slot = (((uint64_t)key * 2654435761ULL) >> 4) & hash_mask;
-        bool found = false;
-        int32_t nxt = 0;
-        for (int p = 0; p < max_probe; ++p) {
-            int64_t k_at = edge_keys[slot];
-            if (k_at == key) { nxt = edge_vals[slot]; found = true; break; }
-            if (k_at == -1) break;
-            slot = (slot + 1) & hash_mask;
-        }
-        if (found) {
+        int32_t nxt = b_trie_hash_lookup(edge_keys, edge_vals, hash_mask, max_probe, u, bi);
+        if (nxt >= 0) {
             nodes[b] = nxt;
+            int32_t btok = best_tok[b];
             int32_t nt = trie_tok[nxt];
-            if (nt >= 0) best_tok[b] = nt;
+            if (nt >= 0) btok = nt;
             b_in[b] = bi;
+            if (b_try_unique_exit(trie_unique_tok, trie_unique_rem, nxt, rem_budget_after, btok, st_cur)) {
+                done[b] = 1;
+            }
+            best_tok[b] = btok;
+            byte_steps[b] = st_cur;
         } else {
+            byte_steps[b] = st_cur;
             done[b] = 1;
         }
     }
 }
 
 // Persistent Shared-Memory Early-Exit Byte-GRU + Byte-LoRA + VocabByteTrie Fallback Kernel
-// (grid = B, block = 256, supports hd <= 512, 0 register spills, 100% CUDA-graphable!).
-// Exits immediately per row on Tier-1 hit (0 steps) or EOT/EOS/leaf (typically 3-4 steps vs 20!).
-__global__ void k_batch_fused_byte_trie_walk(
+// (grid = B, block = 256, 8 warps/block, 100% coalesced uint4 warp-per-row loads, compact legal-edge
+// warp dispatch, lossless unique-suffix/leaf early exit, 0 register spills, 100% CUDA-graphable!).
+__global__ void __launch_bounds__(256, 3) k_batch_fused_byte_trie_walk(
     const __half* __restrict__ z_proj,         // [B, hd]
     const __half* __restrict__ sub_byte_emb,   // [259, hd]
     const __half* __restrict__ w_ih,           // [3*hd, hd]
@@ -572,6 +757,8 @@ __global__ void k_batch_fused_byte_trie_walk(
     const uint64_t* __restrict__ child_bits,   // [N_nodes, 4]
     const int64_t* __restrict__ edge_keys,
     const int32_t* __restrict__ edge_vals,
+    const int32_t* __restrict__ trie_unique_tok,
+    const int16_t* __restrict__ trie_unique_rem,
     uint64_t hash_mask,
     int max_probe,
     int primary_eos_id,
@@ -586,23 +773,28 @@ __global__ void k_batch_fused_byte_trie_walk(
     float* __restrict__ out_logp_acc,          // [B]
     int32_t* __restrict__ out_byte_steps       // [B]
 ) {
-    __shared__ float s_h[512];
-    __shared__ float s_inp[512];
-    __shared__ float s_hn[512];
-    __shared__ float s_lora[BATCH_LORA_RANK];
+    __shared__ __align__(16) float s_h[512];
+    __shared__ __align__(16) float s_inp[512];
+    __shared__ __align__(16) float s_hn[512];
+    __shared__ __align__(16) float s_lora[BATCH_LORA_RANK];
+    __shared__ int16_t s_legal[BATCH_BYTE_VOCAB];
+    __shared__ int s_wcnt[8];
+    __shared__ int s_woff[8];
     __shared__ float s_v[8];
     __shared__ int s_i[8];
+    __shared__ float s_e[8];
+    __shared__ int s_n_legal;
     __shared__ int32_t s_node;
     __shared__ int32_t s_b_in;
     __shared__ int32_t s_best_tok;
     __shared__ int32_t s_done;
     __shared__ int32_t s_steps;
     __shared__ float s_logp;
-    __shared__ float s_max;
-    __shared__ int s_best_i;
 
     int b = blockIdx.x;
     int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
 
     // Instant 0-step early exit when Tier-1 already supplied this token!
     if (t1_mask != nullptr && t1_drafts != nullptr && t1_mask[b * K_stride + step_idx] != 0) {
@@ -625,6 +817,13 @@ __global__ void k_batch_fused_byte_trie_walk(
         s_done = 0;
         s_steps = 0;
         s_logp = 0.0f;
+        int32_t bt = -1;
+        int32_t st = 0;
+        if (b_try_unique_exit(trie_unique_tok, trie_unique_rem, 0, max_walk_steps, bt, st)) {
+            s_best_tok = bt;
+            s_steps = st;
+            s_done = 1;
+        }
     }
     __syncthreads();
 
@@ -641,44 +840,37 @@ __global__ void k_batch_fused_byte_trie_walk(
         }
         __syncthreads();
 
-        // Fused GRU cell step across hd (writes h_new into s_hn to avoid aliasing s_h)
+        // Fused GRU cell step: warp-per-row coalesced uint4 loads across hd
         float ss = 0.0f;
-        for (int i = tid; i < hd; i += 256) {
-            const __half* w_ir = w_ih + (size_t)i * hd;
-            const __half* w_iz = w_ih + (size_t)(hd + i) * hd;
-            const __half* w_in = w_ih + (size_t)(2 * hd + i) * hd;
-            const __half* w_hr = w_hh + (size_t)i * hd;
-            const __half* w_hz = w_hh + (size_t)(hd + i) * hd;
-            const __half* w_hn = w_hh + (size_t)(2 * hd + i) * hd;
-
-            float ir = __half2float(b_ih[i]);
-            float iz = __half2float(b_ih[hd + i]);
-            float in_ = __half2float(b_ih[2 * hd + i]);
-            float hr = __half2float(b_hh[i]);
-            float hz = __half2float(b_hh[hd + i]);
-            float hn_ = __half2float(b_hh[2 * hd + i]);
-
-            #pragma unroll 4
-            for (int j = 0; j < hd; ++j) {
-                float xv = s_inp[j];
-                float hv = s_h[j];
-                ir = fmaf(__half2float(w_ir[j]), xv, ir);
-                iz = fmaf(__half2float(w_iz[j]), xv, iz);
-                in_ = fmaf(__half2float(w_in[j]), xv, in_);
-                hr = fmaf(__half2float(w_hr[j]), hv, hr);
-                hz = fmaf(__half2float(w_hz[j]), hv, hz);
-                hn_ = fmaf(__half2float(w_hn[j]), hv, hn_);
+        for (int i = warp_id; i < hd; i += 8) {
+            float ir, iz, in_, hr, hz, hn_;
+            b_warp_gru6_dots(
+                w_ih + (size_t)i * hd,
+                w_ih + (size_t)(hd + i) * hd,
+                w_ih + (size_t)(2 * hd + i) * hd,
+                w_hh + (size_t)i * hd,
+                w_hh + (size_t)(hd + i) * hd,
+                w_hh + (size_t)(2 * hd + i) * hd,
+                s_inp, s_h, hd, lane,
+                ir, iz, in_, hr, hz, hn_
+            );
+            if (lane == 0) {
+                ir += __half2float(b_ih[i]);
+                iz += __half2float(b_ih[hd + i]);
+                in_ += __half2float(b_ih[2 * hd + i]);
+                hr += __half2float(b_hh[i]);
+                hz += __half2float(b_hh[hd + i]);
+                hn_ += __half2float(b_hh[2 * hd + i]);
+                float h0 = s_h[i];
+                float r = b_sigmoid(ir + hr);
+                float z = b_sigmoid(iz + hz);
+                float n = tanhf(in_ + r * hn_);
+                float h_new = n + z * (h0 - n);
+                s_hn[i] = h_new;
+                ss = fmaf(h_new, h_new, ss);
             }
-            float h0 = s_h[i];
-            float r = b_sigmoid(ir + hr);
-            float z = b_sigmoid(iz + hz);
-            float n = tanhf(in_ + r * hn_);
-            float h_new = n + z * (h0 - n);
-            s_hn[i] = h_new;
-            ss = fmaf(h_new, h_new, ss);
         }
-        ss = b_warp_sum(ss);
-        if ((tid & 31) == 0) s_v[tid >> 5] = ss;
+        if (lane == 0) s_v[warp_id] = ss;
         __syncthreads();
         if (tid < 8) {
             float v = s_v[tid];
@@ -694,124 +886,108 @@ __global__ void k_batch_fused_byte_trie_walk(
         }
         __syncthreads();
 
-        // LoRA A projection (32 ranks computed by warp 0)
-        if (tid < BATCH_LORA_RANK) {
-            const __half* la_row = byte_lora_a + (size_t)tid * hd;
-            float acc = 0.0f;
-            #pragma unroll 4
-            for (int j = 0; j < hd; ++j) {
-                acc = fmaf(__half2float(la_row[j]), s_hn[j], acc);
-            }
-            s_lora[tid] = acc;
+        // LoRA A projection (32 ranks: 4 ranks per warp, coalesced uint4 loads!)
+        for (int r = warp_id; r < BATCH_LORA_RANK; r += 8) {
+            float acc = b_warp_dot_f16_smem(byte_lora_a + (size_t)r * hd, s_hn, hd, lane);
+            if (lane == 0) s_lora[r] = acc;
         }
-        __syncthreads();
 
-        // Masked ByteHead + LoRA B logits: only evaluate legal trie edges!
+        // Compact legal-edge list in SMEM (runs concurrently with LoRA A sync)
         int32_t u = s_node;
+        int32_t tok_u = trie_tok[u];
         uint64_t wmask = child_bits[(size_t)u * 4 + (tid >> 6)];
         bool legal = ((wmask >> (tid & 63)) & 1ULL) != 0ULL;
-        float raw_v = -1.0e9f;
+        unsigned ballot = __ballot_sync(0xffffffffu, legal);
+        int lane_rank = __popc(ballot & ((1u << lane) - 1u));
+        if (lane == 31) s_wcnt[warp_id] = __popc(ballot);
+        __syncthreads();
+        if (tid == 0) {
+            int acc = 0;
+            for (int w = 0; w < 8; ++w) {
+                s_woff[w] = acc;
+                acc += s_wcnt[w];
+            }
+            if (tok_u >= 0) s_legal[acc++] = (int16_t)BATCH_EOT_BYTE;
+            if (u == 0 && primary_eos_id >= 0) s_legal[acc++] = (int16_t)BATCH_EOS_BYTE;
+            s_n_legal = acc;
+        }
+        __syncthreads();
         if (legal) {
-            const __half* bh_row = byte_head_w + (size_t)tid * hd;
-            float lg = __half2float(byte_head_b[tid]);
-            #pragma unroll 4
-            for (int j = 0; j < hd; ++j) {
-                lg = fmaf(__half2float(bh_row[j]), s_hn[j], lg);
-            }
-            const __half* lb_row = byte_lora_b + (size_t)tid * BATCH_LORA_RANK;
-            #pragma unroll 4
-            for (int r = 0; r < BATCH_LORA_RANK; ++r) {
-                lg = fmaf(__half2float(lb_row[r]), s_lora[r], lg);
-            }
-            raw_v = lg;
-        }
-        float my_v = raw_v;
-        int my_idx = tid;
-
-        int32_t tok_u = trie_tok[u];
-        float v_eot = -1.0e9f;
-        float v_eos = -1.0e9f;
-        if (tid == 0) {
-            if (tok_u >= 0) {
-                const __half* bh_row = byte_head_w + (size_t)BATCH_EOT_BYTE * hd;
-                float lg = __half2float(byte_head_b[BATCH_EOT_BYTE]);
-                for (int j = 0; j < hd; ++j) lg = fmaf(__half2float(bh_row[j]), s_hn[j], lg);
-                const __half* lb_row = byte_lora_b + (size_t)BATCH_EOT_BYTE * BATCH_LORA_RANK;
-                for (int r = 0; r < BATCH_LORA_RANK; ++r) lg = fmaf(__half2float(lb_row[r]), s_lora[r], lg);
-                v_eot = lg;
-                if (v_eot > my_v) { my_v = v_eot; my_idx = BATCH_EOT_BYTE; }
-            }
-            if (u == 0 && primary_eos_id >= 0) {
-                const __half* bh_row = byte_head_w + (size_t)BATCH_EOS_BYTE * hd;
-                float lg = __half2float(byte_head_b[BATCH_EOS_BYTE]);
-                for (int j = 0; j < hd; ++j) lg = fmaf(__half2float(bh_row[j]), s_hn[j], lg);
-                const __half* lb_row = byte_lora_b + (size_t)BATCH_EOS_BYTE * BATCH_LORA_RANK;
-                for (int r = 0; r < BATCH_LORA_RANK; ++r) lg = fmaf(__half2float(lb_row[r]), s_lora[r], lg);
-                v_eos = lg;
-                if (v_eos > my_v) { my_v = v_eos; my_idx = BATCH_EOS_BYTE; }
-            }
-        }
-
-        for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_down_sync(0xffffffffu, my_v, off);
-            int oi = __shfl_down_sync(0xffffffffu, my_idx, off);
-            if (ov > my_v) { my_v = ov; my_idx = oi; }
-        }
-        if ((tid & 31) == 0) {
-            s_v[tid >> 5] = my_v;
-            s_i[tid >> 5] = my_idx;
-        }
-        __syncthreads();
-        if (tid == 0) {
-            float bv = s_v[0];
-            int bi_best = s_i[0];
-            for (int k = 1; k < 8; ++k) {
-                if (s_v[k] > bv) { bv = s_v[k]; bi_best = s_i[k]; }
-            }
-            s_max = bv;
-            s_best_i = bi_best;
+            s_legal[s_woff[warp_id] + lane_rank] = (int16_t)tid;
         }
         __syncthreads();
 
-        float my_e = legal ? expf(raw_v - s_max) : 0.0f;
-        if (tid == 0) {
-            if (tok_u >= 0) my_e += expf(v_eot - s_max);
-            if (u == 0 && primary_eos_id >= 0) my_e += expf(v_eos - s_max);
+        // Evaluate ONLY legal candidates (including EOT/EOS) with full 32-lane coalesced warps + online softmax
+        int n_legal = s_n_legal;
+        float w_max = -1.0e30f;
+        int w_idx = BATCH_BYTE_VOCAB;
+        float w_sum = 0.0f;
+        for (int idx = warp_id; idx < n_legal; idx += 8) {
+            int c = (int)s_legal[idx];
+            float lg = b_warp_dot_f16_smem(byte_head_w + (size_t)c * hd, s_hn, hd, lane);
+            float lb_dot = b_warp_sum(__half2float(byte_lora_b[(size_t)c * BATCH_LORA_RANK + lane]) * s_lora[lane]);
+            if (lane == 0) {
+                lg += __half2float(byte_head_b[c]) + lb_dot;
+                if (lg > w_max || (lg == w_max && c < w_idx)) {
+                    w_sum = (w_sum > 0.0f) ? (w_sum * expf(w_max - lg) + 1.0f) : 1.0f;
+                    w_max = lg;
+                    w_idx = c;
+                } else {
+                    w_sum += expf(lg - w_max);
+                }
+            }
         }
-        my_e = b_warp_sum(my_e);
-        if ((tid & 31) == 0) s_v[tid >> 5] = my_e;
+        if (lane == 0) {
+            s_v[warp_id] = w_max;
+            s_i[warp_id] = w_idx;
+            s_e[warp_id] = w_sum;
+        }
         __syncthreads();
 
         if (tid == 0) {
+            float bv = -1.0e30f;
+            int bi_best = BATCH_BYTE_VOCAB;
             float sum_e = 0.0f;
-            for (int k = 0; k < 8; ++k) sum_e += s_v[k];
+            for (int w = 0; w < 8; ++w) {
+                if (s_e[w] <= 0.0f) continue;
+                float cv = s_v[w];
+                int ci = s_i[w];
+                float ce = s_e[w];
+                if (cv > bv || (cv == bv && ci < bi_best)) {
+                    sum_e = (sum_e > 0.0f) ? (sum_e * expf(bv - cv) + ce) : ce;
+                    bv = cv;
+                    bi_best = ci;
+                } else {
+                    sum_e += ce * expf(cv - bv);
+                }
+            }
             s_logp += -logf(fmaxf(sum_e, 1e-6f));
-            s_steps += 1;
+            int32_t st_cur = s_steps + 1;
 
-            int bi_best = s_best_i;
             if (bi_best == BATCH_EOS_BYTE) {
                 if (u == 0 && primary_eos_id >= 0) s_best_tok = primary_eos_id;
+                s_steps = st_cur;
                 s_done = 1;
             } else if (bi_best == BATCH_EOT_BYTE) {
                 if (tok_u >= 0) s_best_tok = tok_u;
+                s_steps = st_cur;
                 s_done = 1;
             } else {
-                int64_t key = (((int64_t)u) << 8) | (int64_t)bi_best;
-                uint64_t slot = (((uint64_t)key * 2654435761ULL) >> 4) & hash_mask;
-                bool found = false;
-                int32_t nxt = 0;
-                for (int p = 0; p < max_probe; ++p) {
-                    int64_t k_at = edge_keys[slot];
-                    if (k_at == key) { nxt = edge_vals[slot]; found = true; break; }
-                    if (k_at == -1) break;
-                    slot = (slot + 1) & hash_mask;
-                }
-                if (found) {
+                int32_t nxt = b_trie_hash_lookup(edge_keys, edge_vals, hash_mask, max_probe, u, bi_best);
+                if (nxt >= 0) {
                     s_node = nxt;
+                    int32_t btok = s_best_tok;
                     int32_t nt = trie_tok[nxt];
-                    if (nt >= 0) s_best_tok = nt;
+                    if (nt >= 0) btok = nt;
                     s_b_in = bi_best;
+                    int rem_budget = max_walk_steps - (ws + 1);
+                    if (b_try_unique_exit(trie_unique_tok, trie_unique_rem, nxt, rem_budget, btok, st_cur)) {
+                        s_done = 1;
+                    }
+                    s_best_tok = btok;
+                    s_steps = st_cur;
                 } else {
+                    s_steps = st_cur;
                     s_done = 1;
                 }
             }
@@ -826,10 +1002,368 @@ __global__ void k_batch_fused_byte_trie_walk(
     }
 }
 
+// Multi-SM Cooperative Split-Row Early-Exit Byte-GRU + Byte-LoRA + VocabByteTrie Kernel!
+// Grid = dim3(G, B), Block = 256 (8 warps/block -> 8*G warps per row, saturates ALL SMs even at B=1!).
+// Uses ONLY 2 grid.sync() barriers per byte step, 100% coalesced uint4 loads, online softmax merge,
+// lossless unique-suffix/leaf early exit, 0 register spills, 100% CUDA-graphable!
+__global__ void __launch_bounds__(256, 3) k_batch_fused_byte_trie_walk_coop(
+    const __half* __restrict__ z_proj,         // [B, hd]
+    const __half* __restrict__ sub_byte_emb,   // [259, hd]
+    const __half* __restrict__ w_ih,           // [3*hd, hd]
+    const __half* __restrict__ b_ih,           // [3*hd]
+    const __half* __restrict__ w_hh,           // [3*hd, hd]
+    const __half* __restrict__ b_hh,           // [3*hd]
+    const __half* __restrict__ byte_norm_w,    // [hd]
+    const __half* __restrict__ byte_head_w,    // [258, hd]
+    const __half* __restrict__ byte_head_b,    // [258]
+    const __half* __restrict__ byte_lora_a,    // [32, hd]
+    const __half* __restrict__ byte_lora_b,    // [258, 32]
+    const int32_t* __restrict__ trie_tok,
+    const uint64_t* __restrict__ child_bits,   // [N_nodes, 4]
+    const int64_t* __restrict__ edge_keys,
+    const int32_t* __restrict__ edge_vals,
+    const int32_t* __restrict__ trie_unique_tok,
+    const int16_t* __restrict__ trie_unique_rem,
+    uint64_t hash_mask,
+    int max_probe,
+    int primary_eos_id,
+    int hd,
+    int every_step_z,
+    int max_walk_steps,
+    const int32_t* __restrict__ t1_drafts,
+    const uint8_t* __restrict__ t1_mask,
+    int K_stride,
+    int step_idx,
+    float* __restrict__ coop_h,                // [B, 512]
+    float* __restrict__ coop_ss,               // [B, BATCH_COOP_MAX_G]
+    float* __restrict__ coop_cmax,             // [B, BATCH_COOP_MAX_G]
+    int32_t* __restrict__ coop_cidx,           // [B, BATCH_COOP_MAX_G]
+    float* __restrict__ coop_csum,             // [B, BATCH_COOP_MAX_G]
+    int32_t* __restrict__ coop_done_cnt,       // [1]
+    int32_t* __restrict__ out_best_tok,        // [B]
+    float* __restrict__ out_logp_acc,          // [B]
+    int32_t* __restrict__ out_byte_steps       // [B]
+) {
+    __shared__ __align__(16) float s_h[512];
+    __shared__ __align__(16) float s_inp[512];
+    __shared__ __align__(16) float s_hn[512];
+    __shared__ __align__(16) float s_lora[BATCH_LORA_RANK];
+    __shared__ int16_t s_legal[BATCH_BYTE_VOCAB];
+    __shared__ int s_wcnt[8];
+    __shared__ int s_woff[8];
+    __shared__ float s_v[8];
+    __shared__ int s_i[8];
+    __shared__ float s_e[8];
+    __shared__ int s_n_legal;
+    __shared__ int32_t s_node;
+    __shared__ int32_t s_b_in;
+    __shared__ int32_t s_best_tok;
+    __shared__ int32_t s_done;
+    __shared__ int32_t s_steps;
+    __shared__ float s_logp;
+
+    cg::grid_group grid = cg::this_grid();
+    int g = blockIdx.x;
+    int G = gridDim.x;
+    int b = blockIdx.y;
+    int B = gridDim.y;
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+
+    bool t1_hit = (t1_mask != nullptr && t1_drafts != nullptr && t1_mask[b * K_stride + step_idx] != 0);
+    // Ultra-fast 0-barrier early exit for B == 1 Tier-1 hit
+    if (B == 1 && t1_hit) {
+        if (g == 0 && tid == 0) {
+            out_best_tok[0] = t1_drafts[step_idx];
+            out_logp_acc[0] = 0.0f;
+            out_byte_steps[0] = 1;
+        }
+        return;
+    }
+
+    if (B > 1 && g == 0 && b == 0 && tid == 0) {
+        *coop_done_cnt = 0;
+    }
+
+    const __half* zp_b = z_proj + (size_t)b * hd;
+    if (!t1_hit) {
+        for (int i = tid; i < hd; i += 256) {
+            s_h[i] = tanhf(__half2float(zp_b[i]));
+        }
+    }
+    if (tid == 0) {
+        if (t1_hit) {
+            s_best_tok = t1_drafts[b * K_stride + step_idx];
+            s_logp = 0.0f;
+            s_steps = 1;
+            s_done = 1;
+        } else {
+            s_node = 0;
+            s_b_in = BATCH_BYTE_VOCAB;
+            s_best_tok = -1;
+            s_done = 0;
+            s_steps = 0;
+            s_logp = 0.0f;
+            int32_t bt = -1;
+            int32_t st = 0;
+            if (b_try_unique_exit(trie_unique_tok, trie_unique_rem, 0, max_walk_steps, bt, st)) {
+                s_best_tok = bt;
+                s_steps = st;
+                s_done = 1;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (B > 1) {
+        grid.sync();
+        if (g == 0 && tid == 0 && s_done != 0) {
+            atomicAdd(coop_done_cnt, 1);
+        }
+    }
+
+    float* row_h = coop_h + (size_t)b * 512;
+    float* row_ss = coop_ss + (size_t)b * BATCH_COOP_MAX_G;
+    float* row_cmax = coop_cmax + (size_t)b * BATCH_COOP_MAX_G;
+    int32_t* row_cidx = coop_cidx + (size_t)b * BATCH_COOP_MAX_G;
+    float* row_csum = coop_csum + (size_t)b * BATCH_COOP_MAX_G;
+    int stride_w = G * 8;
+    int base_w = g * 8 + warp_id;
+
+    for (int ws = 0; ws < max_walk_steps; ++ws) {
+        if (B == 1 && s_done != 0) break;
+
+        // Phase 1: Split-row Byte-GRU across G blocks (100% coalesced uint4 loads)
+        if (s_done == 0) {
+            int32_t bi = s_b_in;
+            if (bi < 0 || bi > BATCH_BYTE_VOCAB) bi = BATCH_BYTE_VOCAB;
+            const __half* emb_row = sub_byte_emb + (size_t)bi * hd;
+            for (int i = tid; i < hd; i += 256) {
+                float v = __half2float(emb_row[i]);
+                if (every_step_z) v += __half2float(zp_b[i]);
+                s_inp[i] = v;
+            }
+            __syncthreads();
+
+            float ss = 0.0f;
+            for (int i = base_w; i < hd; i += stride_w) {
+                float ir, iz, in_, hr, hz, hn_;
+                b_warp_gru6_dots(
+                    w_ih + (size_t)i * hd,
+                    w_ih + (size_t)(hd + i) * hd,
+                    w_ih + (size_t)(2 * hd + i) * hd,
+                    w_hh + (size_t)i * hd,
+                    w_hh + (size_t)(hd + i) * hd,
+                    w_hh + (size_t)(2 * hd + i) * hd,
+                    s_inp, s_h, hd, lane,
+                    ir, iz, in_, hr, hz, hn_
+                );
+                if (lane == 0) {
+                    ir += __half2float(b_ih[i]);
+                    iz += __half2float(b_ih[hd + i]);
+                    in_ += __half2float(b_ih[2 * hd + i]);
+                    hr += __half2float(b_hh[i]);
+                    hz += __half2float(b_hh[hd + i]);
+                    hn_ += __half2float(b_hh[2 * hd + i]);
+                    float h0 = s_h[i];
+                    float r = b_sigmoid(ir + hr);
+                    float z = b_sigmoid(iz + hz);
+                    float n = tanhf(in_ + r * hn_);
+                    float h_new = n + z * (h0 - n);
+                    row_h[i] = h_new;
+                    ss = fmaf(h_new, h_new, ss);
+                }
+            }
+            if (lane == 0) s_v[warp_id] = ss;
+            __syncthreads();
+            if (tid < 8) {
+                float v = s_v[tid];
+                for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffu, v, off);
+                if (tid == 0) row_ss[g] = v;
+            }
+        }
+
+        // Barrier #1: all row_h, row_ss, and prior coop_done_cnt updates visible across grid
+        grid.sync();
+        if (B > 1 && *coop_done_cnt >= B) break;
+
+        // Phase 2: RMSNorm + LoRA A (L2-resident) + Split-edge Masked ByteHead + LoRA B
+        if (s_done == 0) {
+            float g_ss = (tid < G) ? row_ss[tid] : 0.0f;
+            g_ss = b_warp_sum(g_ss);
+            if (lane == 0) s_v[warp_id] = g_ss;
+            __syncthreads();
+            if (tid < 8) {
+                float v = (tid < ((G + 31) >> 5)) ? s_v[tid] : 0.0f;
+                for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffu, v, off);
+                if (tid == 0) s_v[0] = rsqrtf(v / (float)hd + 1e-6f);
+            }
+            __syncthreads();
+            float inv_rms = s_v[0];
+            for (int i = tid; i < hd; i += 256) {
+                float h_new = row_h[i];
+                s_h[i] = h_new;
+                s_hn[i] = h_new * inv_rms * __half2float(byte_norm_w[i]);
+            }
+            __syncthreads();
+
+            // L2-resident LoRA A (24 KB) computed locally per block to eliminate an entire grid.sync()!
+            for (int r = warp_id; r < BATCH_LORA_RANK; r += 8) {
+                float acc = b_warp_dot_f16_smem(byte_lora_a + (size_t)r * hd, s_hn, hd, lane);
+                if (lane == 0) s_lora[r] = acc;
+            }
+
+            // Build compact legal-edge list in SMEM
+            int32_t u = s_node;
+            int32_t tok_u = trie_tok[u];
+            uint64_t wmask = child_bits[(size_t)u * 4 + (tid >> 6)];
+            bool legal = ((wmask >> (tid & 63)) & 1ULL) != 0ULL;
+            unsigned ballot = __ballot_sync(0xffffffffu, legal);
+            int lane_rank = __popc(ballot & ((1u << lane) - 1u));
+            if (lane == 31) s_wcnt[warp_id] = __popc(ballot);
+            __syncthreads();
+            if (tid == 0) {
+                int acc = 0;
+                for (int w = 0; w < 8; ++w) {
+                    s_woff[w] = acc;
+                    acc += s_wcnt[w];
+                }
+                if (tok_u >= 0) s_legal[acc++] = (int16_t)BATCH_EOT_BYTE;
+                if (u == 0 && primary_eos_id >= 0) s_legal[acc++] = (int16_t)BATCH_EOS_BYTE;
+                s_n_legal = acc;
+            }
+            __syncthreads();
+            if (legal) {
+                s_legal[s_woff[warp_id] + lane_rank] = (int16_t)tid;
+            }
+            __syncthreads();
+
+            int n_legal = s_n_legal;
+            float w_max = -1.0e30f;
+            int w_idx = BATCH_BYTE_VOCAB;
+            float w_sum = 0.0f;
+            for (int idx = base_w; idx < n_legal; idx += stride_w) {
+                int c = (int)s_legal[idx];
+                float lg = b_warp_dot_f16_smem(byte_head_w + (size_t)c * hd, s_hn, hd, lane);
+                float lb_dot = b_warp_sum(__half2float(byte_lora_b[(size_t)c * BATCH_LORA_RANK + lane]) * s_lora[lane]);
+                if (lane == 0) {
+                    lg += __half2float(byte_head_b[c]) + lb_dot;
+                    if (lg > w_max || (lg == w_max && c < w_idx)) {
+                        w_sum = (w_sum > 0.0f) ? (w_sum * expf(w_max - lg) + 1.0f) : 1.0f;
+                        w_max = lg;
+                        w_idx = c;
+                    } else {
+                        w_sum += expf(lg - w_max);
+                    }
+                }
+            }
+            if (lane == 0) {
+                s_v[warp_id] = w_max;
+                s_i[warp_id] = w_idx;
+                s_e[warp_id] = w_sum;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                float bv = -1.0e30f;
+                int bi_best = BATCH_BYTE_VOCAB;
+                float sum_e = 0.0f;
+                for (int w = 0; w < 8; ++w) {
+                    if (s_e[w] <= 0.0f) continue;
+                    float cv = s_v[w];
+                    int ci = s_i[w];
+                    float ce = s_e[w];
+                    if (cv > bv || (cv == bv && ci < bi_best)) {
+                        sum_e = (sum_e > 0.0f) ? (sum_e * expf(bv - cv) + ce) : ce;
+                        bv = cv;
+                        bi_best = ci;
+                    } else {
+                        sum_e += ce * expf(cv - bv);
+                    }
+                }
+                row_cmax[g] = bv;
+                row_cidx[g] = bi_best;
+                row_csum[g] = sum_e;
+            }
+        }
+
+        // Barrier #2: all per-block online softmax partials visible
+        grid.sync();
+
+        // Every block (g, b) deterministically reduces G partials + hash probe + unique-suffix early exit
+        if (s_done == 0) {
+            if (tid == 0) {
+                float bv = -1.0e30f;
+                int bi_best = BATCH_BYTE_VOCAB;
+                float sum_e = 0.0f;
+                for (int k = 0; k < G; ++k) {
+                    float ce = row_csum[k];
+                    if (ce <= 0.0f) continue;
+                    float cv = row_cmax[k];
+                    int ci = row_cidx[k];
+                    if (cv > bv || (cv == bv && ci < bi_best)) {
+                        sum_e = (sum_e > 0.0f) ? (sum_e * expf(bv - cv) + ce) : ce;
+                        bv = cv;
+                        bi_best = ci;
+                    } else {
+                        sum_e += ce * expf(cv - bv);
+                    }
+                }
+                s_logp += -logf(fmaxf(sum_e, 1e-6f));
+                int32_t u = s_node;
+                int32_t tok_u = trie_tok[u];
+                int32_t st_cur = s_steps + 1;
+                int32_t became_done = 0;
+
+                if (bi_best == BATCH_EOS_BYTE) {
+                    if (u == 0 && primary_eos_id >= 0) s_best_tok = primary_eos_id;
+                    s_steps = st_cur;
+                    s_done = 1;
+                    became_done = 1;
+                } else if (bi_best == BATCH_EOT_BYTE) {
+                    if (tok_u >= 0) s_best_tok = tok_u;
+                    s_steps = st_cur;
+                    s_done = 1;
+                    became_done = 1;
+                } else {
+                    int32_t nxt = b_trie_hash_lookup(edge_keys, edge_vals, hash_mask, max_probe, u, bi_best);
+                    if (nxt >= 0) {
+                        s_node = nxt;
+                        int32_t btok = s_best_tok;
+                        int32_t nt = trie_tok[nxt];
+                        if (nt >= 0) btok = nt;
+                        s_b_in = bi_best;
+                        int rem_budget = max_walk_steps - (ws + 1);
+                        if (b_try_unique_exit(trie_unique_tok, trie_unique_rem, nxt, rem_budget, btok, st_cur)) {
+                            s_done = 1;
+                            became_done = 1;
+                        }
+                        s_best_tok = btok;
+                        s_steps = st_cur;
+                    } else {
+                        s_steps = st_cur;
+                        s_done = 1;
+                        became_done = 1;
+                    }
+                }
+                if (B > 1 && became_done && g == 0) {
+                    atomicAdd(coop_done_cnt, 1);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (g == 0 && tid == 0) {
+        out_best_tok[b] = s_best_tok;
+        out_logp_acc[b] = s_logp;
+        out_byte_steps[b] = s_steps;
+    }
+}
+
 // Batched GPU 1-Fork Micro-Tree Kernel (grid = B, block = 256, 0 host syncs!):
-// Evaluates root byte step 0 from z_proj[b], extracts top-2 legal first bytes (b1, b2) & ratio=exp(v2-v1),
-// and if ratio >= alt_ratio_thresh walks the runner-up branch b2 with early exit to emit alt_tok0!
-__global__ void k_batch_trie_top2_fork(
+// Coalesced uint4 warp-per-row GRU + compact legal-edge ByteHead + lossless unique-suffix early exit!
+__global__ void __launch_bounds__(256, 3) k_batch_trie_top2_fork(
     const __half* __restrict__ z_proj,         // [B, hd]
     const __half* __restrict__ sub_byte_emb,   // [259, hd]
     const __half* __restrict__ w_ih,           // [3*hd, hd]
@@ -845,6 +1379,8 @@ __global__ void k_batch_trie_top2_fork(
     const uint64_t* __restrict__ child_bits,
     const int64_t* __restrict__ edge_keys,
     const int32_t* __restrict__ edge_vals,
+    const int32_t* __restrict__ trie_unique_tok,
+    const int16_t* __restrict__ trie_unique_rem,
     uint64_t hash_mask,
     int max_probe,
     int primary_eos_id,
@@ -859,14 +1395,18 @@ __global__ void k_batch_trie_top2_fork(
     float* __restrict__ out_alt_ratio,         // [B]
     uint8_t* __restrict__ out_has_fork         // [B]
 ) {
-    __shared__ float s_h[512];
-    __shared__ float s_inp[512];
-    __shared__ float s_hn[512];
-    __shared__ float s_lora[BATCH_LORA_RANK];
+    __shared__ __align__(16) float s_h[512];
+    __shared__ __align__(16) float s_inp[512];
+    __shared__ __align__(16) float s_hn[512];
+    __shared__ __align__(16) float s_lora[BATCH_LORA_RANK];
+    __shared__ int16_t s_legal[BATCH_BYTE_VOCAB];
+    __shared__ int s_wcnt[8];
+    __shared__ int s_woff[8];
     __shared__ float s_v1[8];
     __shared__ int s_i1[8];
     __shared__ float s_v2[8];
     __shared__ int s_i2[8];
+    __shared__ int s_n_legal;
     __shared__ int32_t s_node;
     __shared__ int32_t s_b_in;
     __shared__ int32_t s_best_tok;
@@ -875,6 +1415,8 @@ __global__ void k_batch_trie_top2_fork(
 
     int b = blockIdx.x;
     int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
 
     // Skip fork when Tier-1 already hit step 0 or primary_drafts[b, 0] is abstained (-1)
     int32_t prim0 = primary_drafts[b * K_stride];
@@ -897,42 +1439,37 @@ __global__ void k_batch_trie_top2_fork(
     }
     __syncthreads();
 
-    // Root GRU step 0
+    // Root GRU step 0 (coalesced uint4 warp-per-row)
     float ss = 0.0f;
-    for (int i = tid; i < hd; i += 256) {
-        const __half* w_ir = w_ih + (size_t)i * hd;
-        const __half* w_iz = w_ih + (size_t)(hd + i) * hd;
-        const __half* w_in = w_ih + (size_t)(2 * hd + i) * hd;
-        const __half* w_hr = w_hh + (size_t)i * hd;
-        const __half* w_hz = w_hh + (size_t)(hd + i) * hd;
-        const __half* w_hn = w_hh + (size_t)(2 * hd + i) * hd;
-        float ir = __half2float(b_ih[i]);
-        float iz = __half2float(b_ih[hd + i]);
-        float in_ = __half2float(b_ih[2 * hd + i]);
-        float hr = __half2float(b_hh[i]);
-        float hz = __half2float(b_hh[hd + i]);
-        float hn_ = __half2float(b_hh[2 * hd + i]);
-        #pragma unroll 4
-        for (int j = 0; j < hd; ++j) {
-            float xv = s_inp[j];
-            float hv = s_h[j];
-            ir = fmaf(__half2float(w_ir[j]), xv, ir);
-            iz = fmaf(__half2float(w_iz[j]), xv, iz);
-            in_ = fmaf(__half2float(w_in[j]), xv, in_);
-            hr = fmaf(__half2float(w_hr[j]), hv, hr);
-            hz = fmaf(__half2float(w_hz[j]), hv, hz);
-            hn_ = fmaf(__half2float(w_hn[j]), hv, hn_);
+    for (int i = warp_id; i < hd; i += 8) {
+        float ir, iz, in_, hr, hz, hn_;
+        b_warp_gru6_dots(
+            w_ih + (size_t)i * hd,
+            w_ih + (size_t)(hd + i) * hd,
+            w_ih + (size_t)(2 * hd + i) * hd,
+            w_hh + (size_t)i * hd,
+            w_hh + (size_t)(hd + i) * hd,
+            w_hh + (size_t)(2 * hd + i) * hd,
+            s_inp, s_h, hd, lane,
+            ir, iz, in_, hr, hz, hn_
+        );
+        if (lane == 0) {
+            ir += __half2float(b_ih[i]);
+            iz += __half2float(b_ih[hd + i]);
+            in_ += __half2float(b_ih[2 * hd + i]);
+            hr += __half2float(b_hh[i]);
+            hz += __half2float(b_hh[hd + i]);
+            hn_ += __half2float(b_hh[2 * hd + i]);
+            float h0 = s_h[i];
+            float r = b_sigmoid(ir + hr);
+            float z = b_sigmoid(iz + hz);
+            float n = tanhf(in_ + r * hn_);
+            float h_new = n + z * (h0 - n);
+            s_hn[i] = h_new;
+            ss = fmaf(h_new, h_new, ss);
         }
-        float h0 = s_h[i];
-        float r = b_sigmoid(ir + hr);
-        float z = b_sigmoid(iz + hz);
-        float n = tanhf(in_ + r * hn_);
-        float h_new = n + z * (h0 - n);
-        s_hn[i] = h_new;
-        ss = fmaf(h_new, h_new, ss);
     }
-    ss = b_warp_sum(ss);
-    if ((tid & 31) == 0) s_v1[tid >> 5] = ss;
+    if (lane == 0) s_v1[warp_id] = ss;
     __syncthreads();
     if (tid < 8) {
         float v = s_v1[tid];
@@ -948,60 +1485,47 @@ __global__ void k_batch_trie_top2_fork(
     }
     __syncthreads();
 
-    if (tid < BATCH_LORA_RANK) {
-        const __half* la_row = byte_lora_a + (size_t)tid * hd;
-        float acc = 0.0f;
-        #pragma unroll 4
-        for (int j = 0; j < hd; ++j) acc = fmaf(__half2float(la_row[j]), s_hn[j], acc);
-        s_lora[tid] = acc;
+    for (int r = warp_id; r < BATCH_LORA_RANK; r += 8) {
+        float acc = b_warp_dot_f16_smem(byte_lora_a + (size_t)r * hd, s_hn, hd, lane);
+        if (lane == 0) s_lora[r] = acc;
     }
-    __syncthreads();
 
-    // Evaluate legal root bytes (0..255) + optional EOS (257) and reduce top-2
+    // Compact legal root candidates (0..255 + optional EOS)
     uint64_t wmask0 = child_bits[tid >> 6];
     bool legal0 = ((wmask0 >> (tid & 63)) & 1ULL) != 0ULL;
-    float v1 = -1.0e9f;
-    int i1 = -1;
-    float v2 = -1.0e9f;
-    int i2 = -1;
-    if (legal0) {
-        const __half* bh_row = byte_head_w + (size_t)tid * hd;
-        float lg = __half2float(byte_head_b[tid]);
-        #pragma unroll 4
-        for (int j = 0; j < hd; ++j) lg = fmaf(__half2float(bh_row[j]), s_hn[j], lg);
-        const __half* lb_row = byte_lora_b + (size_t)tid * BATCH_LORA_RANK;
-        #pragma unroll 4
-        for (int r = 0; r < BATCH_LORA_RANK; ++r) lg = fmaf(__half2float(lb_row[r]), s_lora[r], lg);
-        v1 = lg;
-        i1 = tid;
+    unsigned ballot0 = __ballot_sync(0xffffffffu, legal0);
+    int lane_rank0 = __popc(ballot0 & ((1u << lane) - 1u));
+    if (lane == 31) s_wcnt[warp_id] = __popc(ballot0);
+    __syncthreads();
+    if (tid == 0) {
+        int acc = 0;
+        for (int w = 0; w < 8; ++w) {
+            s_woff[w] = acc;
+            acc += s_wcnt[w];
+        }
+        if (primary_eos_id >= 0) s_legal[acc++] = (int16_t)BATCH_EOS_BYTE;
+        s_n_legal = acc;
     }
-    if (tid == 0 && primary_eos_id >= 0) {
-        const __half* bh_row = byte_head_w + (size_t)BATCH_EOS_BYTE * hd;
-        float lg = __half2float(byte_head_b[BATCH_EOS_BYTE]);
-        for (int j = 0; j < hd; ++j) lg = fmaf(__half2float(bh_row[j]), s_hn[j], lg);
-        const __half* lb_row = byte_lora_b + (size_t)BATCH_EOS_BYTE * BATCH_LORA_RANK;
-        for (int r = 0; r < BATCH_LORA_RANK; ++r) lg = fmaf(__half2float(lb_row[r]), s_lora[r], lg);
-        if (lg > v1) { v2 = v1; i2 = i1; v1 = lg; i1 = BATCH_EOS_BYTE; }
-        else if (lg > v2) { v2 = lg; i2 = BATCH_EOS_BYTE; }
-    }
-    // Warp top-2 reduction
-    for (int off = 16; off > 0; off >>= 1) {
-        float ov1 = __shfl_down_sync(0xffffffffu, v1, off);
-        int oi1 = __shfl_down_sync(0xffffffffu, i1, off);
-        float ov2 = __shfl_down_sync(0xffffffffu, v2, off);
-        int oi2 = __shfl_down_sync(0xffffffffu, i2, off);
-        if (ov1 > v1) {
-            float prev_v1 = v1; int prev_i1 = i1;
-            v1 = ov1; i1 = oi1;
-            if (prev_v1 > ov2) { v2 = prev_v1; i2 = prev_i1; }
-            else { v2 = ov2; i2 = oi2; }
-        } else if (ov1 > v2) {
-            v2 = ov1; i2 = oi1;
+    __syncthreads();
+    if (legal0) s_legal[s_woff[warp_id] + lane_rank0] = (int16_t)tid;
+    __syncthreads();
+
+    int n_legal0 = s_n_legal;
+    float v1 = -1.0e9f, v2 = -1.0e9f;
+    int i1 = -1, i2 = -1;
+    for (int idx = warp_id; idx < n_legal0; idx += 8) {
+        int c = (int)s_legal[idx];
+        float lg = b_warp_dot_f16_smem(byte_head_w + (size_t)c * hd, s_hn, hd, lane);
+        float lb_dot = b_warp_sum(__half2float(byte_lora_b[(size_t)c * BATCH_LORA_RANK + lane]) * s_lora[lane]);
+        if (lane == 0) {
+            lg += __half2float(byte_head_b[c]) + lb_dot;
+            if (lg > v1) { v2 = v1; i2 = i1; v1 = lg; i1 = c; }
+            else if (lg > v2) { v2 = lg; i2 = c; }
         }
     }
-    if ((tid & 31) == 0) {
-        s_v1[tid >> 5] = v1; s_i1[tid >> 5] = i1;
-        s_v2[tid >> 5] = v2; s_i2[tid >> 5] = i2;
+    if (lane == 0) {
+        s_v1[warp_id] = v1; s_i1[warp_id] = i1;
+        s_v2[warp_id] = v2; s_i2[warp_id] = i2;
     }
     __syncthreads();
 
@@ -1029,29 +1553,27 @@ __global__ void k_batch_trie_top2_fork(
                 s_best_tok = primary_eos_id;
                 s_done = 1;
             } else if (bi2 < 256) {
-                int64_t key = (int64_t)bi2;
-                uint64_t slot = (((uint64_t)key * 2654435761ULL) >> 4) & hash_mask;
-                bool found = false;
-                int32_t nxt = 0;
-                for (int p = 0; p < max_probe; ++p) {
-                    int64_t k_at = edge_keys[slot];
-                    if (k_at == key) { nxt = edge_vals[slot]; found = true; break; }
-                    if (k_at == -1) break;
-                    slot = (slot + 1) & hash_mask;
-                }
-                if (found) {
+                int32_t nxt = b_trie_hash_lookup(edge_keys, edge_vals, hash_mask, max_probe, 0, bi2);
+                if (nxt >= 0) {
                     s_node = nxt;
+                    int32_t btok = -1;
                     int32_t nt = trie_tok[nxt];
-                    if (nt >= 0) s_best_tok = nt;
+                    if (nt >= 0) btok = nt;
                     s_b_in = bi2;
-                    s_done = 0;
+                    int32_t dummy_st = 1;
+                    if (b_try_unique_exit(trie_unique_tok, trie_unique_rem, nxt, max_walk_steps - 1, btok, dummy_st)) {
+                        s_done = 1;
+                    } else {
+                        s_done = 0;
+                    }
+                    s_best_tok = btok;
                 }
             }
         }
     }
     __syncthreads();
 
-    // Finish walking runner-up branch with per-block early exit
+    // Finish walking runner-up branch with coalesced warp-per-row + unique-suffix early exit
     for (int ws = 1; ws < max_walk_steps; ++ws) {
         if (s_done != 0) break;
 
@@ -1065,40 +1587,35 @@ __global__ void k_batch_trie_top2_fork(
         __syncthreads();
 
         float ss_w = 0.0f;
-        for (int i = tid; i < hd; i += 256) {
-            const __half* w_ir = w_ih + (size_t)i * hd;
-            const __half* w_iz = w_ih + (size_t)(hd + i) * hd;
-            const __half* w_in = w_ih + (size_t)(2 * hd + i) * hd;
-            const __half* w_hr = w_hh + (size_t)i * hd;
-            const __half* w_hz = w_hh + (size_t)(hd + i) * hd;
-            const __half* w_hn = w_hh + (size_t)(2 * hd + i) * hd;
-            float ir = __half2float(b_ih[i]);
-            float iz = __half2float(b_ih[hd + i]);
-            float in_ = __half2float(b_ih[2 * hd + i]);
-            float hr = __half2float(b_hh[i]);
-            float hz = __half2float(b_hh[hd + i]);
-            float hn_ = __half2float(b_hh[2 * hd + i]);
-            #pragma unroll 4
-            for (int j = 0; j < hd; ++j) {
-                float xv = s_inp[j];
-                float hv = s_h[j];
-                ir = fmaf(__half2float(w_ir[j]), xv, ir);
-                iz = fmaf(__half2float(w_iz[j]), xv, iz);
-                in_ = fmaf(__half2float(w_in[j]), xv, in_);
-                hr = fmaf(__half2float(w_hr[j]), hv, hr);
-                hz = fmaf(__half2float(w_hz[j]), hv, hz);
-                hn_ = fmaf(__half2float(w_hn[j]), hv, hn_);
+        for (int i = warp_id; i < hd; i += 8) {
+            float ir, iz, in_, hr, hz, hn_;
+            b_warp_gru6_dots(
+                w_ih + (size_t)i * hd,
+                w_ih + (size_t)(hd + i) * hd,
+                w_ih + (size_t)(2 * hd + i) * hd,
+                w_hh + (size_t)i * hd,
+                w_hh + (size_t)(hd + i) * hd,
+                w_hh + (size_t)(2 * hd + i) * hd,
+                s_inp, s_h, hd, lane,
+                ir, iz, in_, hr, hz, hn_
+            );
+            if (lane == 0) {
+                ir += __half2float(b_ih[i]);
+                iz += __half2float(b_ih[hd + i]);
+                in_ += __half2float(b_ih[2 * hd + i]);
+                hr += __half2float(b_hh[i]);
+                hz += __half2float(b_hh[hd + i]);
+                hn_ += __half2float(b_hh[2 * hd + i]);
+                float h0 = s_h[i];
+                float r = b_sigmoid(ir + hr);
+                float z = b_sigmoid(iz + hz);
+                float n = tanhf(in_ + r * hn_);
+                float h_new = n + z * (h0 - n);
+                s_hn[i] = h_new;
+                ss_w = fmaf(h_new, h_new, ss_w);
             }
-            float h0 = s_h[i];
-            float r = b_sigmoid(ir + hr);
-            float z = b_sigmoid(iz + hz);
-            float n = tanhf(in_ + r * hn_);
-            float h_new = n + z * (h0 - n);
-            s_hn[i] = h_new;
-            ss_w = fmaf(h_new, h_new, ss_w);
         }
-        ss_w = b_warp_sum(ss_w);
-        if ((tid & 31) == 0) s_v1[tid >> 5] = ss_w;
+        if (lane == 0) s_v1[warp_id] = ss_w;
         __syncthreads();
         if (tid < 8) {
             float v = s_v1[tid];
@@ -1114,70 +1631,68 @@ __global__ void k_batch_trie_top2_fork(
         }
         __syncthreads();
 
-        if (tid < BATCH_LORA_RANK) {
-            const __half* la_row = byte_lora_a + (size_t)tid * hd;
-            float acc = 0.0f;
-            #pragma unroll 4
-            for (int j = 0; j < hd; ++j) acc = fmaf(__half2float(la_row[j]), s_hn[j], acc);
-            s_lora[tid] = acc;
+        for (int r = warp_id; r < BATCH_LORA_RANK; r += 8) {
+            float acc = b_warp_dot_f16_smem(byte_lora_a + (size_t)r * hd, s_hn, hd, lane);
+            if (lane == 0) s_lora[r] = acc;
         }
-        __syncthreads();
 
         int32_t u = s_node;
+        int32_t tok_u = trie_tok[u];
         uint64_t wmask = child_bits[(size_t)u * 4 + (tid >> 6)];
         bool legal = ((wmask >> (tid & 63)) & 1ULL) != 0ULL;
-        float my_v = -1.0e9f;
-        int my_idx = tid;
-        if (legal) {
-            const __half* bh_row = byte_head_w + (size_t)tid * hd;
-            float lg = __half2float(byte_head_b[tid]);
-            #pragma unroll 4
-            for (int j = 0; j < hd; ++j) lg = fmaf(__half2float(bh_row[j]), s_hn[j], lg);
-            const __half* lb_row = byte_lora_b + (size_t)tid * BATCH_LORA_RANK;
-            #pragma unroll 4
-            for (int r = 0; r < BATCH_LORA_RANK; ++r) lg = fmaf(__half2float(lb_row[r]), s_lora[r], lg);
-            my_v = lg;
-        }
-        int32_t tok_u = trie_tok[u];
-        if (tid == 0 && tok_u >= 0) {
-            const __half* bh_row = byte_head_w + (size_t)BATCH_EOT_BYTE * hd;
-            float lg = __half2float(byte_head_b[BATCH_EOT_BYTE]);
-            for (int j = 0; j < hd; ++j) lg = fmaf(__half2float(bh_row[j]), s_hn[j], lg);
-            const __half* lb_row = byte_lora_b + (size_t)BATCH_EOT_BYTE * BATCH_LORA_RANK;
-            for (int r = 0; r < BATCH_LORA_RANK; ++r) lg = fmaf(__half2float(lb_row[r]), s_lora[r], lg);
-            if (lg > my_v) { my_v = lg; my_idx = BATCH_EOT_BYTE; }
-        }
-        for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_down_sync(0xffffffffu, my_v, off);
-            int oi = __shfl_down_sync(0xffffffffu, my_idx, off);
-            if (ov > my_v) { my_v = ov; my_idx = oi; }
-        }
-        if ((tid & 31) == 0) { s_v1[tid >> 5] = my_v; s_i1[tid >> 5] = my_idx; }
+        unsigned ballot = __ballot_sync(0xffffffffu, legal);
+        int lane_rank = __popc(ballot & ((1u << lane) - 1u));
+        if (lane == 31) s_wcnt[warp_id] = __popc(ballot);
         __syncthreads();
         if (tid == 0) {
-            float bv = s_v1[0]; int bi_best = s_i1[0];
-            for (int k = 1; k < 8; ++k) {
-                if (s_v1[k] > bv) { bv = s_v1[k]; bi_best = s_i1[k]; }
+            int acc = 0;
+            for (int w = 0; w < 8; ++w) {
+                s_woff[w] = acc;
+                acc += s_wcnt[w];
+            }
+            if (tok_u >= 0) s_legal[acc++] = (int16_t)BATCH_EOT_BYTE;
+            s_n_legal = acc;
+        }
+        __syncthreads();
+        if (legal) s_legal[s_woff[warp_id] + lane_rank] = (int16_t)tid;
+        __syncthreads();
+
+        int n_legal = s_n_legal;
+        float w_max = -1.0e9f;
+        int w_idx = BATCH_BYTE_VOCAB;
+        for (int idx = warp_id; idx < n_legal; idx += 8) {
+            int c = (int)s_legal[idx];
+            float lg = b_warp_dot_f16_smem(byte_head_w + (size_t)c * hd, s_hn, hd, lane);
+            float lb_dot = b_warp_sum(__half2float(byte_lora_b[(size_t)c * BATCH_LORA_RANK + lane]) * s_lora[lane]);
+            if (lane == 0) {
+                lg += __half2float(byte_head_b[c]) + lb_dot;
+                if (lg > w_max || (lg == w_max && c < w_idx)) { w_max = lg; w_idx = c; }
+            }
+        }
+        if (lane == 0) { s_v1[warp_id] = w_max; s_i1[warp_id] = w_idx; }
+        __syncthreads();
+        if (tid == 0) {
+            float bv = -1.0e9f;
+            int bi_best = BATCH_BYTE_VOCAB;
+            for (int k = 0; k < 8; ++k) {
+                if (s_v1[k] > bv || (s_v1[k] == bv && s_i1[k] < bi_best)) { bv = s_v1[k]; bi_best = s_i1[k]; }
             }
             if (bi_best == BATCH_EOT_BYTE) {
                 if (tok_u >= 0) s_best_tok = tok_u;
                 s_done = 1;
             } else {
-                int64_t key = (((int64_t)u) << 8) | (int64_t)bi_best;
-                uint64_t slot = (((uint64_t)key * 2654435761ULL) >> 4) & hash_mask;
-                bool found = false;
-                int32_t nxt = 0;
-                for (int p = 0; p < max_probe; ++p) {
-                    int64_t k_at = edge_keys[slot];
-                    if (k_at == key) { nxt = edge_vals[slot]; found = true; break; }
-                    if (k_at == -1) break;
-                    slot = (slot + 1) & hash_mask;
-                }
-                if (found) {
+                int32_t nxt = b_trie_hash_lookup(edge_keys, edge_vals, hash_mask, max_probe, u, bi_best);
+                if (nxt >= 0) {
                     s_node = nxt;
+                    int32_t btok = s_best_tok;
                     int32_t nt = trie_tok[nxt];
-                    if (nt >= 0) s_best_tok = nt;
+                    if (nt >= 0) btok = nt;
                     s_b_in = bi_best;
+                    int32_t dummy_st = ws + 1;
+                    if (b_try_unique_exit(trie_unique_tok, trie_unique_rem, nxt, max_walk_steps - (ws + 1), btok, dummy_st)) {
+                        s_done = 1;
+                    }
+                    s_best_tok = btok;
                 } else {
                     s_done = 1;
                 }
@@ -1571,6 +2086,10 @@ struct UniSpecBatchCtx {
     uint64_t* trie_child_bits = nullptr;
     int64_t* edge_keys = nullptr;
     int32_t* edge_vals = nullptr;
+    int32_t* trie_unique_tok = nullptr;
+    int16_t* trie_unique_rem = nullptr;
+    int num_sms = 1;
+    int coop_max_blocks = 0;
 
     // Live online adapters (updated via 2 us D2D copy from PyTorch AsyncAdapterTrainer!)
     __half* w_res = nullptr;        // [d_u, d_u] row-major
@@ -1641,11 +2160,214 @@ struct UniSpecBatchCtx {
     int32_t* d_byte_steps = nullptr;// [max_b]
     float* d_knapsack_cum = nullptr;// [max_b * max_k]
     uint8_t* d_knapsack_keep = nullptr;// [max_b * max_k]
+    float* d_coop_h = nullptr;      // [max_b * 512]
+    float* d_coop_ss = nullptr;     // [max_b * BATCH_COOP_MAX_G]
+    float* d_coop_cmax = nullptr;   // [max_b * BATCH_COOP_MAX_G]
+    int32_t* d_coop_cidx = nullptr; // [max_b * BATCH_COOP_MAX_G]
+    float* d_coop_csum = nullptr;   // [max_b * BATCH_COOP_MAX_G]
+    int32_t* d_coop_done_cnt = nullptr; // [1]
 
     // 2D CUDA graphs: [b_idx * (max_t + 1) + T] and [b_idx * (max_k + 1) + K]
     std::vector<cudaGraphExec_t> g_obs;
     std::vector<cudaGraphExec_t> g_prop;
 };
+
+static inline int popcnt64_host(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_popcountll(x);
+#else
+    int c = 0;
+    while (x) { x &= (x - 1ULL); ++c; }
+    return c;
+#endif
+}
+
+static inline int ctz64_host(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctzll(x);
+#else
+    int c = 0;
+    while ((x & 1ULL) == 0ULL) { x >>= 1; ++c; }
+    return c;
+#endif
+}
+
+static void build_trie_unique_tables(
+    const int32_t* trie_tok,
+    const uint64_t* trie_child_bits,
+    size_t num_nodes,
+    const int64_t* edge_keys,
+    const int32_t* edge_vals,
+    uint64_t hash_mask,
+    int max_probe,
+    int primary_eos_id,
+    std::vector<int32_t>& out_utok,
+    std::vector<int16_t>& out_urem
+) {
+    out_utok.assign(num_nodes, -1);
+    out_urem.assign(num_nodes, 0);
+    if (num_nodes == 0 || !trie_tok || !trie_child_bits || !edge_keys || !edge_vals) return;
+
+    std::vector<uint8_t> state(num_nodes, 0); // 0=unvisited, 1=visiting, 2=done
+    std::vector<size_t> path;
+    path.reserve(64);
+
+    auto host_lookup = [&](size_t u, int b) -> int32_t {
+        int64_t key = (((int64_t)u) << 8) | (int64_t)b;
+        uint64_t slot = (((uint64_t)key * 2654435761ULL) >> 4) & hash_mask;
+        for (int p = 0; p < max_probe; ++p) {
+            int64_t k_at = edge_keys[slot];
+            if (k_at == key) return edge_vals[slot];
+            if (k_at == -1) return -1;
+            slot = (slot + 1ULL) & hash_mask;
+        }
+        return -1;
+    };
+
+    for (size_t start = 0; start < num_nodes; ++start) {
+        if (state[start] == 2) continue;
+        path.clear();
+        size_t cur = start;
+        int32_t resolved_tok = -1;
+        int32_t resolved_rem = 0;
+
+        while (true) {
+            if (state[cur] == 2) {
+                resolved_tok = out_utok[cur];
+                resolved_rem = out_urem[cur];
+                break;
+            }
+            if (state[cur] == 1) {
+                // Defensive cycle guard
+                resolved_tok = -1;
+                resolved_rem = 0;
+                break;
+            }
+            state[cur] = 1;
+            path.push_back(cur);
+
+            if (cur == 0 && primary_eos_id >= 0) {
+                resolved_tok = -1;
+                resolved_rem = 0;
+                break;
+            }
+            const uint64_t* bits = trie_child_bits + cur * 4;
+            int deg = popcnt64_host(bits[0]) + popcnt64_host(bits[1]) +
+                      popcnt64_host(bits[2]) + popcnt64_host(bits[3]);
+            int32_t tok_u = trie_tok[cur];
+            if (deg == 0) {
+                if (tok_u >= 0) {
+                    resolved_tok = tok_u;
+                    resolved_rem = 1;
+                } else {
+                    resolved_tok = -1;
+                    resolved_rem = 0;
+                }
+                break;
+            }
+            if (deg == 1 && tok_u < 0) {
+                int single_b = -1;
+                for (int w = 0; w < 4; ++w) {
+                    if (bits[w] != 0ULL) {
+                        single_b = (w << 6) + ctz64_host(bits[w]);
+                        break;
+                    }
+                }
+                int32_t nxt = (single_b >= 0) ? host_lookup(cur, single_b) : -1;
+                if (nxt >= 0 && (size_t)nxt < num_nodes) {
+                    cur = (size_t)nxt;
+                    continue;
+                }
+            }
+            resolved_tok = -1;
+            resolved_rem = 0;
+            break;
+        }
+
+        // Unwind path back-to-front
+        int32_t cur_tok = resolved_tok;
+        int32_t cur_rem = resolved_rem;
+        // If we stopped because cur was already state==2, cur is not in path; otherwise cur IS path.back()
+        bool tail_in_path = (!path.empty() && path.back() == cur && state[cur] == 1);
+        for (size_t idx = path.size(); idx > 0; --idx) {
+            size_t u = path[idx - 1];
+            if (tail_in_path && idx == path.size()) {
+                out_utok[u] = cur_tok;
+                out_urem[u] = (int16_t)((cur_tok >= 0 && cur_rem < 32000) ? cur_rem : 0);
+            } else {
+                if (cur_tok >= 0 && cur_rem > 0 && cur_rem < 32000) {
+                    cur_rem += 1;
+                    out_utok[u] = cur_tok;
+                    out_urem[u] = (int16_t)cur_rem;
+                } else {
+                    cur_tok = -1;
+                    cur_rem = 0;
+                    out_utok[u] = -1;
+                    out_urem[u] = 0;
+                }
+            }
+            state[u] = 2;
+        }
+    }
+}
+
+static inline int choose_coop_g(const UniSpecBatchCtx* c, int B) {
+    if (!c || c->coop_max_blocks <= 1 || B <= 0 || B > 16 || c->hd > 512) return 1;
+    int max_useful = (c->hd + 7) / 8;
+    if (max_useful > BATCH_COOP_MAX_G) max_useful = BATCH_COOP_MAX_G;
+    int target_grid = c->num_sms * 2;
+    if (target_grid > c->coop_max_blocks) target_grid = c->coop_max_blocks;
+    int g = target_grid / B;
+    if (g > max_useful) g = max_useful;
+    if (g < 2) return 1;
+    return g;
+}
+
+static void launch_fused_byte_trie_walk(
+    UniSpecBatchCtx* c,
+    int B,
+    const int32_t* t1_drafts,
+    const uint8_t* t1_mask,
+    int K_stride,
+    int step_idx,
+    int32_t* out_best_tok,
+    float* out_logp_acc,
+    int32_t* out_byte_steps,
+    cudaStream_t s
+) {
+    int G = choose_coop_g(c, B);
+    if (G >= 2) {
+        dim3 grid((unsigned)G, (unsigned)B, 1);
+        dim3 block(256, 1, 1);
+        void* args[] = {
+            &c->d_z_proj, &c->sub_byte_emb,
+            &c->byte_gru_w_ih, &c->byte_gru_b_ih, &c->byte_gru_w_hh, &c->byte_gru_b_hh,
+            &c->byte_norm_w, &c->byte_head_w, &c->byte_head_b, &c->byte_lora_a, &c->byte_lora_b,
+            &c->trie_tok, &c->trie_child_bits, &c->edge_keys, &c->edge_vals,
+            &c->trie_unique_tok, &c->trie_unique_rem,
+            &c->hash_mask, &c->max_probe, &c->primary_eos_id,
+            &c->hd, &c->every_step_z, &c->max_walk_steps,
+            &t1_drafts, &t1_mask, &K_stride, &step_idx,
+            &c->d_coop_h, &c->d_coop_ss, &c->d_coop_cmax, &c->d_coop_cidx, &c->d_coop_csum, &c->d_coop_done_cnt,
+            &out_best_tok, &out_logp_acc, &out_byte_steps
+        };
+        B_CUDA_CHECK(cudaLaunchCooperativeKernel(
+            (void*)k_batch_fused_byte_trie_walk_coop, grid, block, args, 0, s
+        ));
+    } else {
+        k_batch_fused_byte_trie_walk<<<B, 256, 0, s>>>(
+            c->d_z_proj, c->sub_byte_emb,
+            c->byte_gru_w_ih, c->byte_gru_b_ih, c->byte_gru_w_hh, c->byte_gru_b_hh,
+            c->byte_norm_w, c->byte_head_w, c->byte_head_b, c->byte_lora_a, c->byte_lora_b,
+            c->trie_tok, c->trie_child_bits, c->edge_keys, c->edge_vals,
+            c->trie_unique_tok, c->trie_unique_rem,
+            c->hash_mask, c->max_probe, c->primary_eos_id,
+            c->hd, c->every_step_z, c->max_walk_steps,
+            t1_drafts, t1_mask, K_stride, step_idx,
+            out_best_tok, out_logp_acc, out_byte_steps
+        );
+    }
+}
 
 static inline void gemm_f16_nt(
     cublasHandle_t h,
@@ -1829,20 +2551,17 @@ static void record_propose_bk(UniSpecBatchCtx* c, int B, int K, cudaStream_t s) 
         }
 
         // Byte-trie decode across all B rows in parallel:
-        // - For B <= 16 (latency-bound regime) and hd <= 512: single persistent early-exit kernel
-        //   (skips Tier-1 rows in 0 steps, exits per row on EOT/EOS/leaf, ~180->1 launches!).
-        // - For B >= 32 (Tensor-Core throughput regime): cuBLAS GEMMs + bias-fused k_batch_trie_step.
+        // - For B <= 64 and hd <= 512: multi-SM cooperative (B<=16) or single-block (B=32..64)
+        //   coalesced uint4 warp-per-row early-exit kernel with lossless unique-suffix exit!
+        // - For B > 64 (large-batch Tensor-Core regime): cuBLAS GEMMs + bias-fused k_batch_trie_step.
         gemm_f16_nt(c->cublas, B, hd, d_u, c->d_z_eff, c->z_to_gru_w, c->d_z_proj, 0.0f);
-        if (B <= 16 && hd <= 512) {
-            k_batch_fused_byte_trie_walk<<<B, 256, 0, s>>>(
-                c->d_z_proj, c->sub_byte_emb,
-                c->byte_gru_w_ih, c->byte_gru_b_ih, c->byte_gru_w_hh, c->byte_gru_b_hh,
-                c->byte_norm_w, c->byte_head_w, c->byte_head_b, c->byte_lora_a, c->byte_lora_b,
-                c->trie_tok, c->trie_child_bits, c->edge_keys, c->edge_vals,
-                c->hash_mask, c->max_probe, c->primary_eos_id,
-                hd, c->every_step_z, c->max_walk_steps,
+        int fused_b_cap = (hd <= 256) ? 32 : 16;
+        if (B <= fused_b_cap && hd <= 512) {
+            launch_fused_byte_trie_walk(
+                c, B,
                 c->d_t1_drafts, c->d_t1_mask, K, step,
-                c->d_best_tok, c->d_logp_acc, c->d_byte_steps
+                c->d_best_tok, c->d_logp_acc, c->d_byte_steps,
+                s
             );
         } else {
             k_batch_tanh_copy_f16<<<(B * hd + 255) / 256, 256, 0, s>>>(c->d_z_proj, c->d_bh, B * hd);
@@ -1866,7 +2585,8 @@ static void record_propose_bk(UniSpecBatchCtx* c, int B, int K, cudaStream_t s) 
                 gemm_f16_nt(c->cublas, B, BATCH_BYTE_VOCAB, BATCH_LORA_RANK, c->d_blora, c->byte_lora_b, c->d_blogits, 1.0f);
                 k_batch_trie_step<<<B, 256, 0, s>>>(
                     c->d_blogits, c->byte_head_b, c->trie_tok, c->trie_child_bits, c->edge_keys, c->edge_vals,
-                    c->hash_mask, c->max_probe, c->primary_eos_id,
+                    c->trie_unique_tok, c->trie_unique_rem,
+                    c->hash_mask, c->max_probe, c->primary_eos_id, c->max_walk_steps - (ws + 1),
                     c->d_nodes, c->d_b_in, c->d_best_tok, c->d_done, c->d_logp_acc, c->d_byte_steps
                 );
             }
@@ -2094,6 +2814,34 @@ UniSpecBatchCtx* unispec_batch_create_ex(
     c->edge_keys = alloc_and_upload_raw<int64_t>(edge_keys, hash_cap);
     c->edge_vals = alloc_and_upload_raw<int32_t>(edge_vals, hash_cap);
 
+    // Precompute lossless unique-suffix / leaf early-exit tables once at mount (<3 ms on CPU)
+    std::vector<int32_t> h_utok;
+    std::vector<int16_t> h_urem;
+    build_trie_unique_tables(
+        trie_tok, trie_child_bits, num_trie_nodes, edge_keys, edge_vals,
+        c->hash_mask, c->max_probe, c->primary_eos_id, h_utok, h_urem
+    );
+    c->trie_unique_tok = alloc_and_upload_raw<int32_t>(h_utok.data(), num_trie_nodes);
+    c->trie_unique_rem = alloc_and_upload_raw<int16_t>(h_urem.data(), num_trie_nodes);
+
+    // Query SM count and cooperative-launch occupancy for multi-SM small-B byte-trie walk
+    int dev_id = 0;
+    if (cudaGetDevice(&dev_id) == cudaSuccess) {
+        int sm_cnt = 1;
+        int coop_ok = 0;
+        cudaDeviceGetAttribute(&sm_cnt, cudaDevAttrMultiProcessorCount, dev_id);
+        cudaDeviceGetAttribute(&coop_ok, cudaDevAttrCooperativeLaunch, dev_id);
+        c->num_sms = sm_cnt > 0 ? sm_cnt : 1;
+        if (coop_ok) {
+            int max_b_per_sm = 0;
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &max_b_per_sm, k_batch_fused_byte_trie_walk_coop, 256, 0) == cudaSuccess &&
+                max_b_per_sm > 0) {
+                c->coop_max_blocks = max_b_per_sm * c->num_sms;
+            }
+        }
+    }
+
     c->w_res = alloc_and_upload_f16(nullptr, (size_t)d_u * d_u);
     c->byte_lora_a = alloc_and_upload_f16(nullptr, (size_t)BATCH_LORA_RANK * hd);
     c->byte_lora_b = alloc_and_upload_f16(nullptr, (size_t)BATCH_BYTE_VOCAB * BATCH_LORA_RANK);
@@ -2155,6 +2903,12 @@ UniSpecBatchCtx* unispec_batch_create_ex(
     c->d_byte_steps = alloc_and_upload_raw<int32_t>(nullptr, (size_t)cap_b);
     c->d_knapsack_cum = alloc_and_upload_raw<float>(nullptr, (size_t)cap_b * eff_k);
     c->d_knapsack_keep = alloc_and_upload_raw<uint8_t>(nullptr, (size_t)cap_b * eff_k);
+    c->d_coop_h = alloc_and_upload_raw<float>(nullptr, (size_t)cap_b * 512);
+    c->d_coop_ss = alloc_and_upload_raw<float>(nullptr, (size_t)cap_b * BATCH_COOP_MAX_G);
+    c->d_coop_cmax = alloc_and_upload_raw<float>(nullptr, (size_t)cap_b * BATCH_COOP_MAX_G);
+    c->d_coop_cidx = alloc_and_upload_raw<int32_t>(nullptr, (size_t)cap_b * BATCH_COOP_MAX_G);
+    c->d_coop_csum = alloc_and_upload_raw<float>(nullptr, (size_t)cap_b * BATCH_COOP_MAX_G);
+    c->d_coop_done_cnt = alloc_and_upload_raw<int32_t>(nullptr, 1);
     if (hidden_dim > 0 && eff_cw > 0) {
         c->ctx_q_w = alloc_and_upload_f16(nullptr, (size_t)BATCH_BRIDGE_MID * d_u);
         c->ctx_v_w = alloc_and_upload_f16(nullptr, (size_t)BATCH_BRIDGE_MID * BATCH_BRIDGE_MID);
@@ -2492,6 +3246,7 @@ void unispec_batch_propose_tree_dev(
         c->byte_gru_w_ih, c->byte_gru_b_ih, c->byte_gru_w_hh, c->byte_gru_b_hh,
         c->byte_norm_w, c->byte_head_w, c->byte_head_b, c->byte_lora_a, c->byte_lora_b,
         c->trie_tok, c->trie_child_bits, c->edge_keys, c->edge_vals,
+        c->trie_unique_tok, c->trie_unique_rem,
         c->hash_mask, c->max_probe, c->primary_eos_id,
         c->hd, c->every_step_z, c->max_walk_steps,
         c->d_out_drafts,
@@ -2517,17 +3272,13 @@ void unispec_batch_fused_trie_walk_dev(
     cudaStream_t s = reinterpret_cast<cudaStream_t>(stream_ptr);
     B_CUBLAS_CHECK(g_cublas.set_stream(c->cublas, s));
     gemm_f16_nt(c->cublas, B, c->hd, c->d_u, reinterpret_cast<const __half*>(d_z_eff_f16), c->z_to_gru_w, c->d_z_proj, 0.0f);
-    k_batch_fused_byte_trie_walk<<<B, 256, 0, s>>>(
-        c->d_z_proj, c->sub_byte_emb,
-        c->byte_gru_w_ih, c->byte_gru_b_ih, c->byte_gru_w_hh, c->byte_gru_b_hh,
-        c->byte_norm_w, c->byte_head_w, c->byte_head_b, c->byte_lora_a, c->byte_lora_b,
-        c->trie_tok, c->trie_child_bits, c->edge_keys, c->edge_vals,
-        c->hash_mask, c->max_probe, c->primary_eos_id,
-        c->hd, c->every_step_z, c->max_walk_steps,
+    launch_fused_byte_trie_walk(
+        c, B,
         nullptr, nullptr, 1, 0,
         reinterpret_cast<int32_t*>(d_out_tok_i32),
         d_out_logp_f32_or_null ? reinterpret_cast<float*>(d_out_logp_f32_or_null) : c->d_logp_acc,
-        d_out_steps_i32_or_null ? reinterpret_cast<int32_t*>(d_out_steps_i32_or_null) : c->d_byte_steps
+        d_out_steps_i32_or_null ? reinterpret_cast<int32_t*>(d_out_steps_i32_or_null) : c->d_byte_steps,
+        s
     );
 }
 
@@ -2615,6 +3366,7 @@ void unispec_batch_destroy(UniSpecBatchCtx* c) {
     cudaFree(c->byte_norm_w); cudaFree(c->byte_head_w); cudaFree(c->byte_head_b);
     cudaFree(c->e_q8); cudaFree(c->e_scale);
     cudaFree(c->trie_tok); cudaFree(c->trie_child_bits); cudaFree(c->edge_keys); cudaFree(c->edge_vals);
+    cudaFree(c->trie_unique_tok); cudaFree(c->trie_unique_rem);
     cudaFree(c->w_res); cudaFree(c->byte_lora_a); cudaFree(c->byte_lora_b);
     if (c->hidden_dim > 0) {
         cudaFree(c->bridge_fc1); cudaFree(c->bridge_fc2);
@@ -2637,6 +3389,8 @@ void unispec_batch_destroy(UniSpecBatchCtx* c) {
     cudaFree(c->d_nodes); cudaFree(c->d_b_in); cudaFree(c->d_best_tok); cudaFree(c->d_done);
     cudaFree(c->d_logp_acc); cudaFree(c->d_byte_steps);
     cudaFree(c->d_knapsack_cum); cudaFree(c->d_knapsack_keep);
+    cudaFree(c->d_coop_h); cudaFree(c->d_coop_ss);
+    cudaFree(c->d_coop_cmax); cudaFree(c->d_coop_cidx); cudaFree(c->d_coop_csum); cudaFree(c->d_coop_done_cnt);
     if (c->cap_stream) cudaStreamDestroy(c->cap_stream);
     if (c->cublas && g_cublas.destroy) g_cublas.destroy(c->cublas);
     delete c;

@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
 """Qwen4-35B-A3B-NVFP4 Online Gear-2 Maturity Curve (0 -> 60 -> 300 -> 1,000 prompts)
 + B>=64 Auto-Ridge-Stepdown Verification (`B*(1+K) >= 256 -> K=0 FULL graph`).
+
+Note: Requires `VLLM_ENABLE_V1_MULTIPROCESSING=0` (enforced automatically below before
+importing `vllm`) so the worker can access the in-process UniSpec runtime handle.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
+
+# Required for in-process UniSpec runtime handle access (must be set before importing vllm).
+os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
 import numpy as np
 import torch
@@ -82,11 +89,22 @@ def run_worker(args: argparse.Namespace) -> None:
         return
 
     # Locate runtime
-    ec = llm.llm_engine.engine_core
-    inner = getattr(ec, "engine_core", ec)
-    w = getattr(inner.model_executor.driver_worker, "worker", inner.model_executor.driver_worker)
-    spec = getattr(w.model_runner, "speculator", None)
-    rt = spec._v2_shim.runtime
+    rt = None
+    try:
+        ec = llm.llm_engine.engine_core
+        inner = getattr(ec, "engine_core", ec)
+        w = getattr(inner.model_executor.driver_worker, "worker", inner.model_executor.driver_worker)
+        spec = getattr(w.model_runner, "speculator", None)
+        if spec is not None and getattr(spec, "_v2_shim", None) is not None:
+            rt = spec._v2_shim.runtime
+    except Exception:
+        rt = None
+    if rt is None:
+        raise RuntimeError(
+            "Failed to locate in-process UniSpec runtime handle (`rt is None`). "
+            "Ensure VLLM_ENABLE_V1_MULTIPROCESSING=0 is set before importing vllm "
+            f"(current value: {os.environ.get('VLLM_ENABLE_V1_MULTIPROCESSING')!r})."
+        )
     rt.cfg.replay.enable_gear2_w2_lora = True
     rt.cfg.replay.gear2_start_step = 40
     rt.cfg.replay.gear2_every_n_steps = 3
@@ -108,7 +126,8 @@ def run_worker(args: argparse.Namespace) -> None:
                 rt.trainer.wait_idle()
                 rt.trainer.maybe_swap_live_weights()
                 if rt._native is not None and rt.core is not None:
-                    rt._native.sync_adapter_from_core(rt.core)
+                    with torch.inference_mode():
+                        rt._native.sync_adapter_from_core(rt.core)
 
         rt.cfg.enable_online_training = False
         tr_meta = {
@@ -154,6 +173,8 @@ def main() -> None:
         return
 
     res: dict[str, Any] = {"model": args.model, "milestones": args.milestones}
+    sub_env = dict(os.environ)
+    sub_env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     for mode in ("vanilla_ar", "unispec_maturity"):
         tmp = f"/tmp/q4_mat_{mode}.json"
         cmd = [
@@ -162,7 +183,7 @@ def main() -> None:
             "--milestones", args.milestones, "--save-adapter", args.save_adapter,
             "--out", tmp,
         ]
-        p = subprocess.run(cmd, check=False)
+        p = subprocess.run(cmd, check=False, env=sub_env)
         if p.returncode == 0 and Path(tmp).exists():
             res[mode] = json.loads(Path(tmp).read_text(encoding="utf-8"))
         else:

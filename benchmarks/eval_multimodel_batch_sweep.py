@@ -11,17 +11,25 @@ Supports two clean apples-to-apples modes (isolated subprocess per engine config
      On RadixArk/Qwen4-35B-A3B-NVFP4:
        - Vanilla AR vs. Native MTP (K=3) vs. UniSpec Gear-2 (K=3 for B=1..64 + K=5 at B=1)
          on the exact same held-out 50/50 JSON+Chat prompts.
+
+Note: Requires `VLLM_ENABLE_V1_MULTIPROCESSING=0` (enforced automatically below before
+importing `vllm`) so the worker can access the in-process UniSpec runtime handle to toggle
+online training, configure Gear-2, and sync adapter weights between warmup and evaluation.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
+
+# Required for in-process UniSpec runtime handle access (must be set before importing vllm).
+os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
 import numpy as np
 import torch
@@ -216,6 +224,15 @@ def run_worker(args: argparse.Namespace) -> None:
     except Exception:
         rt = None
 
+    if args.mode in ("unispec_online_gear2", "unispec_warm_gear2") and rt is None:
+        raise RuntimeError(
+            "Failed to locate in-process UniSpec runtime handle (`rt is None`) for mode "
+            f"{args.mode!r}. Ensure VLLM_ENABLE_V1_MULTIPROCESSING=0 is set before importing vllm "
+            "(current value: "
+            f"{os.environ.get('VLLM_ENABLE_V1_MULTIPROCESSING')!r}); otherwise online training and "
+            "Gear-2 toggles become silent no-ops and training stays ON during evaluation."
+        )
+
     online_log: dict[str, Any] = {}
     if args.mode == "unispec_online_gear2":
         # Pure LIVE online Gear-1 + Gear-2 w2-LoRA self-learning (works both in-proc and under SyncMPClient!)
@@ -253,7 +270,8 @@ def run_worker(args: argparse.Namespace) -> None:
             rt.trainer.wait_idle()
             rt.trainer.maybe_swap_live_weights()
             if rt._native is not None and rt.core is not None:
-                rt._native.sync_adapter_from_core(rt.core)
+                with torch.inference_mode():
+                    rt._native.sync_adapter_from_core(rt.core)
         ol_s = time.perf_counter() - t_ol0
         online_log = {
             "online_prompts": n_p,
@@ -272,7 +290,8 @@ def run_worker(args: argparse.Namespace) -> None:
     elif args.mode == "unispec_warm_gear2" and rt is not None:
         rt.cfg.enable_online_training = False
         if rt._native is not None and rt.core is not None:
-            rt._native.sync_adapter_from_core(rt.core)
+            with torch.inference_mode():
+                rt._native.sync_adapter_from_core(rt.core)
         online_log = {
             "ema_count": int(rt.core.bridge.ema_count.item()) if (rt.core and rt.core.bridge) else 0,
             "gear2_loaded": bool(rt.trainer._g2_trained) if rt.trainer is not None else False,
@@ -338,8 +357,6 @@ def main() -> None:
 
     summary: dict[str, Any] = {"suite": args.suite, "batches": args.batches, "results": {}}
     if args.suite == "online_multimodel":
-        import os
-
         models = [m.strip() for m in args.models.split(",") if m.strip()]
         mtp_set = {m.strip() for m in args.mtp_models.split(",") if m.strip()}
         for m in models:
@@ -349,6 +366,7 @@ def main() -> None:
                 run_modes.append(("native_mtp", int(args.k_val)))
             run_modes.append(("unispec_online_gear2", int(args.k_val)))
             sub_env = dict(os.environ)
+            sub_env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
             if "gemma" in m.lower():
                 sub_env["VLLM_ATTENTION_BACKEND"] = "TRITON_ATTN"
             for mode, kv in run_modes:
@@ -395,7 +413,9 @@ def main() -> None:
             ]
             if args.continuous_batching:
                 cmd.append("--continuous-batching")
-            proc = subprocess.run(cmd, check=False)
+            sub_env = dict(os.environ)
+            sub_env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+            proc = subprocess.run(cmd, check=False, env=sub_env)
             if proc.returncode == 0 and Path(tmp_out).exists():
                 m_res[label] = json.loads(Path(tmp_out).read_text(encoding="utf-8"))
             else:

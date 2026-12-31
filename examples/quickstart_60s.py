@@ -5,7 +5,12 @@ Measures Vanilla AR vs. UniSpec (48 MB universal prior, zero target weights)
 on a local HuggingFace model and verifies greedy token-for-token equivalence.
 
 Usage:
-    pip install https://github.com/riceharvest/unispec/releases/download/v1.0.0/unispec-1.0.0-cp311-abi3-manylinux_2_34_x86_64.whl
+    # Install current v2 runtime from a local checkout (recommended; the v1.0.0 wheel
+    # predates the v2 / Core1DS2-Next runtime):
+    pip install -e .
+    # Or directly from GitHub main:
+    # pip install git+https://github.com/riceharvest/unispec.git
+
     python examples/quickstart_60s.py --model Qwen/Qwen3-1.7B
 """
 from __future__ import annotations
@@ -26,6 +31,7 @@ PROMPTS = [
 def main() -> None:
     ap = argparse.ArgumentParser(description="60-second UniSpec live demo")
     ap.add_argument("--model", default="Qwen/Qwen3-1.7B")
+    ap.add_argument("--revision", default=None, help="Optional HF branch/tag/commit revision")
     ap.add_argument("--k", type=int, default=4)
     ap.add_argument("--max-new-tokens", type=int, default=96)
     args = ap.parse_args()
@@ -34,8 +40,10 @@ def main() -> None:
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
     print(f"[UniSpec 60s Demo] Loading {args.model} on {device} ({dtype})...")
 
-    tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
-    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype, trust_remote_code=True).to(device).eval()
+    tok = AutoTokenizer.from_pretrained(args.model, revision=args.revision, trust_remote_code=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        args.model, revision=args.revision, dtype=dtype, trust_remote_code=True
+    ).to(device).eval()
 
     # 1. Vanilla AR baseline
     ar_toks = 0

@@ -77,6 +77,7 @@ def load_real_target(
     *,
     quant_format: Literal["bf16", "w4a16"] = "bf16",
     device: str = "cuda",
+    revision: str | None = None,
 ) -> LoadedRealTarget:
     """Load a real BF16 or W4A16 (4-bit NF4/FP4) checkpoint onto the GPU and mount TargetContract."""
     path = _resolve_model_path(model_key_or_path)
@@ -85,9 +86,10 @@ def load_real_target(
     if not is_local and ("/" not in path or path.startswith("/")):
         raise FileNotFoundError(f"Model snapshot not found: {path}")
 
-    cfg = AutoConfig.from_pretrained(path, local_files_only=is_local)
+    rev_kw: dict[str, Any] = {"revision": revision} if revision else {}
+    cfg = AutoConfig.from_pretrained(path, local_files_only=is_local, **rev_kw)
     text_cfg = _extract_text_config(cfg)
-    tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=is_local)
+    tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=is_local, **rev_kw)
     tok_json_path = p / "tokenizer.json" if is_local else None
     tokenizer_json = tok_json_path.read_text(encoding="utf-8") if (tok_json_path is not None and tok_json_path.exists()) else str(tokenizer.vocab_size)
 
@@ -99,8 +101,9 @@ def load_real_target(
     )
 
     load_kwargs: dict[str, Any] = {
-        "local_files_only": True,
+        "local_files_only": is_local,
         "low_cpu_mem_usage": True,
+        **rev_kw,
     }
     if quant_format == "w4a16":
         load_kwargs["quantization_config"] = BitsAndBytesConfig(
