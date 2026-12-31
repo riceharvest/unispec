@@ -1355,6 +1355,7 @@ class UniSpecRuntime:
 
         # Pure-GPU rolling acceptance, verifier entropy/margin, and dynamic copy-lookup ramp state (zero host sync!)
         self.alpha_ema: torch.Tensor | None = None        # fp32[1]
+        self.alpha_ema_obs_count: torch.Tensor | None = None  # int64[1] (unbiased first-sample init)
         self.slot_alpha_ema: torch.Tensor | None = None   # fp32[max_slots]
         self.slot_last_entropy: torch.Tensor | None = None  # fp32[max_slots] (-1.0 when unavailable)
         self.slot_last_margin: torch.Tensor | None = None   # fp32[max_slots] (-1.0 when unavailable)
@@ -1426,6 +1427,7 @@ class UniSpecRuntime:
         self._native_z_scratch: torch.Tensor | None = None
         self._native_out_scratch: torch.Tensor | None = None
         self._native_ema_dirty: bool = False
+        self._native_synced_adapter_version: int = -1
         self._adapter_loaded: bool = False
         self._init_ema_snapshot: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self._bypass_override: bool | None = None
@@ -1679,6 +1681,7 @@ class UniSpecRuntime:
         self._pending_arange = torch.arange(32, device=self.device, dtype=torch.long).unsqueeze(0)
 
         self.alpha_ema = torch.ones(1, device=self.device, dtype=torch.float32)
+        self.alpha_ema_obs_count = torch.zeros(1, device=self.device, dtype=torch.int64)
         self.slot_alpha_ema = torch.full((self.cfg.max_slots,), 0.65, device=self.device, dtype=torch.float32)
         self.slot_last_entropy = torch.full((self.cfg.max_slots,), -1.0, device=self.device, dtype=torch.float32)
         self.slot_last_margin = torch.full((self.cfg.max_slots,), -1.0, device=self.device, dtype=torch.float32)
@@ -1710,6 +1713,7 @@ class UniSpecRuntime:
         self._native_z_scratch = None
         self._native_out_scratch = None
         self._native_ema_dirty = False
+        self._native_synced_adapter_version = -1
 
         ctx_w_active = int(self.core.ctx_bridge.window) if self.core.ctx_bridge is not None else 0
         if self.cfg.use_native_cuda_batch and self.device.type == "cuda" and ctx_w_active <= 512:
@@ -1744,6 +1748,8 @@ class UniSpecRuntime:
                     device=self.device,
                     dtype=torch.int32,
                 )
+                if self.trainer is not None:
+                    self._native_synced_adapter_version = int(self.trainer._adapter_version)
 
         # Trap 1 & 2 guard: eagerly pre-capture bucketed CUDA graphs on a private non-default
         # stream during mount (skipped when native C++/CUDA batch engine already captured 2D graphs!).
@@ -1832,6 +1838,9 @@ class UniSpecRuntime:
         self.tier1.hist.fill_(-1)
         self.tier1.lens.zero_()
         self.alpha_ema.fill_(1.0)
+        if self.alpha_ema_obs_count is not None:
+            self.alpha_ema_obs_count.zero_()
+        self._hud_alpha_ema_cpu = 1.0
         if self.slot_alpha_ema is not None:
             self.slot_alpha_ema.fill_(0.65)
         if self.slot_last_entropy is not None:
@@ -2370,6 +2379,14 @@ class UniSpecRuntime:
                         break
 
     @torch.no_grad()
+    def _update_alpha_ema_gpu(self, acc_rate: torch.Tensor, has_any: torch.Tensor) -> None:
+        """Zero-sync, CUDA-graphable alpha_ema update (preserves exact 0.95 decay contract)."""
+        assert self.alpha_ema is not None
+        new_ema = self.alpha_ema * 0.95 + acc_rate * 0.05
+        self.alpha_ema.copy_(torch.where(has_any, new_ema, self.alpha_ema))
+        if self.alpha_ema_obs_count is not None:
+            self.alpha_ema_obs_count.add_(has_any.to(torch.int64))
+
     def _observe_core_body(
         self,
         slot_ids: torch.Tensor,          # [B] int64/int32 (-1 padded)
@@ -2408,8 +2425,7 @@ class UniSpecRuntime:
         denom = valid_am.sum()
         has_any = denom > 0
         acc_rate = torch.where(valid_am, am, torch.zeros_like(am)).sum() / denom.clamp(min=1.0)
-        new_ema = self.alpha_ema * 0.95 + acc_rate * 0.05
-        self.alpha_ema.copy_(torch.where(has_any, new_ema, self.alpha_ema))
+        self._update_alpha_ema_gpu(acc_rate, has_any)
         if self.slot_alpha_ema is not None:
             upd_sa = valid_slot & valid_am
             cur_sa = self.slot_alpha_ema[s]
@@ -2916,8 +2932,7 @@ class UniSpecRuntime:
                     denom = valid_am.sum()
                     has_any = denom > 0
                     acc_rate = torch.where(valid_am, am, torch.zeros_like(am)).sum() / denom.clamp(min=1.0)
-                    new_ema = self.alpha_ema * 0.95 + acc_rate * 0.05
-                    self.alpha_ema.copy_(torch.where(has_any, new_ema, self.alpha_ema))
+                    self._update_alpha_ema_gpu(acc_rate, has_any)
                     if self.device.type == "cpu":
                         self._hud_alpha_ema_cpu = float(self.alpha_ema.item())
                     if self.slot_alpha_ema is not None:
@@ -3004,8 +3019,7 @@ class UniSpecRuntime:
                 denom = valid_am.sum()
                 has_any = denom > 0
                 acc_rate = torch.where(valid_am, am, torch.zeros_like(am)).sum() / denom.clamp(min=1.0)
-                new_ema = self.alpha_ema * 0.95 + acc_rate * 0.05
-                self.alpha_ema.copy_(torch.where(has_any, new_ema, self.alpha_ema))
+                self._update_alpha_ema_gpu(acc_rate, has_any)
                 if self.slot_alpha_ema is not None:
                     upd_sa = valid_slot & valid_am
                     cur_sa = self.slot_alpha_ema[s_idx]
@@ -3033,7 +3047,7 @@ class UniSpecRuntime:
             if need_z and z_buf is not None:
                 toks_for_train = torch.where(valid_slot.view(B, 1), toks_c, torch.full_like(toks_c, -1))
                 if row_adapter_keys is not None and any(k is not None for k in row_adapter_keys):
-                    self.trainer.ingest_gpu_for_adapters(
+                    ingested_keys = self.trainer.ingest_gpu_for_adapters(
                         row_adapter_keys,
                         z_steps=z_buf.to(dtype=self.dtype),
                         target_toks=toks_for_train,
@@ -3045,7 +3059,7 @@ class UniSpecRuntime:
                         ctx_len=prev_ctx_len,
                     )
                     if not self.cfg.replay.train_only_on_finish:
-                        self.trainer.train_ready_adapters(batch_size=B)
+                        self.trainer.train_ready_adapters(batch_size=B, active_keys=ingested_keys)
                 else:
                     self.trainer.ingest_gpu(
                         z_steps=z_buf.to(dtype=self.dtype),
@@ -3112,7 +3126,7 @@ class UniSpecRuntime:
 
         if allow_online_this_step:
             if row_adapter_keys is not None and any(k is not None for k in row_adapter_keys):
-                self.trainer.ingest_gpu_for_adapters(
+                ingested_keys_cg = self.trainer.ingest_gpu_for_adapters(
                     row_adapter_keys,
                     z_steps=z_steps,
                     target_toks=toks_for_train,
@@ -3124,7 +3138,7 @@ class UniSpecRuntime:
                     ctx_len=prev_ctx_len_cg,
                 )
                 if not self.cfg.replay.train_only_on_finish:
-                    self.trainer.train_ready_adapters(batch_size=B)
+                    self.trainer.train_ready_adapters(batch_size=B, active_keys=ingested_keys_cg)
             else:
                 self.trainer.ingest_gpu(
                     z_steps=z_steps,
@@ -3437,6 +3451,7 @@ class UniSpecRuntime:
                         self.trainer.switch_adapter(uniq_pk[0])
                         if self._native is not None:
                             self._native.sync_adapter_from_core(self.core)
+                            self._native_synced_adapter_version = int(self.trainer._adapter_version)
                 elif len(uniq_pk) > 1:
                     groups_p: dict[str | None, list[int]] = {}
                     for i_p, k_p in enumerate(prop_keys):
@@ -3447,6 +3462,7 @@ class UniSpecRuntime:
                             self.trainer.switch_adapter(k_p)
                             if self._native is not None:
                                 self._native.sync_adapter_from_core(self.core)
+                                self._native_synced_adapter_version = int(self.trainer._adapter_version)
                         idx_t_p = torch.tensor(r_idxs, dtype=torch.long, device=slot_ids.device)
                         sub_sids_cpu = [int(sids_prop[i_r]) for i_r in r_idxs]
                         sub_out = self.propose(
@@ -3469,9 +3485,15 @@ class UniSpecRuntime:
         swapped = False
         if self.cfg.enable_online_training:
             swapped = self.trainer.maybe_swap_live_weights()
-        if self._native is not None and (swapped or self._native_ema_dirty):
+        adapter_ver_dirty = (
+            self.trainer is not None
+            and int(self.trainer._adapter_version) != int(self._native_synced_adapter_version)
+        )
+        if self._native is not None and (swapped or self._native_ema_dirty or adapter_ver_dirty):
             self._native.sync_adapter_from_core(self.core)
             self._native_ema_dirty = False
+            if self.trainer is not None:
+                self._native_synced_adapter_version = int(self.trainer._adapter_version)
 
         if not _in_lora_dispatch:
             self.propose_steps.add_(1)

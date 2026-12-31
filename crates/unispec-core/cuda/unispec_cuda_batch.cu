@@ -23,7 +23,6 @@ static constexpr cublasMath_t CUBLAS_TENSOR_OP_MATH = 1;
 static constexpr cublasComputeType_t CUBLAS_COMPUTE_32F = 68;
 static constexpr cublasGemmAlgo_t CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99;
 #endif
-#include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -32,10 +31,9 @@ static constexpr cublasGemmAlgo_t CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99;
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
-
-namespace cg = cooperative_groups;
 
 // Dynamic cuBLAS symbol dispatch so a single wheel works across CUDA 12.x and CUDA 13.x
 // (PyTorch pre-loads libcublas.so.12 or libcublas.so.13 via RTLD_GLOBAL).
@@ -1002,10 +1000,79 @@ __global__ void __launch_bounds__(256, 3) k_batch_fused_byte_trie_walk(
     }
 }
 
+// Explicit PTX acquire/release + L2-coherent helpers for multi-SM cooperative sync.
+// Avoids `<cooperative_groups.h>` `grid.sync()` (immune to sm_120 / CUDA 13.x CCCL collective-sync bugs)
+// and guarantees zero stale-L1 reads across CTAs on sm_70..sm_120.
+__device__ __forceinline__ int32_t b_ld_acquire_gpu_s32(const int32_t* ptr) {
+    int32_t val;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("ld.acquire.gpu.s32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
+#else
+    val = atomicAdd(const_cast<int32_t*>(ptr), 0);
+#endif
+    return val;
+}
+
+__device__ __forceinline__ void b_st_release_gpu_s32(int32_t* ptr, int32_t val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.release.gpu.s32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+#else
+    __threadfence();
+    atomicExch(ptr, val);
+#endif
+}
+
+__device__ __forceinline__ int32_t b_atom_add_acq_rel_gpu_s32(int32_t* ptr, int32_t inc) {
+    int32_t old;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("atom.add.acq_rel.gpu.s32 %0, [%1], %2;" : "=r"(old) : "l"(ptr), "r"(inc) : "memory");
+#else
+    __threadfence();
+    old = atomicAdd(ptr, inc);
+#endif
+    return old;
+}
+
+__device__ __forceinline__ float b_ld_cg_f32(const float* ptr) {
+    float val;
+    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(val) : "l"(ptr));
+    return val;
+}
+
+__device__ __forceinline__ int32_t b_ld_cg_i32(const int32_t* ptr) {
+    int32_t val;
+    asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(val) : "l"(ptr));
+    return val;
+}
+
+// Sense-reversing whole-grid barrier (requires bar_cnt=0, bar_sense=0 before kernel launch).
+__device__ __forceinline__ void b_grid_barrier(
+    int32_t* bar_cnt,
+    int32_t* bar_sense,
+    int& local_sense,
+    int total_blocks
+) {
+    __syncthreads();
+    __threadfence();
+    local_sense ^= 1;
+    if (threadIdx.x == 0) {
+        int32_t arrived = b_atom_add_acq_rel_gpu_s32(bar_cnt, 1) + 1;
+        if (arrived == total_blocks) {
+            b_st_release_gpu_s32(bar_cnt, 0);
+            b_st_release_gpu_s32(bar_sense, local_sense);
+        } else {
+            while (b_ld_acquire_gpu_s32(bar_sense) != local_sense) {
+            }
+        }
+    }
+    __syncthreads();
+}
+
 // Multi-SM Cooperative Split-Row Early-Exit Byte-GRU + Byte-LoRA + VocabByteTrie Kernel!
 // Grid = dim3(G, B), Block = 256 (8 warps/block -> 8*G warps per row, saturates ALL SMs even at B=1!).
-// Uses ONLY 2 grid.sync() barriers per byte step, 100% coalesced uint4 loads, online softmax merge,
-// lossless unique-suffix/leaf early exit, 0 register spills, 100% CUDA-graphable!
+// Uses ONLY 2 explicit PTX acquire/release grid barriers per byte step, 100% grid-uniform exit for all B>=1,
+// 100% coalesced uint4 loads, online softmax merge, lossless unique-suffix/leaf early exit, 0 register spills,
+// 100% CUDA-graphable!
 __global__ void __launch_bounds__(256, 3) k_batch_fused_byte_trie_walk_coop(
     const __half* __restrict__ z_proj,         // [B, hd]
     const __half* __restrict__ sub_byte_emb,   // [259, hd]
@@ -1039,7 +1106,7 @@ __global__ void __launch_bounds__(256, 3) k_batch_fused_byte_trie_walk_coop(
     float* __restrict__ coop_cmax,             // [B, BATCH_COOP_MAX_G]
     int32_t* __restrict__ coop_cidx,           // [B, BATCH_COOP_MAX_G]
     float* __restrict__ coop_csum,             // [B, BATCH_COOP_MAX_G]
-    int32_t* __restrict__ coop_done_cnt,       // [1]
+    int32_t* __restrict__ coop_bar,            // [3]: {bar_cnt, bar_sense, done_cnt}, zeroed before launch
     int32_t* __restrict__ out_best_tok,        // [B]
     float* __restrict__ out_logp_acc,          // [B]
     int32_t* __restrict__ out_byte_steps       // [B]
@@ -1062,17 +1129,22 @@ __global__ void __launch_bounds__(256, 3) k_batch_fused_byte_trie_walk_coop(
     __shared__ int32_t s_steps;
     __shared__ float s_logp;
 
-    cg::grid_group grid = cg::this_grid();
     int g = blockIdx.x;
     int G = gridDim.x;
     int b = blockIdx.y;
     int B = gridDim.y;
+    int total_blocks = G * B;
     int tid = threadIdx.x;
     int warp_id = tid >> 5;
     int lane = tid & 31;
+    int local_sense = 0;
+
+    int32_t* bar_cnt = coop_bar;
+    int32_t* bar_sense = coop_bar + 1;
+    int32_t* coop_done_cnt = coop_bar + 2;
 
     bool t1_hit = (t1_mask != nullptr && t1_drafts != nullptr && t1_mask[b * K_stride + step_idx] != 0);
-    // Ultra-fast 0-barrier early exit for B == 1 Tier-1 hit
+    // Ultra-fast 0-barrier early exit for B == 1 Tier-1 hit (read-only t1_mask[step_idx] is grid-uniform)
     if (B == 1 && t1_hit) {
         if (g == 0 && tid == 0) {
             out_best_tok[0] = t1_drafts[step_idx];
@@ -1080,10 +1152,6 @@ __global__ void __launch_bounds__(256, 3) k_batch_fused_byte_trie_walk_coop(
             out_byte_steps[0] = 1;
         }
         return;
-    }
-
-    if (B > 1 && g == 0 && b == 0 && tid == 0) {
-        *coop_done_cnt = 0;
     }
 
     const __half* zp_b = z_proj + (size_t)b * hd;
@@ -1113,15 +1181,11 @@ __global__ void __launch_bounds__(256, 3) k_batch_fused_byte_trie_walk_coop(
                 s_done = 1;
             }
         }
-    }
-    __syncthreads();
-
-    if (B > 1) {
-        grid.sync();
-        if (g == 0 && tid == 0 && s_done != 0) {
-            atomicAdd(coop_done_cnt, 1);
+        if (g == 0 && s_done != 0) {
+            b_atom_add_acq_rel_gpu_s32(coop_done_cnt, 1);
         }
     }
+    __syncthreads();
 
     float* row_h = coop_h + (size_t)b * 512;
     float* row_ss = coop_ss + (size_t)b * BATCH_COOP_MAX_G;
@@ -1132,8 +1196,6 @@ __global__ void __launch_bounds__(256, 3) k_batch_fused_byte_trie_walk_coop(
     int base_w = g * 8 + warp_id;
 
     for (int ws = 0; ws < max_walk_steps; ++ws) {
-        if (B == 1 && s_done != 0) break;
-
         // Phase 1: Split-row Byte-GRU across G blocks (100% coalesced uint4 loads)
         if (s_done == 0) {
             int32_t bi = s_b_in;
@@ -1185,12 +1247,13 @@ __global__ void __launch_bounds__(256, 3) k_batch_fused_byte_trie_walk_coop(
         }
 
         // Barrier #1: all row_h, row_ss, and prior coop_done_cnt updates visible across grid
-        grid.sync();
-        if (B > 1 && *coop_done_cnt >= B) break;
+        b_grid_barrier(bar_cnt, bar_sense, local_sense, total_blocks);
+        // Single grid-uniform exit check for ALL B >= 1 (mathematically impossible for blocks to diverge)
+        if (b_ld_acquire_gpu_s32(coop_done_cnt) >= B) break;
 
         // Phase 2: RMSNorm + LoRA A (L2-resident) + Split-edge Masked ByteHead + LoRA B
         if (s_done == 0) {
-            float g_ss = (tid < G) ? row_ss[tid] : 0.0f;
+            float g_ss = (tid < G) ? b_ld_cg_f32(row_ss + tid) : 0.0f;
             g_ss = b_warp_sum(g_ss);
             if (lane == 0) s_v[warp_id] = g_ss;
             __syncthreads();
@@ -1202,13 +1265,13 @@ __global__ void __launch_bounds__(256, 3) k_batch_fused_byte_trie_walk_coop(
             __syncthreads();
             float inv_rms = s_v[0];
             for (int i = tid; i < hd; i += 256) {
-                float h_new = row_h[i];
+                float h_new = b_ld_cg_f32(row_h + i);
                 s_h[i] = h_new;
                 s_hn[i] = h_new * inv_rms * __half2float(byte_norm_w[i]);
             }
             __syncthreads();
 
-            // L2-resident LoRA A (24 KB) computed locally per block to eliminate an entire grid.sync()!
+            // L2-resident LoRA A (24 KB) computed locally per block to eliminate an entire grid barrier!
             for (int r = warp_id; r < BATCH_LORA_RANK; r += 8) {
                 float acc = b_warp_dot_f16_smem(byte_lora_a + (size_t)r * hd, s_hn, hd, lane);
                 if (lane == 0) s_lora[r] = acc;
@@ -1288,7 +1351,7 @@ __global__ void __launch_bounds__(256, 3) k_batch_fused_byte_trie_walk_coop(
         }
 
         // Barrier #2: all per-block online softmax partials visible
-        grid.sync();
+        b_grid_barrier(bar_cnt, bar_sense, local_sense, total_blocks);
 
         // Every block (g, b) deterministically reduces G partials + hash probe + unique-suffix early exit
         if (s_done == 0) {
@@ -1297,10 +1360,10 @@ __global__ void __launch_bounds__(256, 3) k_batch_fused_byte_trie_walk_coop(
                 int bi_best = BATCH_BYTE_VOCAB;
                 float sum_e = 0.0f;
                 for (int k = 0; k < G; ++k) {
-                    float ce = row_csum[k];
+                    float ce = b_ld_cg_f32(row_csum + k);
                     if (ce <= 0.0f) continue;
-                    float cv = row_cmax[k];
-                    int ci = row_cidx[k];
+                    float cv = b_ld_cg_f32(row_cmax + k);
+                    int ci = b_ld_cg_i32(row_cidx + k);
                     if (cv > bv || (cv == bv && ci < bi_best)) {
                         sum_e = (sum_e > 0.0f) ? (sum_e * expf(bv - cv) + ce) : ce;
                         bv = cv;
@@ -1346,8 +1409,8 @@ __global__ void __launch_bounds__(256, 3) k_batch_fused_byte_trie_walk_coop(
                         became_done = 1;
                     }
                 }
-                if (B > 1 && became_done && g == 0) {
-                    atomicAdd(coop_done_cnt, 1);
+                if (became_done && g == 0) {
+                    b_atom_add_acq_rel_gpu_s32(coop_done_cnt, 1);
                 }
             }
             __syncthreads();
@@ -2089,6 +2152,7 @@ struct UniSpecBatchCtx {
     int32_t* trie_unique_tok = nullptr;
     int16_t* trie_unique_rem = nullptr;
     int num_sms = 1;
+    int cc_major = 8;
     int coop_max_blocks = 0;
 
     // Live online adapters (updated via 2 us D2D copy from PyTorch AsyncAdapterTrainer!)
@@ -2165,7 +2229,7 @@ struct UniSpecBatchCtx {
     float* d_coop_cmax = nullptr;   // [max_b * BATCH_COOP_MAX_G]
     int32_t* d_coop_cidx = nullptr; // [max_b * BATCH_COOP_MAX_G]
     float* d_coop_csum = nullptr;   // [max_b * BATCH_COOP_MAX_G]
-    int32_t* d_coop_done_cnt = nullptr; // [1]
+    int32_t* d_coop_bar = nullptr;  // [3]: {bar_cnt, bar_sense, done_cnt}
 
     // 2D CUDA graphs: [b_idx * (max_t + 1) + T] and [b_idx * (max_k + 1) + K]
     std::vector<cudaGraphExec_t> g_obs;
@@ -2315,7 +2379,8 @@ static inline int choose_coop_g(const UniSpecBatchCtx* c, int B) {
     if (!c || c->coop_max_blocks <= 1 || B <= 0 || B > 16 || c->hd > 512) return 1;
     int max_useful = (c->hd + 7) / 8;
     if (max_useful > BATCH_COOP_MAX_G) max_useful = BATCH_COOP_MAX_G;
-    int target_grid = c->num_sms * 2;
+    // On Blackwell (sm_100/sm_120+), target <= 1 block/SM to stay well under strict full-grid co-residency caps
+    int target_grid = (c->cc_major >= 10) ? c->num_sms : (c->num_sms * 2);
     if (target_grid > c->coop_max_blocks) target_grid = c->coop_max_blocks;
     int g = target_grid / B;
     if (g > max_useful) g = max_useful;
@@ -2337,6 +2402,8 @@ static void launch_fused_byte_trie_walk(
 ) {
     int G = choose_coop_g(c, B);
     if (G >= 2) {
+        // Zero {bar_cnt, bar_sense, done_cnt} on-stream before every launch (100% CUDA-graph replay safe!)
+        B_CUDA_CHECK(cudaMemsetAsync(c->d_coop_bar, 0, 3 * sizeof(int32_t), s));
         dim3 grid((unsigned)G, (unsigned)B, 1);
         dim3 block(256, 1, 1);
         void* args[] = {
@@ -2348,25 +2415,33 @@ static void launch_fused_byte_trie_walk(
             &c->hash_mask, &c->max_probe, &c->primary_eos_id,
             &c->hd, &c->every_step_z, &c->max_walk_steps,
             &t1_drafts, &t1_mask, &K_stride, &step_idx,
-            &c->d_coop_h, &c->d_coop_ss, &c->d_coop_cmax, &c->d_coop_cidx, &c->d_coop_csum, &c->d_coop_done_cnt,
+            &c->d_coop_h, &c->d_coop_ss, &c->d_coop_cmax, &c->d_coop_cidx, &c->d_coop_csum, &c->d_coop_bar,
             &out_best_tok, &out_logp_acc, &out_byte_steps
         };
-        B_CUDA_CHECK(cudaLaunchCooperativeKernel(
+        cudaError_t err = cudaLaunchCooperativeKernel(
             (void*)k_batch_fused_byte_trie_walk_coop, grid, block, args, 0, s
-        ));
-    } else {
-        k_batch_fused_byte_trie_walk<<<B, 256, 0, s>>>(
-            c->d_z_proj, c->sub_byte_emb,
-            c->byte_gru_w_ih, c->byte_gru_b_ih, c->byte_gru_w_hh, c->byte_gru_b_hh,
-            c->byte_norm_w, c->byte_head_w, c->byte_head_b, c->byte_lora_a, c->byte_lora_b,
-            c->trie_tok, c->trie_child_bits, c->edge_keys, c->edge_vals,
-            c->trie_unique_tok, c->trie_unique_rem,
-            c->hash_mask, c->max_probe, c->primary_eos_id,
-            c->hd, c->every_step_z, c->max_walk_steps,
-            t1_drafts, t1_mask, K_stride, step_idx,
-            out_best_tok, out_logp_acc, out_byte_steps
         );
+        if (err == cudaSuccess) {
+            return;
+        }
+        std::fprintf(
+            stderr,
+            "[unispec_batch] cooperative launch failed (%s; grid=(%d,%d)); falling back to single-block walk\n",
+            cudaGetErrorString(err), G, B
+        );
+        c->coop_max_blocks = 0;
     }
+    k_batch_fused_byte_trie_walk<<<B, 256, 0, s>>>(
+        c->d_z_proj, c->sub_byte_emb,
+        c->byte_gru_w_ih, c->byte_gru_b_ih, c->byte_gru_w_hh, c->byte_gru_b_hh,
+        c->byte_norm_w, c->byte_head_w, c->byte_head_b, c->byte_lora_a, c->byte_lora_b,
+        c->trie_tok, c->trie_child_bits, c->edge_keys, c->edge_vals,
+        c->trie_unique_tok, c->trie_unique_rem,
+        c->hash_mask, c->max_probe, c->primary_eos_id,
+        c->hd, c->every_step_z, c->max_walk_steps,
+        t1_drafts, t1_mask, K_stride, step_idx,
+        out_best_tok, out_logp_acc, out_byte_steps
+    );
 }
 
 static inline void gemm_f16_nt(
@@ -2824,15 +2899,23 @@ UniSpecBatchCtx* unispec_batch_create_ex(
     c->trie_unique_tok = alloc_and_upload_raw<int32_t>(h_utok.data(), num_trie_nodes);
     c->trie_unique_rem = alloc_and_upload_raw<int16_t>(h_urem.data(), num_trie_nodes);
 
-    // Query SM count and cooperative-launch occupancy for multi-SM small-B byte-trie walk
+    // Query SM count, compute capability, and cooperative-launch occupancy for multi-SM small-B byte-trie walk
+    const char* dis_coop_env = std::getenv("UNISPEC_DISABLE_COOP");
+    bool coop_disabled = (dis_coop_env != nullptr && (
+        dis_coop_env[0] == '1' || dis_coop_env[0] == 't' || dis_coop_env[0] == 'T' ||
+        dis_coop_env[0] == 'y' || dis_coop_env[0] == 'Y'
+    ));
     int dev_id = 0;
     if (cudaGetDevice(&dev_id) == cudaSuccess) {
         int sm_cnt = 1;
         int coop_ok = 0;
+        int cc_maj = 8;
         cudaDeviceGetAttribute(&sm_cnt, cudaDevAttrMultiProcessorCount, dev_id);
         cudaDeviceGetAttribute(&coop_ok, cudaDevAttrCooperativeLaunch, dev_id);
+        cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev_id);
         c->num_sms = sm_cnt > 0 ? sm_cnt : 1;
-        if (coop_ok) {
+        c->cc_major = cc_maj > 0 ? cc_maj : 8;
+        if (coop_ok && !coop_disabled) {
             int max_b_per_sm = 0;
             if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
                     &max_b_per_sm, k_batch_fused_byte_trie_walk_coop, 256, 0) == cudaSuccess &&
@@ -2908,7 +2991,7 @@ UniSpecBatchCtx* unispec_batch_create_ex(
     c->d_coop_cmax = alloc_and_upload_raw<float>(nullptr, (size_t)cap_b * BATCH_COOP_MAX_G);
     c->d_coop_cidx = alloc_and_upload_raw<int32_t>(nullptr, (size_t)cap_b * BATCH_COOP_MAX_G);
     c->d_coop_csum = alloc_and_upload_raw<float>(nullptr, (size_t)cap_b * BATCH_COOP_MAX_G);
-    c->d_coop_done_cnt = alloc_and_upload_raw<int32_t>(nullptr, 1);
+    c->d_coop_bar = alloc_and_upload_raw<int32_t>(nullptr, 3);
     if (hidden_dim > 0 && eff_cw > 0) {
         c->ctx_q_w = alloc_and_upload_f16(nullptr, (size_t)BATCH_BRIDGE_MID * d_u);
         c->ctx_v_w = alloc_and_upload_f16(nullptr, (size_t)BATCH_BRIDGE_MID * BATCH_BRIDGE_MID);
@@ -3390,7 +3473,7 @@ void unispec_batch_destroy(UniSpecBatchCtx* c) {
     cudaFree(c->d_logp_acc); cudaFree(c->d_byte_steps);
     cudaFree(c->d_knapsack_cum); cudaFree(c->d_knapsack_keep);
     cudaFree(c->d_coop_h); cudaFree(c->d_coop_ss);
-    cudaFree(c->d_coop_cmax); cudaFree(c->d_coop_cidx); cudaFree(c->d_coop_csum); cudaFree(c->d_coop_done_cnt);
+    cudaFree(c->d_coop_cmax); cudaFree(c->d_coop_cidx); cudaFree(c->d_coop_csum); cudaFree(c->d_coop_bar);
     if (c->cap_stream) cudaStreamDestroy(c->cap_stream);
     if (c->cublas && g_cublas.destroy) g_cublas.destroy(c->cublas);
     delete c;

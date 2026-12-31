@@ -96,8 +96,9 @@ def test_watchdog_yeasah_cold_trace_zero_spurious_reverts_and_real_collapse_roll
         assert tr.check_poisoning_watchdog(0.106) is False
     assert tr.watchdog_resets == 0
 
-    # Simulate 100 swaps with alpha_ema fluctuating in Yeasah's exact 0.079..0.085 band
-    trace_vals = [0.079 + (i % 7) * 0.001 for i in range(100)]
+    # Simulate 100 swaps with alpha_ema fluctuating in Yeasah's 0.032..0.110 real prose variance band
+    # (including sharp transient dips to 0.032) -> 0 spurious reverts!
+    trace_vals = [0.095, 0.088, 0.043, 0.066, 0.105, 0.092, 0.032, 0.098, 0.072, 0.104] * 10
     for i, a_val in enumerate(trace_vals):
         tr._swaps_applied = 10 + i
         rolled = tr.check_poisoning_watchdog(a_val)
@@ -115,13 +116,23 @@ def test_watchdog_yeasah_cold_trace_zero_spurious_reverts_and_real_collapse_roll
     assert tr.watchdog_resets == 0
     assert tr._alpha_baseline_ema is not None and tr._alpha_baseline_ema > 0.40
 
-    # Real warm poisoning collapse: drops from ~0.43 down to 0.12 (< baseline - 0.25) -> MUST rollback!
-    tr._swaps_applied = 205
-    assert tr.check_poisoning_watchdog(0.12) is True
+    # Single transient dip from 0.45 -> 0.12 must NOT immediately trigger false rollback
+    tr._swaps_applied = 201
+    assert tr.check_poisoning_watchdog(0.12) is False
+    assert tr.watchdog_resets == 0
+
+    # Sustained warm poisoning collapse (0.45 -> 0.12 persisted across swaps) -> MUST rollback!
+    reverted_warm = False
+    for j in range(10):
+        tr._swaps_applied = 202 + j
+        if tr.check_poisoning_watchdog(0.12):
+            reverted_warm = True
+            break
+    assert reverted_warm is True
     assert tr.watchdog_resets == 1
     assert tr._poison_cooldown_steps > 0
 
-    # Separate fresh cold trainer: catastrophic collapse alpha_ema=0.01 -> MUST rollback!
+    # Separate fresh cold trainer: catastrophic collapse alpha_ema=0.01 -> MUST rollback immediately!
     rt2 = _make_runtime(device="cpu")
     assert rt2.trainer is not None
     tr2 = rt2.trainer
@@ -140,6 +151,16 @@ def test_watchdog_yeasah_cold_trace_zero_spurious_reverts_and_real_collapse_roll
     assert rt3.trainer.watchdog_resets == 1
     assert rt3.trainer.check_poisoning_watchdog(float("inf")) is True
     assert rt3.trainer.watchdog_resets == 2
+
+    # alpha_ema preserves 0.95 smooth contract (single zero step does not collapse K=0) and resets cleanly
+    s0 = torch.tensor([0], dtype=torch.int32)
+    rt3.observe(s0, torch.tensor([[10, 11]], dtype=torch.int32), accepted_mask=torch.tensor([0.0]), hidden=torch.randn(1, 16))
+    assert float(rt3.alpha_ema.item()) == pytest.approx(0.95, abs=1e-5)
+    assert int(rt3.alpha_ema_obs_count.item()) == 1
+    rt3.reset_all_state()
+    assert int(rt3.alpha_ema_obs_count.item()) == 0
+    assert float(rt3.alpha_ema.item()) == pytest.approx(1.0, abs=1e-6)
+
     rt.close()
     rt2.close()
     rt3.close()
@@ -377,3 +398,60 @@ def test_hud_stats_report_real_k_alpha_and_tau(tmp_path: Path, monkeypatch: pyte
     assert hud["alpha_ema"] < 0.35, f"HUD alpha_ema stuck at {hud['alpha_ema']}"
     assert 1.0 <= hud["tau_est"] < 2.0, f"HUD tau_est bogus: {hud['tau_est']}"
     rt.close()
+
+
+def test_sequential_single_lora_zero_churn_per_adapter_watchdog_and_bgru_in_persistence(tmp_path: Path) -> None:
+    """Repro Yeasah's 3,840-switch LoRA churn on 36-SM cards + verify per-adapter watchdog isolation & b_gru_in persistence."""
+    cache_dir = str(tmp_path / "adapters_churn")
+    rt = _make_runtime(
+        device="cpu",
+        adapter_cache_dir=cache_dir,
+        replay_overrides={
+            "min_decode_steps_between_trains": 8,
+            "train_steps_per_job": 16,
+            "train_every_ingests": 8,
+            "min_samples_to_train": 16,
+            "train_every_n_steps": 0,
+        },
+    )
+    assert rt.trainer is not None and rt.core is not None and rt.core.bridge is not None
+    # Simulate 36-SM RTX 5060 Ti auto small-SM cadence (16 warmup / 32 steady-state)
+    rt.trainer._gpu_sm_count = 36
+
+    # Run 4 sequential single-LoRA sessions: swift -> cyber -> swift -> cyber (60 steps each)
+    s0 = torch.tensor([0], dtype=torch.int32)
+    for run_idx, (lid, base_tok, acc_v) in enumerate(
+        (("swift", 10, 0.45), ("cyber", 40, 0.11), ("swift", 10, 0.45), ("cyber", 40, 0.11))
+    ):
+        rt.bind_slot_tenant(0, f"chatcmpl-run-{run_idx}")
+        rt.bind_slot_lora(0, lid)
+        for step in range(60):
+            rt.observe(
+                s0,
+                torch.tensor([[base_tok + (step % 15), base_tok + ((step + 1) % 15)]], dtype=torch.int32),
+                accepted_mask=torch.tensor([acc_v]),
+                hidden=torch.randn(1, 16),
+                active_sids_cpu=[0],
+            )
+            _ = rt.propose(s0, K=3, active_sids_cpu=[0])
+
+    stats = rt.trainer.get_adapter_bank_stats()
+    # Must be EXACTLY 4 switches (None->swift->cyber->swift->cyber), NEVER hundreds/thousands!
+    assert stats["adapter_switches"] == 4, f"LoRA churn regression! Expected 4 switches, got {stats}"
+    # Switching from 0.45 swift to 0.11 cyber must NOT cross-contaminate watchdog and cause false reverts
+    assert rt.trainer.watchdog_resets == 0, f"Per-adapter watchdog leaked across LoRAs: resets={rt.trainer.watchdog_resets}"
+    # Fake switch swaps must NOT inflate _train_swaps_applied
+    assert rt.trainer._non_train_swaps >= 4
+
+    # Verify `bridge.h_to_gru_in.weight` (`b_gru_in`) round-trips cleanly through adapter bank persistence
+    with torch.no_grad():
+        rt.trainer.shadow_bridge.h_to_gru_in.weight.fill_(0.375)
+        rt.core.bridge.h_to_gru_in.weight.fill_(0.375)
+    rt.close()
+
+    rt2 = _make_runtime(device="cpu", adapter_cache_dir=cache_dir)
+    assert rt2.trainer is not None
+    snap_cyber = rt2.trainer.get_adapter_weights_snapshot("lora=cyber")
+    assert snap_cyber is not None and "b_gru_in" in snap_cyber
+    assert torch.allclose(snap_cyber["b_gru_in"], torch.full_like(snap_cyber["b_gru_in"], 0.375), atol=1e-6)
+    rt2.close()

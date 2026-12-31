@@ -109,9 +109,11 @@ class ReplayConfig:
     # P0/P1 Poisoning watchdog & tenant / per-LoRA adapter isolation
     poison_day0_floor: float = 0.08
     poison_baseline_ratio: float = 0.50
-    poison_catastrophic_floor: float = 0.025
+    poison_catastrophic_floor: float = 0.015
     poison_min_improvement_margin: float = 0.02
     poison_drop_delta: float = 0.25
+    poison_slow_ema_decay: float = 0.70
+    poison_patience: int = 3
     poison_cooldown_steps: int = 64
     max_cached_tenants: int = 16
     max_lora_adapters: int = 16
@@ -411,11 +413,17 @@ class AsyncAdapterTrainer:
         self._live_swap_lock = threading.Lock()
         self._training_active: bool = False
         self._swap_ready: bool = False
+        self._pending_swap_is_train: bool = False
+        self._train_swaps_applied: int = 0
+        self._non_train_swaps: int = 0
+        self._adapter_version: int = 0
         self._sm_paused: bool = False
         self._poison_cooldown_steps: int = 0
         self._alpha_baseline_ema: float | None = None
         self._alpha_cold_baseline: float | None = None
         self._alpha_peak_ema: float = 0.0
+        self._watchdog_alpha_ema: float | None = None
+        self._poison_breach_streak: int = 0
         self._last_alpha_ema_cpu: float | None = None
         self._on_alpha_read: Any = None
         self._gpu_sm_count: int = 0
@@ -979,9 +987,12 @@ class AsyncAdapterTrainer:
         """Pause/resume background training from the Speculate-or-Learn SM controller (`arXiv:2612.00081`)."""
         self._sm_paused = bool(paused)
 
-    def _effective_cadence_and_steps(self, batch_size: int) -> tuple[int, int]:
+    def _effective_cadence_and_steps(
+        self, batch_size: int, *, train_steps_done: int | None = None
+    ) -> tuple[int, int]:
         """Compute `(min_decode_steps, steps_to_run)` honoring explicit `train_every_n_steps` / `UNISPEC_TRAIN_EVERY_N`
         and automatic small-SM GPU throttling (e.g. 36-SM consumer cards) without slowing down unit tests."""
+        t_done = int(self._train_steps_done if train_steps_done is None else train_steps_done)
         steps_to_run = int(self.cfg.train_steps_per_job)
         explicit_cadence = int(getattr(self.cfg, "train_every_n_steps", 0) or 0)
         if explicit_cadence <= 0:
@@ -995,14 +1006,14 @@ class AsyncAdapterTrainer:
             and int(self.cfg.min_decode_steps_between_trains) == 8
             and int(self.cfg.train_steps_per_job) == 16
         ):
-            if self._train_steps_done < 120:
+            if t_done < 120:
                 min_steps = max(min_steps, 16)
                 steps_to_run = min(steps_to_run, 4)
             else:
                 min_steps = max(min_steps, 32)
                 steps_to_run = min(steps_to_run, 2)
 
-        if self.cfg.cooldown_after_steps > 0 and self._train_steps_done >= self.cfg.cooldown_after_steps:
+        if self.cfg.cooldown_after_steps > 0 and t_done >= self.cfg.cooldown_after_steps:
             return max(min_steps, int(self.cfg.cooldown_decode_steps)), 1
         if batch_size >= self.cfg.high_batch_throttle_threshold:
             return max(min_steps, int(self.cfg.high_batch_throttle_steps)), 1
@@ -1035,12 +1046,14 @@ class AsyncAdapterTrainer:
                 self._ingests_since_train = 0
                 self._decode_steps_since_train = 0
                 self._run_shadow_steps(steps_to_run)
-                if not self._check_shadow_finite():
+                is_fin = self._check_shadow_finite()
+                if not is_fin:
                     self._restore_lkg_snapshot("non-finite shadow weights (sync)")
-                elif self._swaps_applied > 0 and (self._swaps_applied % 10 == 0):
+                elif self._train_swaps_applied > 0 and (self._train_swaps_applied % 10 == 0) and self._poison_breach_streak == 0:
                     self._capture_lkg_snapshot()
+                self._pending_swap_is_train = bool(is_fin)
                 self._swap_ready = True
-            self.maybe_swap_live_weights()
+            self.maybe_swap_live_weights(count_as_train_swap=bool(is_fin))
             return True
 
         with self._lock:
@@ -1520,6 +1533,43 @@ class AsyncAdapterTrainer:
             self._decode_steps_since_train += 1
         return list(groups.keys())
 
+    def _snapshot_watchdog_state(self) -> dict[str, Any]:
+        return {
+            "lkg_snapshot": (
+                self._clone_snapshot_to_device(self._lkg_snapshot, "cpu")
+                if self._lkg_snapshot
+                else None
+            ),
+            "alpha_baseline_ema": self._alpha_baseline_ema,
+            "alpha_cold_baseline": self._alpha_cold_baseline,
+            "alpha_peak_ema": float(self._alpha_peak_ema),
+            "watchdog_alpha_ema": self._watchdog_alpha_ema,
+            "poison_breach_streak": int(self._poison_breach_streak),
+            "train_swaps_applied": int(self._train_swaps_applied),
+        }
+
+    def _restore_watchdog_state(self, state: dict[str, Any] | None) -> None:
+        if not state:
+            self._alpha_baseline_ema = None
+            self._alpha_cold_baseline = None
+            self._alpha_peak_ema = 0.0
+            self._watchdog_alpha_ema = None
+            self._poison_breach_streak = 0
+            self._train_swaps_applied = 0
+            self._capture_lkg_snapshot()
+            return
+        lkg_cpu = state.get("lkg_snapshot")
+        if isinstance(lkg_cpu, dict) and lkg_cpu:
+            self._lkg_snapshot = self._clone_snapshot_to_device(lkg_cpu, self.device)
+        else:
+            self._capture_lkg_snapshot()
+        self._alpha_baseline_ema = state.get("alpha_baseline_ema")
+        self._alpha_cold_baseline = state.get("alpha_cold_baseline")
+        self._alpha_peak_ema = float(state.get("alpha_peak_ema", 0.0) or 0.0)
+        self._watchdog_alpha_ema = state.get("watchdog_alpha_ema")
+        self._poison_breach_streak = int(state.get("poison_breach_streak", 0) or 0)
+        self._train_swaps_applied = int(state.get("train_swaps_applied", 0) or 0)
+
     @torch.no_grad()
     def switch_adapter(self, adapter_key: str | None, *, preserve_replay: bool = True) -> None:
         """LRU-bounded per-`lora_id` / `(tenant_id, lora_id)` adapter swap (in-place `copy_`, 0 CUDA graph recaptures)."""
@@ -1534,6 +1584,7 @@ class AsyncAdapterTrainer:
             prev_entry = self._adapter_bank.get(cur_k) or {}
             prev_entry["weights"] = self._clone_snapshot_to_device(self._snapshot_current_shadow(), "cpu")
             prev_entry["train_steps_done"] = int(self._train_steps_done)
+            prev_entry["watchdog"] = self._snapshot_watchdog_state()
             if preserve_replay:
                 prev_entry["replay"] = self._capture_active_replay_partition()
             else:
@@ -1552,6 +1603,7 @@ class AsyncAdapterTrainer:
             snap_dev = self._clone_snapshot_to_device(w_raw, self.device)
             self._apply_snapshot_to_shadow(snap_dev)
             self._train_steps_done = int(entry.get("train_steps_done", self._adapter_train_steps.get(key, 0)))
+            self._restore_watchdog_state(entry.get("watchdog"))
             if preserve_replay:
                 self._restore_replay_partition(entry.get("replay"))
             else:
@@ -1560,21 +1612,23 @@ class AsyncAdapterTrainer:
             self.clear_replay_ring()
             self._apply_snapshot_to_shadow(self._cold_snapshot)
             self._train_steps_done = 0
+            self._restore_watchdog_state(None)
             if key is not None:
                 self._adapter_bank[key] = {
                     "weights": self._clone_snapshot_to_device(self._cold_snapshot, "cpu"),
                     "train_steps_done": 0,
                     "replay": None,
+                    "watchdog": None,
                 }
                 self._adapter_bank.move_to_end(key)
 
         self._active_tenant_id = key
         self._adapter_switches += 1
         self._evict_lru_if_needed(protect_keys=({key} if key is not None else None))
-        self._capture_lkg_snapshot()
         with self._lock:
+            self._pending_swap_is_train = False
             self._swap_ready = True
-        self.maybe_swap_live_weights()
+        self.maybe_swap_live_weights(count_as_train_swap=False)
 
     @torch.no_grad()
     def switch_tenant(self, tenant_id: str | None) -> None:
@@ -1582,7 +1636,13 @@ class AsyncAdapterTrainer:
         self.switch_adapter(tenant_id, preserve_replay=True)
 
     @torch.no_grad()
-    def train_ready_adapters(self, *, force_sync: bool = False, batch_size: int = 1) -> list[str]:
+    def train_ready_adapters(
+        self,
+        *,
+        force_sync: bool = False,
+        batch_size: int = 1,
+        active_keys: Sequence[str] | None = None,
+    ) -> list[str]:
         """Round-robin train ready per-LoRA partitions so concurrent mixed-LoRA traffic adapts ALL LoRAs."""
         if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
             return []
@@ -1596,15 +1656,21 @@ class AsyncAdapterTrainer:
                 return trained_keys
 
         # 2. Check inactive LoRA partitions that have accumulated enough replay samples
+        eff_min_dec_steps, _ = self._effective_cadence_and_steps(batch_size)
         if not force_sync and (
             self._sm_paused
             or self._poison_cooldown_steps > 0
             or self._training_active
-            or self._decode_steps_since_train < self.cfg.min_decode_steps_between_trains
+            or self._decode_steps_since_train < eff_min_dec_steps
             or (self.cfg.max_train_batch > 0 and batch_size > self.cfg.max_train_batch)
         ):
             return trained_keys
-        cand_keys = [k for k in list(self._adapter_bank.keys()) if k != self._active_tenant_id]
+        active_filter = {str(x) for x in active_keys if x is not None} if (active_keys is not None and not force_sync) else None
+        cand_keys = [
+            k
+            for k in list(self._adapter_bank.keys())
+            if k != self._active_tenant_id and (active_filter is None or k in active_filter)
+        ]
         if not cand_keys:
             return trained_keys
         n_c = len(cand_keys)
@@ -1626,6 +1692,11 @@ class AsyncAdapterTrainer:
                 continue
             if force_sync and pending <= 0:
                 continue
+            if not force_sync:
+                cand_steps = int(entry.get("train_steps_done", self._adapter_train_steps.get(k, 0)))
+                cand_min_dec, _ = self._effective_cadence_and_steps(batch_size, train_steps_done=cand_steps)
+                if self._decode_steps_since_train < cand_min_dec:
+                    continue
             self.switch_adapter(k, preserve_replay=True)
             did_tr = self.maybe_trigger_train(force_sync=force_sync, batch_size=batch_size)
             if did_tr:
@@ -1634,6 +1705,8 @@ class AsyncAdapterTrainer:
                 self._adapter_rr_cursor = (self._adapter_rr_cursor + 1) % max(1, n_c)
                 if not force_sync:
                     return trained_keys
+            elif not force_sync and orig_active is not None and orig_active != self._active_tenant_id and orig_active in self._adapter_bank:
+                self.switch_adapter(orig_active, preserve_replay=True)
         if force_sync and orig_active is not None and orig_active != self._active_tenant_id and orig_active in self._adapter_bank:
             self.switch_adapter(orig_active, preserve_replay=True)
         return trained_keys
@@ -1679,10 +1752,11 @@ class AsyncAdapterTrainer:
             self._apply_snapshot_to_shadow(self._cold_snapshot)
             self._active_tenant_id = None
             self._train_steps_done = 0
-            self._capture_lkg_snapshot()
+            self._restore_watchdog_state(None)
             with self._lock:
+                self._pending_swap_is_train = False
                 self._swap_ready = True
-            self.maybe_swap_live_weights()
+            self.maybe_swap_live_weights(count_as_train_swap=False)
 
     @torch.no_grad()
     def reset_lora(self, lora_id: Any) -> int:
@@ -1702,10 +1776,11 @@ class AsyncAdapterTrainer:
             self._apply_snapshot_to_shadow(self._cold_snapshot)
             self._active_tenant_id = None
             self._train_steps_done = 0
-            self._capture_lkg_snapshot()
+            self._restore_watchdog_state(None)
             with self._lock:
+                self._pending_swap_is_train = False
                 self._swap_ready = True
-            self.maybe_swap_live_weights()
+            self.maybe_swap_live_weights(count_as_train_swap=False)
         return len(to_remove)
 
     @torch.no_grad()
@@ -1747,42 +1822,75 @@ class AsyncAdapterTrainer:
         day0_floor: float | None = None,
         *,
         drop_delta: float | None = None,
+        apply_swap: bool = True,
     ) -> bool:
-        """Live rollback if adversarial/poisoning traffic collapses acceptance below cold-baseline-relative floor or baseline - delta."""
+        """Live rollback if adversarial/poisoning traffic causes sustained acceptance collapse below
+        cold-baseline-relative floor or baseline - delta (immune to transient prompt-to-prompt variance)."""
         floor = float(self.cfg.poison_day0_floor if day0_floor is None else day0_floor)
         delta = float(self.cfg.poison_drop_delta if drop_delta is None else drop_delta)
         ratio = float(getattr(self.cfg, "poison_baseline_ratio", 0.50))
-        cat_floor = float(getattr(self.cfg, "poison_catastrophic_floor", 0.025))
+        cat_floor = float(getattr(self.cfg, "poison_catastrophic_floor", 0.015))
         imp_margin = float(getattr(self.cfg, "poison_min_improvement_margin", 0.02))
+        slow_decay = float(getattr(self.cfg, "poison_slow_ema_decay", 0.70))
+        patience = max(1, int(getattr(self.cfg, "poison_patience", 3)))
         val = float(alpha_ema_val)
         self._last_alpha_ema_cpu = val
 
+        def _trigger_rollback(reason: str) -> bool:
+            with self._lock:
+                self._restore_lkg_snapshot(reason)
+                self._poison_cooldown_steps = max(1, int(getattr(self.cfg, "poison_cooldown_steps", 64)))
+                self._poison_breach_streak = 0
+                if self._alpha_baseline_ema is not None:
+                    self._watchdog_alpha_ema = float(self._alpha_baseline_ema)
+                self._pending_swap_is_train = False
+                self._swap_ready = True
+            if apply_swap:
+                self.maybe_swap_live_weights(count_as_train_swap=False)
+            return True
+
         # Non-finite acceptance always triggers immediate LKG rollback regardless of swap count
         if not math.isfinite(val):
-            with self._lock:
-                self._restore_lkg_snapshot(f"non-finite alpha_ema={val}")
-                self._poison_cooldown_steps = max(1, int(getattr(self.cfg, "poison_cooldown_steps", 64)))
-                self._swap_ready = True
-            self.maybe_swap_live_weights()
-            return True
+            return _trigger_rollback(f"non-finite alpha_ema={val}")
+
+        eff_train_swaps = max(self._train_swaps_applied, self._swaps_applied - self._non_train_swaps)
+
+        if self._watchdog_alpha_ema is None:
+            self._watchdog_alpha_ema = val
+        else:
+            self._watchdog_alpha_ema = slow_decay * self._watchdog_alpha_ema + (1.0 - slow_decay) * val
 
         if self._alpha_baseline_ema is None:
             self._alpha_baseline_ema = val
             self._alpha_cold_baseline = val
             self._alpha_peak_ema = val
-        elif self._swaps_applied < 10:
+        elif eff_train_swaps < 10:
+            # Weight later warmup swaps more heavily so initial alpha_ema=1.0 decay washes out cleanly
             self._alpha_cold_baseline = (
-                val if self._alpha_cold_baseline is None else (0.85 * self._alpha_cold_baseline + 0.15 * val)
+                val if self._alpha_cold_baseline is None else (0.70 * self._alpha_cold_baseline + 0.30 * val)
             )
-            self._alpha_baseline_ema = 0.90 * self._alpha_baseline_ema + 0.10 * val
+            self._alpha_baseline_ema = 0.85 * self._alpha_baseline_ema + 0.15 * val
             self._alpha_peak_ema = max(self._alpha_peak_ema, val)
         else:
             if val >= self._alpha_baseline_ema - 0.05:
                 self._alpha_baseline_ema = 0.95 * self._alpha_baseline_ema + 0.05 * val
             self._alpha_peak_ema = max(self._alpha_peak_ema, val)
+            # If early warmup was still decaying from 1.0, let cold_base settle down to the true early slow EMA
+            if eff_train_swaps < 20 and self._alpha_cold_baseline is not None and self._watchdog_alpha_ema >= cat_floor * 2.0:
+                self._alpha_cold_baseline = min(self._alpha_cold_baseline, float(self._watchdog_alpha_ema))
 
-        if self._swaps_applied < 10:
+        if eff_train_swaps < 10:
+            self._poison_breach_streak = 0
             return False
+
+        # True catastrophic collapse (e.g. weights diverged to near-zero acceptance) rolls back immediately;
+        # explicit `day0_floor` test overrides honor the caller's floor on single-shot catastrophic probes.
+        imm_floor = max(cat_floor, min(floor, 0.025)) if day0_floor is not None else cat_floor
+        if val < imm_floor:
+            return _trigger_rollback(
+                f"catastrophic alpha_ema={val:.3f} < cat_floor={imm_floor:.3f} "
+                f"(baseline={self._alpha_baseline_ema:.3f})"
+            )
 
         cold_base = float(
             self._alpha_cold_baseline if self._alpha_cold_baseline is not None else self._alpha_baseline_ema
@@ -1790,21 +1898,22 @@ class AsyncAdapterTrainer:
         # Cold-baseline-relative floor: never trap a cold target whose natural acceptance starts near `poison_day0_floor`
         rel_floor = min(floor, max(cat_floor, cold_base * ratio))
         has_improved = self._alpha_peak_ema >= (cold_base + imp_margin)
-        if self._swaps_applied >= 20 and has_improved:
+        if eff_train_swaps >= 20 and has_improved:
             eff_floor = max(rel_floor, float(self._alpha_baseline_ema) - delta)
         else:
             eff_floor = rel_floor
 
-        if val < eff_floor:
-            with self._lock:
-                self._restore_lkg_snapshot(
-                    f"alpha_ema={val:.3f} < floor={eff_floor:.3f} "
+        slow_val = float(self._watchdog_alpha_ema)
+        if slow_val < eff_floor:
+            self._poison_breach_streak += 1
+            if self._poison_breach_streak >= patience:
+                return _trigger_rollback(
+                    f"slow_alpha={slow_val:.3f} (alpha_ema={val:.3f}) < floor={eff_floor:.3f} "
+                    f"for {self._poison_breach_streak} checks "
                     f"(baseline={self._alpha_baseline_ema:.3f}, cold={cold_base:.3f})"
                 )
-                self._poison_cooldown_steps = max(1, int(getattr(self.cfg, "poison_cooldown_steps", 64)))
-                self._swap_ready = True
-            self.maybe_swap_live_weights()
-            return True
+        else:
+            self._poison_breach_streak = 0
         return False
 
     def _worker_loop(self) -> None:
@@ -1816,6 +1925,7 @@ class AsyncAdapterTrainer:
             try:
                 assert self._train_stream is not None
                 stream_ctx = torch.cuda.stream(self._train_stream) if self.device.type == "cuda" else torch.xpu.stream(self._train_stream)
+                reverted = False
                 with stream_ctx:
                     # Enforce main-stream -> _train_stream ordering before reading replay buffers!
                     if self._ingest_event is not None and self._ingest_event_recorded:
@@ -1823,9 +1933,8 @@ class AsyncAdapterTrainer:
                     self._run_shadow_steps(self._pending_steps_per_job)
                     if not self._check_shadow_finite():
                         self._restore_lkg_snapshot("non-finite shadow weights")
-                    elif self._swaps_applied > 0 and (self._swaps_applied % 10 == 0):
-                        self._capture_lkg_snapshot()
-                    if self._poison_alpha_ref is not None:
+                        reverted = True
+                    elif self._poison_alpha_ref is not None:
                         a_val = float(self._poison_alpha_ref.detach().float().reshape(-1)[0].item())
                         self._last_alpha_ema_cpu = a_val
                         if self._on_alpha_read is not None:
@@ -1834,10 +1943,19 @@ class AsyncAdapterTrainer:
                             except Exception:
                                 pass
                         if self._poison_check_enabled:
-                            self.check_poisoning_watchdog(a_val)
+                            reverted = self.check_poisoning_watchdog(a_val, apply_swap=False)
+                    # Only capture LKG AFTER verifying finite weights & clean watchdog health!
+                    if (
+                        not reverted
+                        and self._train_swaps_applied > 0
+                        and (self._train_swaps_applied % 10 == 0)
+                        and self._poison_breach_streak == 0
+                    ):
+                        self._capture_lkg_snapshot()
                     if self._ready_event is not None:
                         self._ready_event.record(self._train_stream)
                 with self._lock:
+                    self._pending_swap_is_train = not reverted
                     self._swap_ready = True
             except Exception as exc:
                 logger.warning("UniSpec async trainer step failed (%s); reverting to LKG", exc)
@@ -1851,13 +1969,14 @@ class AsyncAdapterTrainer:
                     self._idle_ev.set()
 
     @torch.no_grad()
-    def maybe_swap_live_weights(self) -> bool:
+    def maybe_swap_live_weights(self, *, count_as_train_swap: bool | None = None) -> bool:
         """Non-blocking 2 µs in-place `copy_` into `Core1DS2` live buffers (0 CUDA-graph recaptures!)."""
         with self._lock:
             if not self._swap_ready:
                 return False
             if self._ready_event is not None and not self._ready_event.query():
                 return False
+            is_train_swap = self._pending_swap_is_train if count_as_train_swap is None else bool(count_as_train_swap)
             self._swap_ready = False
 
         with self._live_swap_lock:
@@ -1891,6 +2010,11 @@ class AsyncAdapterTrainer:
                     blk.rebuild_fp8_w2()
                 self.core._gear2_w2_dirty = True
             self._swaps_applied += 1
+            self._adapter_version += 1
+            if is_train_swap:
+                self._train_swaps_applied += 1
+            else:
+                self._non_train_swaps += 1
         return True
 
     def wait_idle(self) -> None:
@@ -2013,6 +2137,7 @@ class AsyncAdapterTrainer:
             self._g2_trained = True
             self.core._gear2_w2_dirty = True
         self._capture_lkg_snapshot()
+        self._adapter_version += 1
         return True
 
     @staticmethod
@@ -2035,7 +2160,9 @@ class AsyncAdapterTrainer:
         if "b_fc1" in snap and "b_fc2" in snap:
             tensors["bridge_fc1"] = snap["b_fc1"].detach().cpu().contiguous()
             tensors["bridge_fc2"] = snap["b_fc2"].detach().cpu().contiguous()
-            if "b_h_in" in snap:
+            if "b_gru_in" in snap:
+                tensors["bridge_h_to_gru_in"] = snap["b_gru_in"].detach().cpu().contiguous()
+            elif "b_h_in" in snap:
                 tensors["bridge_h_to_gru_in"] = snap["b_h_in"].detach().cpu().contiguous()
             if "b_rej_h" in snap:
                 tensors["bridge_rejected_h_proj"] = snap["b_rej_h"].detach().cpu().contiguous()
@@ -2074,7 +2201,7 @@ class AsyncAdapterTrainer:
                 base_snap["b_fc1"] = sd["bridge_fc1"].detach().cpu().to(dtype=self.dtype).clone()
                 base_snap["b_fc2"] = sd["bridge_fc2"].detach().cpu().to(dtype=self.dtype).clone()
             if "bridge_h_to_gru_in" in sd and sd["bridge_h_to_gru_in"].shape == self.shadow_bridge.h_to_gru_in.weight.shape:
-                base_snap["b_h_in"] = sd["bridge_h_to_gru_in"].detach().cpu().to(dtype=self.dtype).clone()
+                base_snap["b_gru_in"] = sd["bridge_h_to_gru_in"].detach().cpu().to(dtype=self.dtype).clone()
             if "bridge_rejected_h_proj" in sd and sd["bridge_rejected_h_proj"].shape == self.shadow_bridge.rejected_h_proj.weight.shape:
                 base_snap["b_rej_h"] = sd["bridge_rejected_h_proj"].detach().cpu().to(dtype=self.dtype).clone()
         if self.shadow_ctx_bridge is not None and "ctx_bridge_q" in sd and "ctx_bridge_v" in sd and "ctx_bridge_o" in sd:

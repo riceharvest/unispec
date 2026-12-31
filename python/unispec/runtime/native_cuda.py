@@ -312,6 +312,9 @@ class NativeCudaBatchEngine:
             self._w_res_f16 = torch.empty_like(core.w_res, dtype=torch.float16)
             self._la_f16 = torch.empty_like(core.byte_lora_a.weight, dtype=torch.float16)
             self._lb_f16 = torch.empty_like(core.byte_lora_b.weight, dtype=torch.float16)
+            if core.backbone.blocks:
+                w2_0 = core.backbone.blocks[0].w2.weight.detach()
+                self._w2_f16_stage = torch.empty(w2_0.shape, device=w2_0.device, dtype=torch.float16)
             if core.bridge is not None:
                 self._fc1_f16 = torch.empty_like(core.bridge.fc1.weight, dtype=torch.float16)
                 self._fc2_f16 = torch.empty_like(core.bridge.fc2.weight, dtype=torch.float16)

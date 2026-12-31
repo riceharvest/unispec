@@ -206,3 +206,47 @@ def test_inference_mode_inplace_safety_both_directions() -> None:
     loss.backward()
     assert core_norm.bridge.fc2.weight.grad is not None
     assert torch.isfinite(core_norm.bridge.fc2.weight.grad).all()
+
+
+def test_coop_graph_replay_stress_and_disable_env_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Adversarial test: 40x repeated CUDA-graph replays of cooperative byte-trie walk across B=1,2,4,8,16
+    (verifies sense-reversing barrier memset reset, all-T1-hit, all-miss, and UNISPEC_DISABLE_COOP=1 bit-exact parity)."""
+    _require_native_cuda()
+    device = torch.device("cuda:0")
+    core = _make_core(d_u=128, n_layers=2, hd=384, every_step_z=True, max_walk_steps=16, hidden_dim=256, device=device)
+
+    monkeypatch.delenv("UNISPEC_DISABLE_COOP", raising=False)
+    eng_coop = NativeCudaBatchEngine.from_core(
+        core, max_slots=32, max_walk_steps=16, max_b=16, max_t=6, max_k=5, ctx_win=8
+    )
+    assert eng_coop is not None
+
+    monkeypatch.setenv("UNISPEC_DISABLE_COOP", "1")
+    eng_nocoop = NativeCudaBatchEngine.from_core(
+        core, max_slots=32, max_walk_steps=16, max_b=16, max_t=6, max_k=5, ctx_win=8
+    )
+    monkeypatch.delenv("UNISPEC_DISABLE_COOP", raising=False)
+    assert eng_nocoop is not None
+
+    torch.manual_seed(123)
+    slots_all = torch.arange(16, device=device, dtype=torch.int32)
+    toks_all = torch.randint(0, 15, (16, 4), device=device, dtype=torch.int32)
+    eng_coop.observe_dev(slots_all, toks_all)
+    eng_nocoop.observe_dev(slots_all, toks_all)
+
+    for B in (1, 2, 4, 8, 16):
+        s_b = slots_all[:B].contiguous()
+        h_b = torch.randn((B, 256), device=device, dtype=torch.bfloat16)
+        t1_d = torch.full((B, 3), 11, device=device, dtype=torch.int32)
+        t1_m_miss = torch.zeros((B, 3), device=device, dtype=torch.uint8)
+        t1_m_hit = torch.ones((B, 3), device=device, dtype=torch.uint8)
+        out_c = torch.empty((B, 3), device=device, dtype=torch.int32)
+        out_n = torch.empty((B, 3), device=device, dtype=torch.int32)
+
+        # Replay 10 consecutive times per B (verifies barrier sense/counter resets cleanly inside CUDA graph!)
+        for rep in range(10):
+            mask_use = t1_m_hit if (rep == 5) else t1_m_miss
+            eng_coop.propose_dev(s_b, 3, h_b, t1_d, mask_use, out_c)
+            eng_nocoop.propose_dev(s_b, 3, h_b, t1_d, mask_use, out_n)
+            torch.cuda.synchronize()
+            assert torch.equal(out_c, out_n), f"Coop vs non-coop mismatch at B={B} rep={rep}: {out_c} vs {out_n}"
